@@ -15,10 +15,11 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Sparkline};
 use ratatui::Frame;
 
 use crate::tui::app::{App, ContentKind, JobView, LogLine, MouseAction, Screen, SearchFocus};
+use crate::tui::config::UxMode;
 use crate::tui::i18n;
 use crate::tui::jobs::LogLevel;
 use crate::tui::theme;
-use crate::tui::ui::widgets::{account_name, centered_rect, hint, panel};
+use crate::tui::ui::widgets::{account_name, badge, centered_rect, hint, meter_spans, panel};
 
 #[derive(Clone, Copy)]
 struct Hitbox {
@@ -61,12 +62,14 @@ pub(crate) fn mouse_action_at(column: u16, row: u16) -> Option<MouseAction> {
 
 pub fn render(frame: &mut Frame, app: &mut App) {
     reset_mouse_hitboxes();
+    theme::set_theme(app.theme_id());
+    let p = theme::palette();
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
         return;
     }
     frame.render_widget(
-        Block::default().style(Style::default().fg(theme::TEXT).bg(theme::BG)),
+        Block::default().style(Style::default().fg(p.text).bg(p.bg)),
         area,
     );
     if area.width < 52 || area.height < 16 {
@@ -126,9 +129,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let footer_area = chunks[index];
 
     render_header(frame, app, header_area, t);
-    render_rule(frame, rule_area, t);
+    render_rule(frame, rule_area);
     if let Some(tabs) = tabs_area {
-        render_tabs(frame, app, tabs, t);
+        render_tabs(frame, app, tabs);
     }
 
     let content_area = if compact {
@@ -137,7 +140,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         let columns = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Length(22),
+                Constraint::Length(23),
                 Constraint::Length(1),
                 Constraint::Min(24),
             ])
@@ -163,20 +166,19 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn render_header(frame: &mut Frame, app: &App, area: Rect, t: f64) {
-    frame.render_widget(
-        Block::default().style(Style::default().bg(theme::SURFACE)),
-        area,
-    );
+fn render_header(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
+    let p = theme::palette();
+    let lang = app.lang();
+    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), area);
     let left_width = if area.width >= 100 {
-        34
+        38
     } else if area.width >= 72 {
-        30
+        32
     } else {
-        area.width.saturating_sub(26).max(14)
+        area.width.saturating_sub(24).max(14)
     };
     let right_width = if area.width >= 100 {
-        46
+        48
     } else {
         area.width.saturating_sub(left_width).saturating_sub(1)
     };
@@ -189,151 +191,158 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         ])
         .split(area);
 
+    let mode = app.ux_mode();
+    let mode_color = match mode {
+        UxMode::Guided => p.gold,
+        UxMode::Standard => p.cyan,
+        UxMode::Expert => p.purple,
+    };
     let mut brand_spans = vec![
         Span::styled(
             " ◆ ",
             Style::default()
-                .fg(theme::mix(theme::GREEN, theme::LIME, theme::pulse(t, 1.3)))
-                .bg(theme::SURFACE)
+                .fg(p.green)
+                .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             "Hot-RS",
             Style::default()
-                .fg(theme::LIME)
-                .bg(theme::SURFACE)
+                .fg(p.text)
+                .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            "-Launcher",
-            Style::default()
-                .fg(theme::mix(theme::GREEN, theme::CYAN, 0.35))
-                .bg(theme::SURFACE)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("-Launcher", Style::default().fg(p.text_dim).bg(p.surface)),
     ];
     if left_width >= 30 {
         brand_spans.push(Span::styled(
-            format!("  v{}", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            format!(" v{}", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(p.text_faint).bg(p.surface),
         ));
     }
-    let brand = Line::from(brand_spans);
+    if left_width >= 36 {
+        brand_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+        brand_spans.push(badge(mode.badge(lang), mode_color, p.surface));
+    }
     frame.render_widget(
-        Paragraph::new(brand).style(Style::default().bg(theme::SURFACE)),
+        Paragraph::new(Line::from(brand_spans)).style(Style::default().bg(p.surface)),
         chunks[0],
     );
 
-    let width = area.width;
-    let mut right: Vec<Span<'static>> = Vec::new();
-    let lang = app.lang();
-    let has_account = app.current_account().is_some();
-    right.push(Span::styled(
-        if has_account { "● " } else { "○ " },
-        Style::default()
-            .fg(if has_account {
-                theme::mix(theme::GREEN, theme::BG, 0.25 * (1.0 - theme::pulse(t, 2.0)))
-            } else {
-                theme::RED
-            })
-            .bg(theme::SURFACE),
-    ));
-    right.push(Span::styled(
-        if has_account {
-            account_name(app)
+    // Center active instance context pill on wider terminals
+    if chunks[1].width >= 14 {
+        let mut mid = Vec::new();
+        if let Some(version) = app.settings.active_version.as_deref() {
+            mid.push(Span::styled(
+                "● ",
+                Style::default().fg(p.cyan).bg(p.surface),
+            ));
+            mid.push(Span::styled(
+                theme::truncate_chars(version, 16),
+                Style::default()
+                    .fg(p.text)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            if let Some(loader) = app.active_loader() {
+                mid.push(Span::styled(
+                    format!(" · {loader}"),
+                    Style::default().fg(p.purple).bg(p.surface),
+                ));
+            }
         } else {
-            lang.pick("no account", "无账号").to_string()
-        },
-        Style::default()
-            .fg(if has_account {
-                theme::TEXT
-            } else {
-                theme::TEXT_DIM
-            })
-            .bg(theme::SURFACE)
-            .add_modifier(Modifier::BOLD),
-    ));
-    if width >= 78 {
-        right.push(Span::styled(
-            "  ·  ",
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
-        ));
-        right.push(Span::styled(
-            app.settings
-                .active_version
-                .clone()
-                .unwrap_or_else(|| lang.pick("no version", "无版本").into()),
-            Style::default()
-                .fg(theme::mix(theme::CYAN, theme::TEXT, 0.2))
-                .bg(theme::SURFACE),
-        ));
-        if let Some(loader) = app.active_loader() {
-            right.push(Span::styled(
-                format!(" · {loader}"),
-                Style::default().fg(theme::PURPLE).bg(theme::SURFACE),
+            mid.push(Span::styled(
+                lang.pick("CLI-ONLY · no instance", "纯终端 · 暂无实例"),
+                Style::default().fg(p.text_faint).bg(p.surface),
             ));
         }
+        frame.render_widget(
+            Paragraph::new(Line::from(mid))
+                .alignment(Alignment::Center)
+                .style(Style::default().bg(p.surface)),
+            chunks[1],
+        );
+    }
+
+    let has_account = app.current_account().is_some();
+    let mut right: Vec<Span<'static>> = vec![
+        Span::styled(
+            if has_account { "● " } else { "○ " },
+            Style::default()
+                .fg(if has_account { p.green } else { p.red })
+                .bg(p.surface),
+        ),
+        Span::styled(
+            if has_account {
+                theme::truncate_chars(&account_name(app), 16)
+            } else {
+                lang.pick("no account", "无账号").to_string()
+            },
+            Style::default()
+                .fg(if has_account { p.text } else { p.text_dim })
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if area.width >= 76 {
         right.push(Span::styled(
             format!(
-                "  · {}",
+                "  ·  {}",
                 match app.settings.source.as_str() {
                     "official" => lang.pick("official", "官方"),
                     "bmcl" => "BMCL",
                     _ => lang.pick("auto", "自动"),
                 }
             ),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            Style::default().fg(p.text_faint).bg(p.surface),
         ));
+    }
+    if area.width >= 88 {
+        right.push(Span::styled("  ", Style::default().bg(p.surface)));
+        right.push(Span::styled(
+            " ⌘ Ctrl+P ",
+            Style::default()
+                .fg(p.cyan)
+                .bg(p.surface_hi)
+                .add_modifier(Modifier::BOLD),
+        ));
+        let palette_w = 11u16.min(chunks[2].width);
+        register_mouse(
+            Rect {
+                x: chunks[2].x + chunks[2].width.saturating_sub(palette_w),
+                y: chunks[2].y,
+                width: palette_w,
+                height: 1,
+            },
+            MouseAction::OpenPalette,
+        );
     }
     frame.render_widget(
         Paragraph::new(Line::from(right))
             .alignment(Alignment::Right)
-            .style(Style::default().bg(theme::SURFACE)),
+            .style(Style::default().bg(p.surface)),
         chunks[2],
     );
-
-    if width >= 96 {
-        let middle = Line::from(vec![
-            Span::styled(
-                "◆",
-                Style::default().fg(theme::GREEN_DARK).bg(theme::SURFACE),
-            ),
-            Span::styled(
-                app.lang().pick(" cli-first ", " 命令行优先 "),
-                Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
-            ),
-        ]);
-        frame.render_widget(
-            Paragraph::new(middle)
-                .alignment(Alignment::Center)
-                .style(Style::default().bg(theme::SURFACE)),
-            chunks[1],
-        );
-    }
 }
 
-fn render_rule(frame: &mut Frame, area: Rect, t: f64) {
+/// Calm, architectural hairline separator tinted with the active theme accent.
+fn render_rule(frame: &mut Frame, area: Rect) {
+    let p = theme::palette();
     let width = area.width as usize;
     let mut spans = Vec::with_capacity(width);
     for index in 0..width {
-        let position = index as f64 / width.max(1) as f64;
-        let base = if position < 0.33 {
-            theme::mix(theme::GREEN, theme::CYAN, position / 0.33)
-        } else if position < 0.66 {
-            theme::mix(theme::CYAN, theme::PURPLE, (position - 0.33) / 0.33)
-        } else {
-            theme::mix(theme::PURPLE, theme::GOLD, (position - 0.66) / 0.34)
-        };
-        let shimmer = ((position * 9.0 - t * 1.4).sin() * 0.5 + 0.5).powf(9.0);
-        let color = theme::mix(theme::BG, base, 0.28 + shimmer * 0.5);
-        spans.push(Span::styled("─", Style::default().fg(color).bg(theme::BG)));
+        let pos = index as f64 / width.max(1) as f64;
+        let accent = theme::mix(p.green, p.cyan, pos);
+        let color = theme::mix(p.border, accent, 0.28);
+        spans.push(Span::styled("─", Style::default().fg(color).bg(p.bg)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_tabs(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
+fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
+    let p = theme::palette();
     frame.render_widget(
-        Block::default().style(Style::default().bg(theme::SURFACE_ALT)),
+        Block::default().style(Style::default().bg(p.surface_alt)),
         area,
     );
     let screens = Screen::ALL;
@@ -346,131 +355,206 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
         .split(area);
     for (index, screen) in screens.iter().enumerate() {
         let active = *screen == app.screen;
+        let color = screen_color(*screen);
         let style = if active {
             Style::default()
-                .bg(theme::mix(theme::SURFACE_ALT, screen_color(*screen), 0.2))
-                .fg(theme::mix(screen_color(*screen), theme::TEXT, 0.45))
+                .bg(theme::mix(p.surface_alt, color, 0.22))
+                .fg(theme::mix(color, p.text, 0.45))
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default()
-                .fg(theme::TEXT_FAINT)
-                .bg(theme::SURFACE_ALT)
+            Style::default().fg(p.text_faint).bg(p.surface_alt)
         };
-        let label = if area.width >= 74 {
-            format!(" {} {} ", screen.icon(), screen.title(app.lang()))
+        let label = if area.width >= 82 {
+            format!("{} {}", screen.icon(), screen.title(app.lang()))
         } else {
-            format!(" {} ", screen.icon())
+            screen.icon().to_string()
         };
-        let spans = vec![Span::styled(label, style)];
         frame.render_widget(
-            Paragraph::new(Line::from(spans))
+            Paragraph::new(Line::from(vec![Span::styled(label, style)]))
                 .alignment(Alignment::Center)
-                .style(Style::default().bg(theme::SURFACE_ALT)),
+                .style(Style::default().bg(p.surface_alt)),
             chunks[index],
         );
         register_mouse(chunks[index], MouseAction::Nav(*screen));
     }
 }
 
-fn render_sidebar(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+fn render_sidebar(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
+    let p = theme::palette();
+    let lang = app.lang();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER).bg(theme::SURFACE))
-        .style(Style::default().fg(theme::TEXT).bg(theme::SURFACE));
+        .border_style(Style::default().fg(p.border).bg(p.surface))
+        .style(Style::default().fg(p.text).bg(p.surface));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width < 8 || inner.height < 8 {
         return;
     }
-    let show_logo = inner.height >= 19;
-    let logo_height = if show_logo { 8 } else { 0 };
-    let footer_height = if inner.height >= 14 { 3 } else { 0 };
+
+    let show_brand = inner.height >= 17;
+    let brand_height = if show_brand { 3 } else { 0 };
+    let footer_height = if inner.height >= 15 { 4 } else { 0 };
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(logo_height),
-            Constraint::Min(6),
+            Constraint::Length(brand_height),
+            Constraint::Min(9),
             Constraint::Length(footer_height),
         ])
         .split(inner);
 
-    if show_logo {
-        render_logo(frame, app, sections[0], t);
+    if show_brand {
+        let brand_lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    " ◈ ",
+                    Style::default()
+                        .fg(p.green)
+                        .bg(p.surface)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "HOT-RS",
+                    Style::default()
+                        .fg(p.text)
+                        .bg(p.surface)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" CLI", Style::default().fg(p.cyan).bg(p.surface)),
+            ]),
+            Line::from(vec![Span::styled(
+                format!("   {}", lang.pick("terminal-native", "纯终端启动器")),
+                Style::default().fg(p.text_faint).bg(p.surface),
+            )]),
+            Line::from(vec![Span::styled(
+                "─".repeat(inner.width as usize),
+                Style::default()
+                    .fg(theme::mix(p.border, p.surface, 0.35))
+                    .bg(p.surface),
+            )]),
+        ];
+        frame.render_widget(
+            Paragraph::new(brand_lines).style(Style::default().bg(p.surface)),
+            sections[0],
+        );
     }
 
+    // Grouped modern navigation rail
     let nav_area = sections[1];
-    let items = Screen::ALL;
-    let row_step = if nav_area.height >= (items.len() * 2) as u16 {
-        2
-    } else {
-        1
-    };
-    for (index, screen) in items.iter().enumerate() {
-        let y = nav_area.y + (index * row_step) as u16;
-        if y >= nav_area.y + nav_area.height {
-            break;
+    let show_groups = nav_area.height >= 15;
+    let groups: [(&str, &[Screen]); 3] = [
+        (
+            lang.pick("PLAY", "游玩"),
+            &[Screen::Dashboard, Screen::Versions],
+        ),
+        (
+            lang.pick("CONTENT", "内容"),
+            &[Screen::Mods, Screen::Content, Screen::Accounts],
+        ),
+        (
+            lang.pick("SYSTEM", "系统"),
+            &[Screen::Tools, Screen::Settings, Screen::Logs, Screen::About],
+        ),
+    ];
+
+    let mut y = nav_area.y;
+    let bottom = nav_area.y + nav_area.height;
+    for (group_idx, (group_label, screens)) in groups.iter().enumerate() {
+        if show_groups {
+            if group_idx > 0 && y < bottom && nav_area.height >= 17 {
+                y += 1;
+            }
+            if y >= bottom {
+                break;
+            }
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![Span::styled(
+                    format!("  {group_label}"),
+                    Style::default()
+                        .fg(p.text_faint)
+                        .bg(p.surface)
+                        .add_modifier(Modifier::BOLD),
+                )]))
+                .style(Style::default().bg(p.surface)),
+                Rect {
+                    x: nav_area.x,
+                    y,
+                    width: nav_area.width,
+                    height: 1,
+                },
+            );
+            y += 1;
         }
-        let active = *screen == app.screen;
-        let row = Rect {
-            x: nav_area.x,
-            y,
-            width: nav_area.width,
-            height: 1,
-        };
-        let color = screen_color(*screen);
-        let bg = if active {
-            theme::mix(theme::SURFACE, color, 0.15)
-        } else {
-            theme::SURFACE
-        };
-        frame.render_widget(Block::default().style(Style::default().bg(bg)), row);
-        let mut spans = vec![Span::styled(
-            if active { "▌" } else { " " },
-            Style::default()
-                .fg(theme::mix(color, theme::TEXT, theme::pulse(t, 2.0) * 0.3))
-                .bg(bg),
-        )];
-        spans.push(Span::styled(
-            format!(" {} ", screen.icon()),
-            Style::default()
-                .fg(if active { color } else { theme::TEXT_FAINT })
-                .bg(bg)
-                .add_modifier(if active {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-        ));
-        spans.push(Span::styled(
-            screen.title(app.lang()),
-            Style::default()
-                .fg(if active { theme::TEXT } else { theme::TEXT_DIM })
-                .bg(bg)
-                .add_modifier(if active {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-        ));
-        if active {
-            let right = format!("{} ", index + 1);
-            let used =
-                2 + screen.icon().chars().count() + 2 + screen.title(app.lang()).chars().count();
-            if (used + right.len()) < row.width as usize {
+        for screen in *screens {
+            if y >= bottom {
+                break;
+            }
+            let active = *screen == app.screen;
+            let row = Rect {
+                x: nav_area.x,
+                y,
+                width: nav_area.width,
+                height: 1,
+            };
+            let color = screen_color(*screen);
+            let bg = if active {
+                theme::mix(p.surface, color, 0.16)
+            } else {
+                p.surface
+            };
+            frame.render_widget(Block::default().style(Style::default().bg(bg)), row);
+            let title = screen.title(lang);
+            let key_str = format!("{} ", screen.shortcut());
+            let mut spans = vec![
+                Span::styled(
+                    if active { "▌" } else { " " },
+                    Style::default().fg(color).bg(bg),
+                ),
+                Span::styled(
+                    format!(" {} ", screen.icon()),
+                    Style::default()
+                        .fg(if active { color } else { p.text_faint })
+                        .bg(bg)
+                        .add_modifier(if active {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    title,
+                    Style::default()
+                        .fg(if active { p.text } else { p.text_dim })
+                        .bg(bg)
+                        .add_modifier(if active {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+            ];
+            let used = 4 + theme::display_width(title);
+            if used + key_str.len() < row.width as usize {
                 spans.push(Span::styled(
-                    " ".repeat(row.width as usize - used - right.len()),
+                    " ".repeat(row.width as usize - used - key_str.len()),
                     Style::default().bg(bg),
                 ));
                 spans.push(Span::styled(
-                    right,
-                    Style::default().fg(theme::TEXT_FAINT).bg(bg),
+                    key_str,
+                    Style::default()
+                        .fg(if active { color } else { p.text_faint })
+                        .bg(bg),
                 ));
             }
+            frame.render_widget(
+                Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
+                row,
+            );
+            register_mouse(row, MouseAction::Nav(*screen));
+            y += 1;
         }
-        let paragraph = Paragraph::new(Line::from(spans)).style(Style::default().bg(bg));
-        frame.render_widget(paragraph, row);
-        register_mouse(row, MouseAction::Nav(*screen));
     }
 
     if footer_height > 0 && sections[2].height > 0 {
@@ -482,139 +566,63 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             .unwrap_or_else(|| "—".into());
         let loader = app
             .active_loader()
-            .unwrap_or_else(|| app.lang().pick("Vanilla", "原版").into());
+            .unwrap_or_else(|| lang.pick("Vanilla", "原版").into());
+        let ram_ratio = app
+            .host_memory_mb
+            .filter(|host| *host > 0)
+            .map(|host| app.settings.ram_mb as f64 / host as f64)
+            .unwrap_or(0.25);
+        let ram_color = if ram_ratio > 0.75 { p.gold } else { p.green };
+        let bar_w = footer.width.saturating_sub(11) as usize;
+        let mut ram_line = vec![
+            Span::styled(" RAM ", Style::default().fg(p.text_faint).bg(p.surface)),
+            Span::styled(
+                format!("{:<6}", app.settings.ram_label()),
+                Style::default().fg(p.text_dim).bg(p.surface),
+            ),
+        ];
+        ram_line.extend(meter_spans(ram_ratio, bar_w.min(8), ram_color, p.surface));
         let lines = vec![
-            Line::from(vec![
-                Span::styled(" ◈ ", Style::default().fg(theme::GOLD).bg(theme::SURFACE)),
-                Span::styled(
-                    app.settings.ram_label(),
-                    Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
-                ),
-                Span::styled(
-                    format!(
-                        "  {} {}",
-                        app.settings.threads,
-                        app.lang().pick("threads", "线程")
-                    ),
-                    Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled(" ◆ ", Style::default().fg(theme::CYAN).bg(theme::SURFACE)),
-                Span::styled(
-                    theme::truncate_chars(&version, 10),
-                    Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
-                ),
-                Span::styled(
-                    format!("  {}", theme::truncate_chars(&loader, 9)),
-                    Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
-                ),
-            ]),
             Line::from(vec![Span::styled(
-                format!(" ↻ {}", theme::format_duration(app.session_start.elapsed())),
-                Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+                "─".repeat(footer.width as usize),
+                Style::default()
+                    .fg(theme::mix(p.border, p.surface, 0.35))
+                    .bg(p.surface),
             )]),
+            Line::from(ram_line),
+            Line::from(vec![
+                Span::styled(" ◆ ", Style::default().fg(p.cyan).bg(p.surface)),
+                Span::styled(
+                    theme::truncate_chars(&version, 9),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                ),
+                Span::styled(
+                    format!(" · {}", theme::truncate_chars(&loader, 8)),
+                    Style::default().fg(p.purple).bg(p.surface),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(" ✧ ", Style::default().fg(p.gold).bg(p.surface)),
+                Span::styled(
+                    theme::truncate_chars(app.theme_id().label(lang), 11),
+                    Style::default().fg(p.text_faint).bg(p.surface),
+                ),
+                Span::styled(
+                    format!(" · {}", app.ux_mode().badge(lang)),
+                    Style::default().fg(p.text_faint).bg(p.surface),
+                ),
+            ]),
         ];
         frame.render_widget(
-            Paragraph::new(lines).style(Style::default().bg(theme::SURFACE)),
+            Paragraph::new(lines).style(Style::default().bg(p.surface)),
             footer,
         );
     }
 }
 
-fn render_logo(frame: &mut Frame, app: &App, area: Rect, t: f64) {
-    let bitmap = [
-        "..######..",
-        ".########.",
-        "##..##..##",
-        "##..##..##",
-        "##########",
-        "####..####",
-        "####..####",
-        "####..####",
-        "##########",
-        "..######..",
-    ];
-    let glow = 0.55 + theme::pulse(t, 1.25) * 0.45;
-    let mut lines = Vec::new();
-    for pair in bitmap.chunks(2) {
-        let top = pair[0].chars().collect::<Vec<_>>();
-        let bottom = pair[1].chars().collect::<Vec<_>>();
-        let mut spans = Vec::with_capacity(10);
-        for index in 0..10 {
-            let top_lit = top.get(index) == Some(&'#');
-            let bottom_lit = bottom.get(index) == Some(&'#');
-            let shade = 0.45 + index as f64 / 18.0;
-            let color = theme::mix(theme::GREEN_DARK, theme::LIME, shade * glow);
-            let (glyph, fg, bg) = match (top_lit, bottom_lit) {
-                (true, true) => ("█", color, theme::SURFACE),
-                (true, false) => ("▀", color, theme::SURFACE),
-                (false, true) => ("▄", color, theme::SURFACE),
-                (false, false) => (" ", theme::SURFACE, theme::SURFACE),
-            };
-            spans.push(Span::styled(glyph, Style::default().fg(fg).bg(bg)));
-        }
-        lines.push(Line::from(spans));
-    }
-    let logo = Paragraph::new(lines)
-        .alignment(Alignment::Center)
-        .style(Style::default().bg(theme::SURFACE));
-    let logo_height = 5.min(area.height);
-    let logo_rect = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: logo_height,
-    };
-    frame.render_widget(logo, logo_rect);
-    if area.height > 5 {
-        let word = Line::from(vec![
-            Span::styled(
-                "Hot-RS",
-                Style::default()
-                    .fg(theme::mix(theme::LIME, theme::TEXT, 0.15))
-                    .bg(theme::SURFACE)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "-Launcher",
-                Style::default()
-                    .fg(theme::mix(theme::GREEN, theme::CYAN, 0.4))
-                    .bg(theme::SURFACE),
-            ),
-        ]);
-        let word_rect = Rect {
-            x: area.x,
-            y: area.y + 5,
-            width: area.width,
-            height: 1,
-        };
-        frame.render_widget(Paragraph::new(word).alignment(Alignment::Center), word_rect);
-    }
-    if area.height > 6 {
-        let version_rect = Rect {
-            x: area.x,
-            y: area.y + 6,
-            width: area.width,
-            height: 1,
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![Span::styled(
-                format!("v{}", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
-            )]))
-            .alignment(Alignment::Center),
-            version_rect,
-        );
-    }
-    let _ = app;
-}
-
 fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
-    frame.render_widget(
-        Block::default().style(Style::default().bg(theme::SURFACE)),
-        area,
-    );
+    let p = theme::palette();
+    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), area);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1)])
@@ -625,48 +633,50 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     if app.search.open {
         match app.search.focus {
             SearchFocus::Input => {
-                spans.extend(hint("type", lang.pick("query", "查询"), theme::SURFACE));
-                spans.extend(hint("enter", lang.pick("search", "搜索"), theme::SURFACE));
-                spans.extend(hint("tab", lang.pick("results", "结果"), theme::SURFACE));
+                spans.extend(hint("type", lang.pick("query", "查询"), p.surface));
+                spans.extend(hint("enter", lang.pick("search", "搜索"), p.surface));
+                spans.extend(hint("tab", lang.pick("results", "结果"), p.surface));
             }
             SearchFocus::Results => {
-                spans.extend(hint("↑↓", lang.pick("select", "选择"), theme::SURFACE));
-                spans.extend(hint("enter", lang.pick("install", "安装"), theme::SURFACE));
-                spans.extend(hint("o", lang.pick("open", "打开"), theme::SURFACE));
-                spans.extend(hint("tab", lang.pick("edit", "编辑"), theme::SURFACE));
+                spans.extend(hint("↑↓", lang.pick("select", "选择"), p.surface));
+                spans.extend(hint("enter", lang.pick("install", "安装"), p.surface));
+                spans.extend(hint("o", lang.pick("open", "打开"), p.surface));
+                spans.extend(hint("tab", lang.pick("edit", "编辑"), p.surface));
             }
         }
-        spans.extend(hint("esc", lang.pick("close", "关闭"), theme::SURFACE));
+        spans.extend(hint("esc", lang.pick("close", "关闭"), p.surface));
     } else if app.modal.is_some() {
-        spans.extend(hint("↑↓", lang.pick("move", "移动"), theme::SURFACE));
-        spans.extend(hint("enter", lang.pick("confirm", "确认"), theme::SURFACE));
-        spans.extend(hint("esc", lang.pick("close", "关闭"), theme::SURFACE));
+        spans.extend(hint("↑↓", lang.pick("move", "移动"), p.surface));
+        spans.extend(hint("enter", lang.pick("confirm", "确认"), p.surface));
+        spans.extend(hint("esc", lang.pick("close", "关闭"), p.surface));
     } else {
         let mut items: Vec<(&str, &str)> = Vec::new();
         if app.job.as_ref().is_some_and(JobView::is_running) {
-            items.push(("c", "cancel"));
+            items.push(("c", lang.pick("cancel", "取消")));
         } else if app.job.as_ref().is_some_and(|job| job.finished.is_some()) {
-            items.push(("esc", "dismiss"));
+            items.push(("esc", lang.pick("dismiss", "关闭")));
         }
         items.extend(match app.screen {
             Screen::Dashboard => vec![
                 ("enter", lang.pick("play", "启动")),
                 ("n", lang.pick("new version", "新版本")),
                 ("i", lang.pick("loader", "加载器")),
-                ("s", lang.pick("search mods", "搜索模组")),
+                ("s", lang.pick("mods", "模组")),
+                (":", lang.pick("commands", "命令")),
             ],
             Screen::Versions => vec![
-                ("↑↓", lang.pick("select", "选择")),
                 ("enter", lang.pick("play", "启动")),
-                ("v", lang.pick("set active", "设为活跃")),
+                ("v", lang.pick("active", "活跃")),
+                ("K", lang.pick("config", "配置")),
+                ("I", lang.pick("import", "导入")),
+                ("B", lang.pick("backup", "备份")),
                 ("i", lang.pick("loader", "加载器")),
-                ("n", lang.pick("new version", "新版本")),
             ],
             Screen::Mods => vec![
-                ("↑↓", lang.pick("select", "选择")),
                 ("space", lang.pick("toggle", "启停")),
                 ("x", lang.pick("remove", "卸载")),
                 ("s", lang.pick("browse", "浏览")),
+                ("u", lang.pick("updates", "更新")),
                 ("O", lang.pick("optimize", "优化")),
             ],
             Screen::Content => match app.content_kind {
@@ -676,27 +686,16 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     ("i", lang.pick("import", "导入")),
                     ("x", lang.pick("delete", "删除")),
                     ("o", lang.pick("folder", "目录")),
-                    ("v", lang.pick("version", "版本")),
                 ],
-                ContentKind::ResourcePacks => vec![
+                ContentKind::ResourcePacks | ContentKind::Shaders => vec![
                     ("t", lang.pick("tab", "切换")),
                     ("d", lang.pick("browse", "浏览")),
                     ("space", lang.pick("toggle", "启停")),
                     ("i", lang.pick("import", "导入")),
                     ("x", lang.pick("delete", "删除")),
-                    ("o", lang.pick("folder", "目录")),
-                ],
-                ContentKind::Shaders => vec![
-                    ("t", lang.pick("tab", "切换")),
-                    ("d", lang.pick("browse", "浏览")),
-                    ("space", lang.pick("toggle", "启停")),
-                    ("i", lang.pick("import", "导入")),
-                    ("x", lang.pick("delete", "删除")),
-                    ("o", lang.pick("folder", "目录")),
                 ],
             },
             Screen::Accounts => vec![
-                ("↑↓", lang.pick("select", "选择")),
                 ("a", lang.pick("offline", "离线")),
                 ("m", lang.pick("login", "登录")),
                 ("d", lang.pick("default", "默认")),
@@ -706,6 +705,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 ("↑↓", lang.pick("field", "选项")),
                 ("←→", lang.pick("change", "调整")),
                 ("enter", lang.pick("edit", "编辑")),
+                ("a", lang.pick("auto RAM", "推荐内存")),
                 ("R", lang.pick("reset", "重置")),
             ],
             Screen::Logs => vec![
@@ -718,27 +718,32 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 ("g", lang.pick("github", "github")),
                 ("b", lang.pick("codeberg", "codeberg")),
             ],
+            Screen::Tools => vec![
+                ("↑↓", lang.pick("select", "选择")),
+                ("enter", lang.pick("run", "运行")),
+                ("d", lang.pick("doctor", "诊断")),
+                ("t", lang.pick("speedtest", "测速")),
+                ("p", lang.pick("prune", "清理")),
+            ],
         });
-        // Reserve room for the always-present help and quit hints (20 cells
-        // plus a little breathing room).
-        let budget = area.width.saturating_sub(22) as usize;
+        let budget = area.width.saturating_sub(24) as usize;
         let mut used = 0usize;
         for (key, what) in items {
-            let cost = key.chars().count() + what.chars().count() + 5;
+            let cost = theme::display_width(key) + theme::display_width(what) + 5;
             if used + cost > budget {
                 break;
             }
-            spans.extend(hint(key, what, theme::SURFACE));
+            spans.extend(hint(key, what, p.surface));
             used += cost;
         }
-        if used + 14 <= budget {
-            spans.extend(hint("tab", lang.pick("switch", "切换"), theme::SURFACE));
+        if used + 15 <= budget {
+            spans.extend(hint("ctrl+p", lang.pick("palette", "命令"), p.surface));
         }
-        spans.extend(hint("?", lang.pick("help", "帮助"), theme::SURFACE));
-        spans.extend(hint("q", lang.pick("quit", "退出"), theme::SURFACE));
+        spans.extend(hint("?", lang.pick("help", "帮助"), p.surface));
+        spans.extend(hint("q", lang.pick("quit", "退出"), p.surface));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::SURFACE)),
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(p.surface)),
         chunks[0],
     );
 
@@ -752,26 +757,22 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 " ● ".to_string()
             },
             Style::default()
-                .fg(theme::mix(
-                    status_color,
-                    theme::TEXT,
-                    theme::pulse(t, 1.6) * 0.2,
-                ))
-                .bg(theme::SURFACE)
+                .fg(status_color)
+                .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             status,
             Style::default()
                 .fg(status_color)
-                .bg(theme::SURFACE)
+                .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         ),
     ];
     if area.width >= 80 && !app.job.as_ref().is_some_and(JobView::is_running) {
         left_spans.push(Span::styled(
             format!("  {}", app.game_dir.display()),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            Style::default().fg(p.text_faint).bg(p.surface),
         ));
     }
     let left = Line::from(left_spans);
@@ -780,66 +781,63 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         vec![
             Span::styled(
                 format!(
-                    "{} {}  ·  ",
-                    lang.pick("src", "源"),
-                    match app.settings.source.as_str() {
-                        "official" => lang.pick("official", "官方"),
-                        "bmcl" => "BMCL",
-                        _ => lang.pick("auto", "自动"),
-                    }
+                    "{} · {}  ·  ",
+                    app.theme_id().label(lang),
+                    app.ux_mode().badge(lang),
                 ),
-                Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+                Style::default().fg(p.text_faint).bg(p.surface),
             ),
             Span::styled(
                 format!(
                     "↻ {}  ·  {clock}",
                     theme::format_duration(app.session_start.elapsed())
                 ),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                Style::default().fg(p.text_dim).bg(p.surface),
             ),
         ]
     } else {
         vec![Span::styled(
             clock,
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+            Style::default().fg(p.text_dim).bg(p.surface),
         )]
     };
-    let right = Line::from(right_spans);
     let bottom = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Min(12),
-            Constraint::Length(if area.width >= 80 { 40 } else { 18 }),
+            Constraint::Length(if area.width >= 80 { 44 } else { 18 }),
         ])
         .split(chunks[1]);
     frame.render_widget(
-        Paragraph::new(left).style(Style::default().bg(theme::SURFACE)),
+        Paragraph::new(left).style(Style::default().bg(p.surface)),
         bottom[0],
     );
     frame.render_widget(
-        Paragraph::new(right)
+        Paragraph::new(Line::from(right_spans))
             .alignment(Alignment::Right)
-            .style(Style::default().bg(theme::SURFACE)),
+            .style(Style::default().bg(p.surface)),
         bottom[1],
     );
+    let _ = t;
 }
 
 fn render_job_panel(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let Some(job) = app.job.as_ref() else {
         return;
     };
+    let p = theme::palette();
     let lang = app.lang();
     let (status_color, status_text) = match &job.finished {
-        None => (theme::GOLD, lang.pick("RUNNING", "进行中")),
-        Some(Ok(_)) => (theme::GREEN, lang.pick("COMPLETE", "完成")),
-        Some(Err(_)) => (theme::RED, lang.pick("FAILED", "失败")),
+        None => (p.gold, lang.pick("RUNNING", "进行中")),
+        Some(Ok(_)) => (p.green, lang.pick("COMPLETE", "完成")),
+        Some(Err(_)) => (p.red, lang.pick("FAILED", "失败")),
     };
     let block = panel(
         format!("{} · {}", status_text, job.title),
         status_color,
         job.finished.is_none(),
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -856,6 +854,7 @@ fn render_job_panel(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         ])
         .split(inner);
 
+    // Row 0: phase stepper + source/chunked badges
     let phase_total = job.phase_total.max(1);
     let phase_index = job.phase_index.min(phase_total);
     let mut phase_spans = Vec::new();
@@ -872,115 +871,166 @@ fn render_job_panel(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             },
             Style::default()
                 .fg(if done {
-                    theme::GREEN
+                    p.green
                 } else if active {
-                    theme::mix(theme::GOLD, theme::TEXT, theme::pulse(t, 2.4) * 0.3)
+                    p.gold
                 } else {
-                    theme::TEXT_FAINT
+                    p.text_faint
                 })
-                .bg(theme::SURFACE),
+                .bg(p.surface),
         ));
     }
     phase_spans.push(Span::styled(
         format!(
-            "  {}  ·  {}/{}  ·  {}",
-            theme::truncate_chars(i18n::localize_job_phase(lang, &job.phase_label), 30),
+            " {}  ·  {}/{}  ·  {}",
+            theme::truncate_chars(i18n::localize_job_phase(lang, &job.phase_label), 28),
             phase_index,
             phase_total,
             theme::format_duration(job.elapsed())
         ),
-        Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+        Style::default().fg(p.text_dim).bg(p.surface),
     ));
+    if let Some(src) = job.batch_source.as_deref() {
+        phase_spans.push(Span::styled("  ", Style::default().bg(p.surface)));
+        phase_spans.push(badge(src.to_ascii_uppercase(), p.cyan, p.surface));
+    }
+    if job.batch_chunked {
+        phase_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+        phase_spans.push(badge(lang.pick("CHUNKED", "分片"), p.purple, p.surface));
+    }
+    if job.batch_retries > 0 {
+        phase_spans.push(Span::styled(
+            format!("  ↻{}", job.batch_retries),
+            Style::default().fg(p.gold).bg(p.surface),
+        ));
+    }
     frame.render_widget(
-        Paragraph::new(Line::from(phase_spans)).style(Style::default().bg(theme::SURFACE)),
+        Paragraph::new(Line::from(phase_spans)).style(Style::default().bg(p.surface)),
         rows[0],
     );
 
-    let ratio = if job.phase_total > 1 || job.finished.is_some() {
+    // Row 1: smooth gradient bar + percentage + ETA
+    let ratio = if job.phase_total > 1
+        || job.finished.is_some()
+        || job.batch_total_bytes > 0
+        || job.batch_total_files > 0
+    {
         Some(job.display_ratio)
     } else {
         job.latest.as_ref().map(|_| job.display_ratio)
     };
-    let bar_width = inner.width.saturating_sub(10).max(8);
+    let eta_text = job
+        .remaining_bytes()
+        .filter(|_| job.finished.is_none())
+        .map(|rem| format!("  ETA {}", theme::format_eta(rem, job.rate)))
+        .unwrap_or_default();
+    let suffix_len = 7 + eta_text.chars().count();
+    let bar_width = inner.width.saturating_sub(suffix_len as u16 + 2).max(8);
     let mut bar_spans = widgets::progress_spans(
         ratio,
         bar_width,
         status_color,
-        theme::mix(status_color, theme::CYAN, 0.45),
+        theme::mix(status_color, p.cyan, 0.45),
         t,
-        theme::SURFACE,
+        p.surface,
     );
     if let Some(ratio) = ratio {
         bar_spans.push(Span::styled(
-            format!("  {:>3.0}%", ratio * 100.0),
+            format!(" {:>3.0}%", ratio * 100.0),
             Style::default()
-                .fg(theme::mix(status_color, theme::TEXT, 0.25))
-                .bg(theme::SURFACE)
+                .fg(theme::mix(status_color, p.text, 0.25))
+                .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         ));
     } else {
         bar_spans.push(Span::styled(
             "  ···",
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ));
+    }
+    if !eta_text.is_empty() {
+        bar_spans.push(Span::styled(
+            eta_text,
+            Style::default().fg(p.text_faint).bg(p.surface),
         ));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(bar_spans)).style(Style::default().bg(theme::SURFACE)),
+        Paragraph::new(Line::from(bar_spans)).style(Style::default().bg(p.surface)),
         rows[1],
     );
 
+    // Row 2: rich telemetry strip (bytes, files, speed, workers, cancel)
+    let bytes_text = if job.batch_total_bytes > 0 {
+        format!(
+            " ↓ {}/{} ",
+            theme::format_bytes(job.batch_done_bytes),
+            theme::format_bytes(job.batch_total_bytes)
+        )
+    } else {
+        format!(" ↓ {} ", theme::format_bytes(job.total_bytes))
+    };
+    let files_text = if job.batch_total_files > 0 {
+        format!(
+            "· {}/{} {} ",
+            job.batch_done_files,
+            job.batch_total_files,
+            lang.pick("files", "个文件")
+        )
+    } else {
+        format!("· {} {} ", job.done_files, lang.pick("files", "个文件"))
+    };
     let mut stats = vec![
-        Span::styled(
-            format!("  ↓ {} ", theme::format_bytes(job.total_bytes)),
-            Style::default().fg(theme::CYAN).bg(theme::SURFACE),
-        ),
-        Span::styled(
-            format!("· {} {} ", job.done_files, lang.pick("files", "个文件")),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
-        ),
+        Span::styled(bytes_text, Style::default().fg(p.cyan).bg(p.surface)),
+        Span::styled(files_text, Style::default().fg(p.text_dim).bg(p.surface)),
     ];
-    if job.rate > 1024.0 {
+    if job.rate > 512.0 {
         stats.push(Span::styled(
-            format!("· {}/s ", theme::format_bytes(job.rate as u64)),
-            Style::default().fg(theme::GREEN).bg(theme::SURFACE),
+            format!("· {} ", theme::format_speed(job.rate)),
+            Style::default()
+                .fg(p.green)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
         ));
     }
-    if job.active_files > 0 {
+    let workers = job.batch_active_workers.max(job.active_files);
+    if workers > 0 && job.finished.is_none() {
         stats.push(Span::styled(
-            format!("· {} {} ", job.active_files, lang.pick("active", "活跃")),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            format!("· {workers} {} ", lang.pick("workers", "并发")),
+            Style::default().fg(p.text_faint).bg(p.surface),
         ));
     }
     if let Some(latest) = job.current_transfer() {
-        if let Some(total) = latest.total.filter(|total| *total > 0) {
-            let percent = if latest.done {
-                100.0
-            } else {
-                (latest.bytes as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
-            };
+        if job.batch_total_files == 0 {
+            if let Some(total) = latest.total.filter(|total| *total > 0) {
+                let percent = if latest.done {
+                    100.0
+                } else {
+                    (latest.bytes as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+                };
+                stats.push(Span::styled(
+                    format!("· {percent:.0}% "),
+                    Style::default()
+                        .fg(theme::mix(p.cyan, p.text, 0.2))
+                        .bg(p.surface),
+                ));
+            }
             stats.push(Span::styled(
-                format!("· {percent:.0}% "),
-                Style::default()
-                    .fg(theme::mix(theme::CYAN, theme::TEXT, 0.2))
-                    .bg(theme::SURFACE),
+                format!(
+                    "· {}",
+                    theme::truncate_chars(&file_label(lang, &latest.label), 24)
+                ),
+                Style::default().fg(p.text_faint).bg(p.surface),
             ));
         }
-        stats.push(Span::styled(
-            format!(
-                "· {}",
-                theme::truncate_chars(&file_label(lang, &latest.label), 28)
-            ),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
-        ));
     }
     if job.finished.is_none() {
         stats.push(Span::styled(
             lang.pick("  [c] cancel", "  [c] 取消"),
-            Style::default().fg(theme::GOLD).bg(theme::SURFACE),
+            Style::default().fg(p.gold).bg(p.surface),
         ));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(stats)).style(Style::default().bg(theme::SURFACE)),
+        Paragraph::new(Line::from(stats)).style(Style::default().bg(p.surface)),
         rows[2],
     );
     if job.finished.is_none() {
@@ -996,6 +1046,7 @@ fn render_job_panel(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         );
     }
 
+    // Row 3: log tail + throughput sparkline
     if rows[3].height > 0 {
         let message = match &job.finished {
             Some(Ok(message)) => i18n::localize_job_result(lang, message),
@@ -1007,15 +1058,15 @@ fn render_job_panel(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 .unwrap_or_else(|| job.phase_label.clone()),
         };
         let color = match &job.finished {
-            Some(Ok(_)) => theme::GREEN,
-            Some(Err(_)) => theme::RED,
-            None => theme::TEXT_DIM,
+            Some(Ok(_)) => p.green,
+            Some(Err(_)) => p.red,
+            None => p.text_dim,
         };
         let show_spark = job.rate_history.len() > 1 && rows[3].width > 36;
         let split = Layout::default()
             .direction(Direction::Horizontal)
             .constraints(if show_spark {
-                vec![Constraint::Min(18), Constraint::Length(22)]
+                vec![Constraint::Min(18), Constraint::Length(24)]
             } else {
                 vec![Constraint::Min(18)]
             })
@@ -1023,7 +1074,7 @@ fn render_job_panel(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
                 format!(
-                    "  {}{}",
+                    " {}{}",
                     if job.finished.is_some() {
                         lang.pick("esc dismiss  ·  ", "esc 关闭  ·  ")
                     } else {
@@ -1031,9 +1082,9 @@ fn render_job_panel(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     },
                     theme::truncate_chars(&message, split[0].width as usize)
                 ),
-                Style::default().fg(color).bg(theme::SURFACE),
+                Style::default().fg(color).bg(p.surface),
             )]))
-            .style(Style::default().bg(theme::SURFACE)),
+            .style(Style::default().bg(p.surface)),
             split[0],
         );
         if show_spark {
@@ -1041,8 +1092,8 @@ fn render_job_panel(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 .data(job.rate_history.iter().copied())
                 .style(
                     Style::default()
-                        .fg(theme::mix(theme::GREEN, theme::SURFACE, 0.15))
-                        .bg(theme::SURFACE),
+                        .fg(theme::mix(p.green, p.cyan, 0.25))
+                        .bg(p.surface),
                 );
             frame.render_widget(sparkline, split[1]);
         }
@@ -1059,7 +1110,8 @@ fn file_label(lang: i18n::Lang, label: &str) -> String {
     }
 }
 
-fn render_toasts(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+fn render_toasts(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
+    let p = theme::palette();
     let width = area.width.saturating_sub(4).min(52);
     if width < 24 {
         return;
@@ -1089,28 +1141,24 @@ fn render_toasts(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             height: 3,
         };
         let (color, icon) = match toast.level {
-            LogLevel::Ok => (theme::GREEN, "✓"),
-            LogLevel::Warn => (theme::GOLD, "!"),
-            LogLevel::Error => (theme::RED, "✕"),
-            LogLevel::Debug => (theme::TEXT_FAINT, "·"),
-            LogLevel::Info => (theme::CYAN, "i"),
+            LogLevel::Ok => (p.green, "✓"),
+            LogLevel::Warn => (p.gold, "!"),
+            LogLevel::Error => (p.red, "✕"),
+            LogLevel::Debug => (p.text_faint, "·"),
+            LogLevel::Info => (p.cyan, "i"),
         };
         let fade = exit * 0.85;
-        let color = theme::mix(color, theme::BG, fade);
+        let color = theme::mix(color, p.bg, fade);
         frame.render_widget(Clear, rect);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(
                 Style::default()
-                    .fg(theme::mix(
-                        color,
-                        theme::BG,
-                        0.25 + theme::pulse(t, 2.0) * 0.08,
-                    ))
-                    .bg(theme::SURFACE),
+                    .fg(theme::mix(color, p.border, 0.35))
+                    .bg(p.surface),
             )
-            .style(Style::default().bg(theme::SURFACE));
+            .style(Style::default().bg(p.surface));
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
         let line = Line::from(vec![
@@ -1118,18 +1166,18 @@ fn render_toasts(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 format!(" {icon} "),
                 Style::default()
                     .fg(color)
-                    .bg(theme::SURFACE)
+                    .bg(p.surface)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 theme::truncate_chars(&toast.text, inner.width.saturating_sub(3) as usize),
                 Style::default()
-                    .fg(theme::mix(theme::TEXT, color, 0.15))
-                    .bg(theme::SURFACE),
+                    .fg(theme::mix(p.text, color, 0.12))
+                    .bg(p.surface),
             ),
         ]);
         frame.render_widget(
-            Paragraph::new(line).style(Style::default().bg(theme::SURFACE)),
+            Paragraph::new(line).style(Style::default().bg(p.surface)),
             inner,
         );
         register_mouse(rect, MouseAction::Noop);
@@ -1140,6 +1188,7 @@ fn render_particles(frame: &mut Frame, app: &App, area: Rect) {
     if app.particles.is_empty() || area.width == 0 || area.height == 0 {
         return;
     }
+    let p = theme::palette();
     let buffer: &mut Buffer = frame.buffer_mut();
     for particle in &app.particles {
         let x = area.x as f64 + particle.x * area.width as f64;
@@ -1153,7 +1202,7 @@ fn render_particles(frame: &mut Frame, app: &App, area: Rect) {
             continue;
         }
         let ratio = (particle.life / particle.max_life).clamp(0.0, 1.0);
-        let color = theme::mix(theme::BG, particle.color, ratio);
+        let color = theme::mix(p.bg, particle.color, ratio);
         if let Some(cell) = buffer.cell_mut((x, y)) {
             cell.set_symbol(&particle.glyph.to_string());
             cell.set_fg(color);
@@ -1162,75 +1211,65 @@ fn render_particles(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_splash(frame: &mut Frame, area: Rect, app: &App) {
-    frame.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
-    let width = area.width as usize;
-    let height = area.height as usize;
-    let buffer = frame.buffer_mut();
-    for index in 0..70usize {
-        let x = (index * 73 + 11) % width.max(1);
-        let y = (index * 37 + 5) % height.max(1);
-        let twinkle = ((index as f64 * 0.7 + app.anim_time() * 2.2).sin() * 0.5 + 0.5).powf(4.0);
-        if twinkle < 0.08 {
-            continue;
-        }
-        let color = theme::mix(theme::BG, theme::TEXT_FAINT, 0.2 + twinkle * 0.55);
-        let glyph = if index % 11 == 0 { "✦" } else { "·" };
-        if let Some(cell) = buffer.cell_mut((area.x + x as u16, area.y + y as u16)) {
-            cell.set_symbol(glyph);
-            cell.set_fg(color);
-        }
-    }
-
-    let panel = centered_rect(area, 90, 58, 15);
-    if panel.width < 24 || panel.height < 10 {
+    let p = theme::palette();
+    frame.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
+    let panel_rect = centered_rect(area, 86, 56, 12);
+    if panel_rect.width < 24 || panel_rect.height < 9 {
         return;
     }
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::mix(
-            theme::GREEN,
-            theme::CYAN,
-            0.4 + theme::pulse(app.anim_time(), 2.0) * 0.2,
-        )))
-        .style(Style::default().bg(theme::SURFACE));
-    let inner = block.inner(panel);
-    frame.render_widget(block, panel);
+        .border_style(Style::default().fg(theme::mix(p.green, p.cyan, 0.45)))
+        .style(Style::default().bg(p.surface));
+    let inner = block.inner(panel_rect);
+    frame.render_widget(block, panel_rect);
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(6),
-            Constraint::Length(1),
             Constraint::Length(2),
             Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(2),
             Constraint::Min(0),
         ])
         .split(inner);
-    let logo = Paragraph::new(creeper_lines(app.anim_time()))
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(
+            "◈  HOT-RS-LAUNCHER  ◈",
+            Style::default()
+                .fg(p.text_dim)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        )]))
         .alignment(Alignment::Center)
-        .style(Style::default().bg(theme::SURFACE));
-    frame.render_widget(logo, rows[0]);
+        .style(Style::default().bg(p.surface)),
+        rows[0],
+    );
     frame.render_widget(
         Paragraph::new(Line::from(theme::gradient_text_bg(
             "MINECRAFT",
-            theme::GREEN,
-            theme::CYAN,
-            theme::SURFACE,
-            app.anim_time() * 1.3,
+            p.green,
+            p.cyan,
+            p.surface,
+            app.anim_time() * 1.1,
             true,
         )))
         .alignment(Alignment::Center)
-        .style(Style::default().bg(theme::SURFACE)),
+        .style(Style::default().bg(p.surface)),
         rows[1],
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![Span::styled(
-            app.lang()
-                .pick("a terminal-native launcher", "原生终端 Minecraft 启动器"),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            app.lang().pick(
+                "CLI-ONLY · fast, modern, terminal-native",
+                "纯终端 · 极速现代 · CLI-ONLY 启动器",
+            ),
+            Style::default().fg(p.text_faint).bg(p.surface),
         )]))
         .alignment(Alignment::Center)
-        .style(Style::default().bg(theme::SURFACE)),
+        .style(Style::default().bg(p.surface)),
         rows[2],
     );
 
@@ -1241,100 +1280,56 @@ fn render_splash(frame: &mut Frame, area: Rect, app: &App) {
         .unwrap_or_default()
         .as_secs_f64();
     let ratio = (1.0 - remaining / total).clamp(0.0, 1.0);
-    let bar_width = inner.width.saturating_sub(8).clamp(10, 34);
+    let bar_width = inner.width.saturating_sub(10).clamp(10, 34);
     let mut spans = widgets::progress_spans(
         Some(ratio),
         bar_width,
-        theme::GREEN,
-        theme::CYAN,
+        p.green,
+        p.cyan,
         app.anim_time(),
-        theme::SURFACE,
+        p.surface,
     );
-    let dots = ".".repeat((app.frame as usize / 8) % 4);
     spans.push(Span::styled(
-        format!("  {}{dots}", app.lang().pick("loading", "加载中")),
-        Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+        format!("  {:>3.0}%", ratio * 100.0),
+        Style::default().fg(p.text_dim).bg(p.surface),
     ));
     frame.render_widget(
         Paragraph::new(Line::from(spans))
             .alignment(Alignment::Center)
-            .style(Style::default().bg(theme::SURFACE)),
+            .style(Style::default().bg(p.surface)),
         rows[3],
     );
     if rows[4].height > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
                 app.lang()
-                    .pick("press any key or click to skip", "按任意键或点击跳过"),
-                Style::default()
-                    .fg(theme::dim(theme::TEXT_FAINT, 0.25))
-                    .bg(theme::SURFACE),
+                    .pick("press any key or click to enter", "按任意键或点击进入"),
+                Style::default().fg(p.text_faint).bg(p.surface),
             )]))
             .alignment(Alignment::Center)
-            .style(Style::default().bg(theme::SURFACE)),
+            .style(Style::default().bg(p.surface)),
             rows[4],
         );
     }
 }
 
-fn creeper_lines(t: f64) -> Vec<Line<'static>> {
-    let bitmap = [
-        "..######..",
-        ".########.",
-        "##..##..##",
-        "##..##..##",
-        "##########",
-        "####..####",
-        "####..####",
-        "####..####",
-        "##########",
-        "..######..",
-    ];
-    let glow = 0.55 + theme::pulse(t, 1.3) * 0.45;
-    let mut lines = Vec::new();
-    for pair in bitmap.chunks(2) {
-        let top = pair[0].chars().collect::<Vec<_>>();
-        let bottom = pair[1].chars().collect::<Vec<_>>();
-        let mut spans = Vec::new();
-        for index in 0..10 {
-            let top_lit = top.get(index) == Some(&'#');
-            let bottom_lit = bottom.get(index) == Some(&'#');
-            let shade = 0.4 + index as f64 / 16.0;
-            let color = theme::mix(theme::GREEN_DARK, theme::LIME, shade * glow);
-            let (glyph, fg) = match (top_lit, bottom_lit) {
-                (true, true) => ("█", color),
-                (true, false) => ("▀", color),
-                (false, true) => ("▄", color),
-                (false, false) => (" ", theme::SURFACE),
-            };
-            spans.push(Span::styled(
-                glyph,
-                Style::default().fg(fg).bg(theme::SURFACE),
-            ));
-        }
-        lines.push(Line::from(spans));
-    }
-    lines.push(Line::from(""));
-    lines
-}
-
 fn render_too_small(frame: &mut Frame, area: Rect, app: &App) {
-    let t = app.anim_time();
-    let mut lines = vec![
+    let p = theme::palette();
+    let lines = vec![
         Line::from(""),
         Line::from(vec![Span::styled(
             "Hot-RS-Launcher",
             Style::default()
-                .fg(theme::GREEN)
-                .bg(theme::BG)
+                .fg(p.green)
+                .bg(p.bg)
                 .add_modifier(Modifier::BOLD),
         )]),
         Line::from(""),
         Line::from(vec![Span::styled(
             app.lang().pick("terminal too small", "终端窗口太小"),
             Style::default()
-                .fg(theme::GOLD)
-                .bg(theme::BG)
+                .fg(p.gold)
+                .bg(p.bg)
                 .add_modifier(Modifier::BOLD),
         )]),
         Line::from(""),
@@ -1346,7 +1341,7 @@ fn render_too_small(frame: &mut Frame, area: Rect, app: &App) {
                 area.width,
                 area.height
             ),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::BG),
+            Style::default().fg(p.text_dim).bg(p.bg),
         )]),
         Line::from(""),
         Line::from(vec![Span::styled(
@@ -1355,39 +1350,40 @@ fn render_too_small(frame: &mut Frame, area: Rect, app: &App) {
                 theme::spinner(app.frame),
                 app.lang().pick("resize the window", "请调整窗口大小")
             ),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::BG),
+            Style::default().fg(p.text_faint).bg(p.bg),
         )]),
     ];
-    let _ = t;
-    lines.push(Line::from(""));
     frame.render_widget(
         Paragraph::new(lines)
             .alignment(Alignment::Center)
-            .style(Style::default().bg(theme::BG)),
+            .style(Style::default().bg(p.bg)),
         area,
     );
 }
 
 pub fn screen_color(screen: Screen) -> Color {
+    let p = theme::palette();
     match screen {
-        Screen::Dashboard => theme::GREEN,
-        Screen::Versions => theme::CYAN,
-        Screen::Mods => theme::PURPLE,
-        Screen::Content => theme::ORANGE,
-        Screen::Accounts => theme::GOLD,
-        Screen::Settings => theme::BLUE,
-        Screen::Logs => theme::PINK,
-        Screen::About => theme::LIME,
+        Screen::Dashboard => p.green,
+        Screen::Versions => p.cyan,
+        Screen::Mods => p.purple,
+        Screen::Content => p.orange,
+        Screen::Accounts => p.gold,
+        Screen::Settings => p.blue,
+        Screen::Logs => p.pink,
+        Screen::About => p.lime,
+        Screen::Tools => p.gold,
     }
 }
 
 pub fn level_color(level: LogLevel) -> Color {
+    let p = theme::palette();
     match level {
-        LogLevel::Info => theme::CYAN,
-        LogLevel::Ok => theme::GREEN,
-        LogLevel::Warn => theme::GOLD,
-        LogLevel::Error => theme::RED,
-        LogLevel::Debug => theme::TEXT_FAINT,
+        LogLevel::Info => p.cyan,
+        LogLevel::Ok => p.green,
+        LogLevel::Warn => p.gold,
+        LogLevel::Error => p.red,
+        LogLevel::Debug => p.text_faint,
     }
 }
 
@@ -1414,6 +1410,7 @@ fn utc_clock() -> String {
 }
 
 pub fn log_line(log: &LogLine, width: u16) -> Line<'static> {
+    let p = theme::palette();
     let mins = log.at.as_secs() / 60;
     let secs = log.at.as_secs() % 60;
     let color = level_color(log.level);
@@ -1421,21 +1418,21 @@ pub fn log_line(log: &LogLine, width: u16) -> Line<'static> {
     Line::from(vec![
         Span::styled(
             format!("{mins:02}:{secs:02} "),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            Style::default().fg(p.text_faint).bg(p.surface),
         ),
         Span::styled(
             format!("{} ", level_icon(log.level)),
-            Style::default().fg(color).bg(theme::SURFACE),
+            Style::default().fg(color).bg(p.surface),
         ),
         Span::styled(
             theme::truncate_chars(&log.text, text_width),
             Style::default()
                 .fg(if log.level == LogLevel::Debug {
-                    theme::TEXT_FAINT
+                    p.text_faint
                 } else {
-                    theme::TEXT_DIM
+                    p.text_dim
                 })
-                .bg(theme::SURFACE),
+                .bg(p.surface),
         ),
     ])
 }
@@ -1989,7 +1986,7 @@ mod tests {
             life: 1.0,
             max_life: 1.0,
             glyph: '✦',
-            color: theme::GOLD,
+            color: theme::palette().gold,
         });
         assert!(render_at(&mut app, 100, 30).contains('✦'));
     }
@@ -2514,5 +2511,163 @@ mod tests {
         app.screen = Screen::Dashboard;
         app.toast(LogLevel::Warn, "A background task was cancelled safely.");
         println!("=== TOAST ===\n{}", render_at(&mut app, 90, 26));
+    }
+
+    #[test]
+    fn renders_all_themes_and_ux_modes_cleanly() {
+        use crate::tui::config::UxMode;
+        use crate::tui::theme::ThemeId;
+        let (mut app, _dir) = app_with_data();
+        app.splash_until = None;
+        for theme_id in ThemeId::ALL {
+            app.settings.theme = theme_id.code().into();
+            for mode in UxMode::ALL {
+                app.settings.ux_mode = mode.code().into();
+                app.screen = Screen::Dashboard;
+                let text = render_at(&mut app, 118, 34);
+                assert!(!text.trim().is_empty());
+                if mode == UxMode::Guided {
+                    assert!(text.contains("CHECKLIST"), "{text}");
+                } else if mode == UxMode::Expert {
+                    assert!(text.contains("LIVE CLI EQUIVALENT"), "{text}");
+                }
+            }
+        }
+        // Reset global theme back to default for sibling tests.
+        theme::set_theme(ThemeId::Emerald);
+    }
+
+    #[test]
+    fn command_palette_filters_and_executes_actions() {
+        let (mut app, _dir) = app_with_data();
+        app.splash_until = None;
+        app.screen = Screen::Dashboard;
+
+        // Open via Ctrl+P
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Some(Modal::CommandPalette(_))));
+        let rendered = render_at(&mut app, 110, 34);
+        assert!(rendered.contains("COMMAND PALETTE"), "{rendered}");
+
+        // Filter for "theme" and execute
+        for ch in "theme".chars() {
+            let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let before_theme = app.settings.theme.clone();
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        assert_ne!(app.settings.theme, before_theme);
+
+        // Open via `:` and jump to Tools
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        for ch in "nav-tools".chars() {
+            let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Tools);
+        theme::set_theme(theme::ThemeId::Emerald);
+    }
+
+    #[test]
+    fn tools_screen_renders_doctor_speedtest_prune_and_diagnosis() {
+        let (mut app, _dir) = app_with_data();
+        app.splash_until = None;
+        app.screen = Screen::Tools;
+
+        app.doctor_report = Some(crate::maintenance::doctor(&app.game_dir));
+        app.tools_cursor = 0;
+        let doc_text = render_at(&mut app, 110, 34);
+        assert!(doc_text.contains("DOCTOR"), "{doc_text}");
+        assert!(doc_text.contains("Platform"), "{doc_text}");
+
+        app.speedtest_results = vec![
+            crate::http::MirrorBenchmark {
+                id: "official".into(),
+                name: "Mojang Official".into(),
+                url: "https://launchermeta.mojang.com".into(),
+                latency_ms: Some(140),
+                bytes: 512_000,
+                speed_bps: 3_500_000.0,
+                error: None,
+            },
+            crate::http::MirrorBenchmark {
+                id: "bmcl".into(),
+                name: "BMCLAPI Mirror".into(),
+                url: "https://bmclapi2.bangbang93.com".into(),
+                latency_ms: Some(42),
+                bytes: 512_000,
+                speed_bps: 12_000_000.0,
+                error: None,
+            },
+        ];
+        app.speedtest_recommended = Some("bmcl".into());
+        app.tools_cursor = 1;
+        let st_text = render_at(&mut app, 110, 34);
+        assert!(st_text.contains("BMCLAPI"), "{st_text}");
+        assert!(st_text.contains("RECOMMENDED: bmcl"), "{st_text}");
+
+        app.prune_plan = Some(crate::maintenance::PrunePlan {
+            libraries: vec![app.game_dir.join("libraries/a.jar")],
+            assets: Vec::new(),
+            bytes: 4096,
+            unreadable: Vec::new(),
+        });
+        app.tools_cursor = 4;
+        let prune_text = render_at(&mut app, 110, 34);
+        assert!(prune_text.contains("4.0 KiB"), "{prune_text}");
+
+        app.last_diagnosis = Some(crate::diagnose::Diagnosis {
+            source: "crash-2026.txt".into(),
+            findings: vec![crate::diagnose::Finding {
+                severity: crate::diagnose::Severity::Error,
+                title: "内存不足".into(),
+                title_en: "Out of memory".into(),
+                detail: "OOM".into(),
+                hint: "增加内存".into(),
+                hint_en: "Raise --ram".into(),
+            }],
+            excerpt: Vec::new(),
+        });
+        app.tools_cursor = 5;
+        let diag_text = render_at(&mut app, 110, 34);
+        assert!(diag_text.contains("Out of memory"), "{diag_text}");
+
+        app.settings.language = "zh".into();
+        let zh_diag = render_at(&mut app, 110, 34);
+        let compact: String = zh_diag.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact.contains("内存不足"), "{zh_diag}");
+    }
+
+    #[test]
+    fn job_panel_renders_batch_telemetry_eta_and_chunked_badge() {
+        let (mut app, _dir) = app_with_data();
+        app.splash_until = None;
+        app.screen = Screen::Dashboard;
+        let mut job = JobView::new(77, "Download Minecraft 1.21.4");
+        job.on_phase(3, 4, "Libraries and natives".into());
+        job.on_batch(crate::progress::BatchEvent {
+            label: "Libraries".into(),
+            done_files: 40,
+            total_files: 80,
+            done_bytes: 20 * 1024 * 1024,
+            total_bytes: 40 * 1024 * 1024,
+            active_workers: 12,
+            source: "BMCLAPI".into(),
+            chunked: true,
+            retries: 2,
+        });
+        job.rate = 5.0 * 1024.0 * 1024.0;
+        let ratio = job.target_ratio().expect("blended phase+batch ratio");
+        assert!(
+            ratio > 0.6 && ratio < 0.66,
+            "expected blended ratio ~0.625, got {ratio}"
+        );
+        job.display_ratio = ratio;
+        app.job = Some(job);
+        let text = render_at(&mut app, 118, 34);
+        assert!(text.contains("BMCLAPI"), "{text}");
+        assert!(text.contains("CHUNKED"), "{text}");
+        assert!(text.contains("40/80"), "{text}");
+        assert!(text.contains("ETA"), "{text}");
     }
 }

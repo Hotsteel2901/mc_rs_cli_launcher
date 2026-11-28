@@ -12,6 +12,85 @@ use sha1::{Digest, Sha1};
 pub const MIN_RAM_MB: u32 = 128;
 pub const MAX_RAM_MB: u32 = 65_536;
 
+/// Detect total host physical memory in MiB (cached once per process).
+pub fn system_memory_mb() -> Option<u64> {
+    static MEM_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MEM_MB.get_or_init(detect_system_memory_mb)
+}
+
+#[cfg(target_os = "linux")]
+fn detect_system_memory_mb() -> Option<u64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kib / 1024);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn detect_system_memory_mb() -> Option<u64> {
+    let output = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let bytes: u64 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .ok()?;
+    Some(bytes / (1024 * 1024))
+}
+
+#[cfg(windows)]
+fn detect_system_memory_mb() -> Option<u64> {
+    let output = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let bytes: u64 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .ok()?;
+    Some(bytes / (1024 * 1024))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn detect_system_memory_mb() -> Option<u64> {
+    None
+}
+
+/// Recommend a balanced JVM heap allocation (`-Xmx`) in MiB based on physical
+/// host memory, inspired by HMCL's smart memory allocator: ~30% of host RAM,
+/// snapped to 512 MiB increments and bounded between 2 GiB and 8 GiB (or half
+/// of host RAM on low-memory systems).
+pub fn recommended_ram_mb() -> u32 {
+    recommended_ram_for_host(system_memory_mb())
+}
+
+pub fn recommended_ram_for_host(host_mb: Option<u64>) -> u32 {
+    let Some(total) = host_mb else {
+        return 4096;
+    };
+    if total <= 4096 {
+        return ((total / 2).clamp(1024, 2048) as u32 / 512).max(2) * 512;
+    }
+    let target = ((total as f64 * 0.30) as u64).clamp(2048, 8192);
+    let snapped = ((target + 256) / 512) * 512;
+    (snapped as u32).clamp(MIN_RAM_MB, MAX_RAM_MB)
+}
+
 /// Detect OS name (matches Mojang naming).
 pub fn os_name() -> &'static str {
     if cfg!(windows) {

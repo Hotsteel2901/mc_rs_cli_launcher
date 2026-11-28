@@ -16,11 +16,13 @@ use crate::error::{AppError, AppResult};
 use crate::http;
 use crate::util;
 
-pub const LOADERS: [&str; 3] = ["fabric", "forge", "neoforge"];
+pub const LOADERS: [&str; 4] = ["fabric", "quilt", "forge", "neoforge"];
 pub const MARKER_FILE: &str = "instance.json";
 
-/// Optional metadata stored inside an instance directory.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Optional metadata & per-instance launch overrides stored inside an instance
+/// directory (`versions/<id>/instance.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct InstanceMarker {
     /// The Minecraft version the instance is based on.
     pub base: Option<String>,
@@ -31,13 +33,34 @@ pub struct InstanceMarker {
     pub name: Option<String>,
     /// Where the instance came from, for example "modrinth".
     pub pack: Option<String>,
+    /// Per-instance RAM allocation override (`-Xmx`, in MiB).
+    pub ram_mb: Option<u32>,
+    /// Per-instance Java executable override.
+    pub java: Option<String>,
+    /// Per-instance GC preset override (`auto`, `g1`, `zgc`, ...).
+    pub gc: Option<String>,
+    /// Per-instance extra JVM flags.
+    pub jvm_args: Option<String>,
+    /// Per-instance window width / height overrides.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// Per-instance fullscreen override.
+    pub fullscreen: Option<bool>,
+    /// Per-instance default server address for quick join.
+    pub server: Option<String>,
+    /// Optional user note shown in CLI and TUI.
+    pub notes: Option<String>,
+    /// Total locally recorded play time in seconds.
+    pub play_time_secs: u64,
+    /// Total locally recorded launch count.
+    pub launch_count: u64,
 }
 
 fn string_field(value: &serde_json::Value, key: &str) -> Option<String> {
     value
         .get(key)
         .and_then(|v| v.as_str())
-        .map(|v| v.to_string())
+        .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
 }
 
@@ -51,24 +74,78 @@ impl InstanceMarker {
             loader_version: string_field(&value, "loader_version"),
             name: string_field(&value, "name"),
             pack: string_field(&value, "pack"),
+            ram_mb: value
+                .get("ram_mb")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as u32).clamp(util::MIN_RAM_MB, util::MAX_RAM_MB)),
+            java: string_field(&value, "java"),
+            gc: string_field(&value, "gc"),
+            jvm_args: string_field(&value, "jvm_args"),
+            width: value
+                .get("width")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32),
+            height: value
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32),
+            fullscreen: value.get("fullscreen").and_then(|v| v.as_bool()),
+            server: string_field(&value, "server"),
+            notes: string_field(&value, "notes"),
+            play_time_secs: value
+                .get("play_time_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            launch_count: value
+                .get("launch_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
         })
     }
 
     pub fn write(&self, instance_dir: &Path) -> AppResult<()> {
         fs::create_dir_all(instance_dir)?;
-        let value = serde_json::json!({
-            "base": self.base,
-            "loader": self.loader,
-            "loader_version": self.loader_version,
-            "name": self.name,
-            "pack": self.pack,
-        });
-        util::atomic_write(
-            &instance_dir.join(MARKER_FILE),
-            &serde_json::to_vec_pretty(&value)?,
-        )?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        util::atomic_write(&instance_dir.join(MARKER_FILE), &bytes)?;
         Ok(())
     }
+
+    pub fn has_overrides(&self) -> bool {
+        self.ram_mb.is_some()
+            || self.java.is_some()
+            || self.gc.is_some()
+            || self.jvm_args.is_some()
+            || self.width.is_some()
+            || self.height.is_some()
+            || self.fullscreen.is_some()
+            || self.server.is_some()
+    }
+
+    pub fn clear_overrides(&mut self) {
+        self.ram_mb = None;
+        self.java = None;
+        self.gc = None;
+        self.jvm_args = None;
+        self.width = None;
+        self.height = None;
+        self.fullscreen = None;
+        self.server = None;
+    }
+}
+
+/// Record one completed launch session's duration on the instance's marker.
+pub fn record_session(game_dir: &Path, id: &str, elapsed_secs: u64) {
+    if util::validate_component(id).is_err() {
+        return;
+    }
+    let dir = game_dir.join("versions").join(id);
+    if !dir.is_dir() {
+        return;
+    }
+    let mut marker = InstanceMarker::read(&dir).unwrap_or_default();
+    marker.launch_count = marker.launch_count.saturating_add(1);
+    marker.play_time_secs = marker.play_time_secs.saturating_add(elapsed_secs);
+    let _ = marker.write(&dir);
 }
 
 /// Read the marker of an instance, if it has one.
@@ -158,6 +235,9 @@ pub struct InstanceDetail {
     pub mods_disabled: usize,
     pub last_played: Option<SystemTime>,
     pub name: Option<String>,
+    pub play_time_secs: u64,
+    pub launch_count: u64,
+    pub has_overrides: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -205,6 +285,20 @@ impl InstanceManager {
         Ok(self.versions_dir().join(id))
     }
 
+    /// Read per-instance overrides and telemetry from `versions/<id>/instance.json`.
+    pub fn read_config(&self, id: &str) -> InstanceMarker {
+        self.instance_dir(id)
+            .ok()
+            .and_then(|dir| InstanceMarker::read(&dir))
+            .unwrap_or_default()
+    }
+
+    /// Persist per-instance overrides and telemetry to `versions/<id>/instance.json`.
+    pub fn write_config(&self, id: &str, marker: &InstanceMarker) -> AppResult<()> {
+        let dir = self.instance_dir(id)?;
+        marker.write(&dir)
+    }
+
     pub fn base_of(&self, id: &str) -> String {
         instance_base(&self.game_dir, id)
     }
@@ -227,6 +321,11 @@ impl InstanceManager {
             "fabric" => profile["id"]
                 .as_str()?
                 .strip_prefix("fabric-loader-")?
+                .strip_suffix(&format!("-{base}"))
+                .map(|value| value.to_string()),
+            "quilt" => profile["id"]
+                .as_str()?
+                .strip_prefix("quilt-loader-")?
                 .strip_suffix(&format!("-{base}"))
                 .map(|value| value.to_string()),
             _ => {
@@ -267,7 +366,11 @@ impl InstanceManager {
         detail.total_size = total;
         detail.saves_size = saves;
         detail.loaders = self.loaders(id);
-        detail.name = marker_for(&self.game_dir, id).and_then(|marker| marker.name);
+        let marker = marker_for(&self.game_dir, id);
+        detail.name = marker.as_ref().and_then(|m| m.name.clone());
+        detail.play_time_secs = marker.as_ref().map(|m| m.play_time_secs).unwrap_or(0);
+        detail.launch_count = marker.as_ref().map(|m| m.launch_count).unwrap_or(0);
+        detail.has_overrides = marker.as_ref().is_some_and(InstanceMarker::has_overrides);
         detail.last_played = dir
             .join("logs")
             .join("latest.log")
@@ -617,6 +720,7 @@ impl InstanceManager {
 
         let key = match loader_name.as_deref() {
             Some("fabric") => Some("fabric-loader"),
+            Some("quilt") => Some("quilt-loader"),
             Some("forge") => Some("forge"),
             Some("neoforge") => Some("neoforge"),
             _ => None,
@@ -723,6 +827,7 @@ impl InstanceManager {
 
         let loader = [
             ("fabric-loader", "fabric"),
+            ("quilt-loader", "quilt"),
             ("forge", "forge"),
             ("neoforge", "neoforge"),
         ]
@@ -730,10 +835,10 @@ impl InstanceManager {
         .find(|(key, _)| index["dependencies"][*key].is_string())
         .map(|(_, loader)| (*loader).to_string());
         let loader_version = loader.as_deref().and_then(|loader| {
-            let key = if loader == "fabric" {
-                "fabric-loader"
-            } else {
-                loader
+            let key = match loader {
+                "fabric" => "fabric-loader",
+                "quilt" => "quilt-loader",
+                other => other,
             };
             index["dependencies"][key]
                 .as_str()
@@ -776,7 +881,8 @@ impl InstanceManager {
             // the base should not appear as a separately installed version.
             let _ = fs::remove_dir_all(&base_dir);
         }
-        let mut files = 0;
+        let mut files = 0usize;
+        let mut batch_items = Vec::new();
         for entry in index["files"].as_array().into_iter().flatten() {
             if entry["env"]["client"].as_str() == Some("unsupported") {
                 continue;
@@ -790,30 +896,35 @@ impl InstanceManager {
                 files += 1;
                 continue;
             }
-            let Some(url) = entry["downloads"]
+            let urls: Vec<String> = entry["downloads"]
                 .as_array()
-                .and_then(|urls| urls.first())
-                .and_then(|url| url.as_str())
-            else {
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let Some(primary_url) = urls.first().cloned() else {
                 continue;
             };
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            let fallback_urls = urls.into_iter().skip(1).collect();
             let label = target
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_default();
-            http::download_file(
-                url,
-                &target,
-                &label,
-                entry["hashes"]["sha1"].as_str(),
-                3,
-                true,
-            )
-            .map_err(AppError::Http)?;
+            batch_items.push(http::BatchItem {
+                url: primary_url,
+                fallback_urls,
+                dest: target,
+                label,
+                sha1: entry["hashes"]["sha1"].as_str().map(String::from),
+                expected_size: entry["fileSize"].as_u64(),
+            });
             files += 1;
+        }
+        if !batch_items.is_empty() {
+            http::download_batch(batch_items, http::BatchOptions::new("Modpack files", 16))
+                .map_err(AppError::Http)?;
         }
 
         // Publish the instance only after every file is in place: a network
@@ -830,6 +941,7 @@ impl InstanceManager {
             loader_version: loader_version.clone(),
             name: Some(pack_name.to_string()),
             pack: Some("modrinth".into()),
+            ..InstanceMarker::default()
         }
         .write(&dir)?;
         guard.keep();

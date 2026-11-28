@@ -1,5 +1,42 @@
 # 验证记录
 
+## 2026-11-28 · Hot-RS-Launcher 2.9.0（本地 Linux）
+
+本轮坚持 **CLI-ONLY** 原则且不引入任何新外部 crate，完成下载引擎极致优化、HMCL/Prism 风格能力补全、三种用户体验模式（`guided` / `standard` / `expert`）以及现代化 TUI 重新设计。
+
+| 验证项目 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 通过 |
+| 单元测试 | 161 / 161（另 1 个 `#[ignore]` 手动预览） |
+| CLI 集成测试 | 20 / 20 |
+| `cargo clippy --locked --all-targets -- -D warnings` | 通过（零警告） |
+| `cargo build --locked --release` | 通过（LTO 启用，零新增外部依赖） |
+| Release CLI 冒烟 | `--launcher-version`（2.9.0）、`--about`、`completions fish`、`doctor --json`（离线，包含 `Memory` 与 `Download source` 检查）、`tui` 与 `wizard` 在非 TTY 下立即拒绝退出（exit 1） |
+| 伪终端冒烟（120×36，真实 PTY） | ① `--mode guided --theme catppuccin`：跳过开场动画、`Ctrl+P` 打开命令面板、输入 `theme` 切换至 `tokyo`、`9` 进入工具与维护、`d` 运行体检、`6` 进入设置、`q` 退出码 0，验证备用屏进出与光标恢复以及 `launcher_tui.json` 持久化；② `--mode expert --theme nord`：自动跳过开场动画并直接渲染 `LIVE CLI EQUIVALENT` 与 `hot-rs-launcher play`，只读退出不写入脏配置；③ 中文配置（`language: "zh"`, `ux_mode: "guided"`）：正确渲染「引导模式」「命令面板」「工具与维护」并正常恢复终端 |
+
+本轮改动与新增自动测试覆盖：
+
+- **下载引擎极致优化（`src/http.rs` / `src/progress.rs` / `src/version.rs` / `src/fabric.rs` / `src/java.rs` / `src/quilt.rs` / `src/instance.rs`）**：
+  - 流式内联 SHA-1 边下边算（`BufWriter` 包装流式写入，取消二次读盘哈希）。
+  - 大文件分段并发 Range 下载（`>= 4 MiB`，最多 6 路并发，按偏移定位写入；支持 `--no-chunked` 关闭）与重试中段 `Range` 断点续传。
+  - 自适应下载源健康跟踪（EWMA 吞吐 + 连续失败熔断冷却）与扩展 BMCLAPI 镜像规则（新增 `maven.neoforged.net`、`files.minecraftforge.net`）。
+  - 统一 `download_batch` 批量调度器：并行缓存预筛、LPT 大文件优先、AIMD 并发自适应限流、去重 `mkdir`、掉队文件切换源单独重试、全局令牌桶限速（`--max-speed`）、CLI `indicatif` 实时进度条与 TUI 结构化 `BatchEvent` 遥测。
+  - 本地 TCP fixture 覆盖分段 Range、断点续传、全局限速、熔断回退、批量 LPT 与损坏校验拒收。
+- **HMCL / Prism 风格核心能力**：
+  - **Quilt 加载器**（`src/quilt.rs`）：`install-quilt`、`--quilt`、`--loader quilt` 及 `quilt.mod.json` 模组 ID 解析。
+  - **实例级配置与游玩统计**（`src/instance.rs` / `src/main.rs`）：`versions/<id>/instance.json` 支持 RAM/Java/GC/JVM 参数/窗口/全屏/直连服务器/备注覆盖与游玩时长、启动次数统计；`config` 子命令与 `play --dry-run` 继承/重置已通过离线集成测试。
+  - **宿主机物理内存探测与智能 `-Xmx` 推荐**（`src/util.rs`）：支持 Linux `/proc/meminfo`、macOS `sysctl`、Windows `GlobalMemoryStatusEx`，并在 `doctor`、`wizard` 和 TUI 设置 `[a]` 键接入。
+  - **Minecraft Server List Ping**（`src/ping.rs`）：原生 TCP SLP 协议握手查询服务器状态、延迟、人数与 MOTD，支持 `ping <host[:port]> [--json]`（本地 TCP 服务器集成测试通过）。
+  - **交互式 CLI 向导与镜像测速**：新增 `wizard`/`init` 与并发 `speedtest`。
+- **用户体验模式与现代化 TUI 重设计**：
+  - 三种体验模式（`guided` / `standard` / `expert`，`--mode`）：引导模式提供 4 步入门清单，标准模式保持清爽平衡，专家模式自动跳过开场动画并展示实时等效 CLI 命令预览。
+  - 5 套动态真彩色主题（`Emerald`、`Catppuccin`、`TokyoNight`、`Nord`、`Classic`，`--theme`），重构平静克制的建筑感边框、单行顶栏（含模式徽章与可点击 `Ctrl+P` 胶囊）、分组导航栏（`PLAY` / `CONTENT` / `SYSTEM`）。
+  - 全局**命令面板**（`Ctrl+P` / `:`，31 条模糊搜索命令）、全新**工具与维护**页（`9` 键，集成体检/测速/快速与深度修复/清理预览与应用/崩溃诊断/Java 21 & 17 托管安装）、7 行升级版下载遥测抽屉（阶段步进、混合进度、ETA、实时字节/文件/速度/并发、源与分片徽章、重试计数与 Sparkline），以及完整中英双语支持。
+
+未覆盖（需在真实目标环境人工验收）：真实外网 Mojang/BMCLAPI/Quilt/Modrinth 全量下载带宽基线、真实 Microsoft OAuth 登录与系统钥匙串交互、真实 Minecraft 图形客户端启动与游玩时长采集、Windows / macOS 实机终端色彩与按键差异。
+
+---
+
 ## 2026-10-26 · Hot-RS-Launcher 2.8.0（本地 Linux）
 
 本轮是加固与性能专项：安全解压、校验缓存、维护命令、代理支持和一批 TUI 修复。

@@ -4,11 +4,27 @@
 
 ```sh
 hot-rs-launcher tui
-hot-rs-launcher ui          # 别名
+hot-rs-launcher ui                                  # 别名
 hot-rs-launcher --dir ./minecraft tui
+hot-rs-launcher tui --mode guided --theme emerald   # 引导模式 + 翡翠深灰
+hot-rs-launcher tui --mode expert --theme tokyo     # 专家模式 + Tokyo Night
 ```
 
 需要交互式终端（stdin/stdout 都是 TTY）、ANSI 光标寻址能力和 UTF-8 字体；`TERM=dumb` 会被拒绝。在管道、CI 或 `--help` 式重定向下运行会直接报错退出，不会挂起。
+
+## 现代化设计原则与体验模式
+
+2.9.0 对 TUI 进行了全面现代化重构，始终恪守 **CLI-ONLY** 原则：
+
+- **分组导航与克制视觉层次**：去掉了高噪音巨型 ASCII 横幅与频闪霓虹边框，改用单行顶部 Chrome（品牌、版本、体验模式徽章、活跃实例、`Ctrl+P` 命令面板入口）、分组侧栏（`PLAY` / `CONTENT` / `SYSTEM`）与柔和的圆角卡片层次。
+- **三种用户体验模式（`ux_mode`）**：
+  - `guided`（引导模式）：在 Dashboard 呈现 4 步交互式上手清单（账号 → Minecraft 版本 → 模组加载器 → 启动游戏），点击或按快捷键一步步完成。
+  - `standard`（标准模式）：默认模式，展示启动台主卡、4 张核心状态卡（含物理内存比例与模组更新提示）、近期活动流与宽屏快捷操作栏。
+  - `expert`（专家模式）：自动跳过开场动画，在 Dashboard 实时呈现等效 CLI 启动命令（`$ hot-rs-launcher play ...`）与下载镜像健康遥测。
+- **五套动态配色主题（`theme`）**：`emerald`（翡翠深灰）、`catppuccin`（Catppuccin Mocha）、`tokyo`（Tokyo Night）、`nord`（北欧冰蓝）、`classic`（经典暗色），在设置或命令面板即时生效。
+- **全局命令面板（`Ctrl+P` 或 `:`）**：模糊搜索 30+ 条动作（启动、下载、切主题/模式/语言、测速、环境诊断、修复、清理缓存、安装 Java、跳转任意界面）。
+- **工具与维护中心（`9` 直达）**：把 CLI 维护与诊断能力直接集成到双栏交互视图，支持实时运行 `Doctor`、`Speedtest`（带延迟与吞吐对比条及一键应用推荐源）、`Repair`（快速/深度 SHA-1）、`Prune`（安全只读预览 + 确认清理）、`Diagnose` 崩溃分析与 Mojang Java 21/17 安装。
+- **高信息密度下载抽屉**：对接新下载引擎的 `BatchEvent`，展示跨阶段平滑进度条、实时字节/文件计数、实时速度、ETA、活跃并发线程、`BMCLAPI`/`OFFICIAL` 与 `CHUNKED` 分片徽章、重试计数与吞吐 Sparkline。
 
 ## 界面
 
@@ -55,16 +71,16 @@ hot-rs-launcher --dir ./minecraft tui
 
 | 区域 | 能力 |
 | --- | --- |
-| Dashboard | 活跃实例、账号、加载器、RAM、Java、版本/模组统计；一键启动；空目录引导 |
-| Versions | 本地版本列表、详情（基准版本、Java 要求、磁盘占用）、设为活跃、启动、下载远程版本、选择/安装 Fabric/Forge/NeoForge、重命名/复制/删除实例、导出 .mrpack |
-| Mods | 已安装模组列表、启用/禁用、卸载、Modrinth 浏览/搜索（默认浏览热门，可翻页和按 optimization 分类过滤）、安装、检查/应用 Modrinth 更新（`↑` 标记）、`O` 一键安装推荐优化模组 |
-| Content | 存档列表（名称、版本、模式、大小、图标）与备份/导入/删除；资源包列表（启用状态、pack_format、描述）与启停/导入/删除；光影列表（启用状态、大小、Iris/OptiFine 支持）与启停/导入/删除；`t` 切换三类，`d` 浏览下载，`o` 打开目录 |
-| Discover | 模组/资源包/光影的统一浏览下载层：默认浏览热门，输入关键词回车搜索，`[`/`]` 翻页，`b` 回到浏览，`c` 切换 optimization 分类，Enter 安装；光影结果标注 Iris/OptiFine |
+| Dashboard | UX 模式自适应启动台（Guided 引导清单 / Standard 状态卡+快捷栏 / Expert 实时 CLI 预览）、游玩时长与 `[CUSTOM]` 覆盖标记、一键启动 |
+| Versions | 本地实例列表（支持 Fabric/Quilt/NeoForge/Forge）、详情（游玩时长、启动次数、独立覆盖、备注、磁盘占用）、`K` 实例独立配置、`I` 导入 `.mrpack`、`B` 备份、`e` 导出、`R`/`c` 重命名/复制、`d` 删除 |
+| Mods | 已安装模组列表、启停、卸载、Modrinth 浏览/搜索、安装、检查/应用更新（`↑` 标记）、`O` 一键安装推荐优化模组 |
+| Content | 存档备份/导入/删除；资源包与光影包启停/浏览下载/导入/删除；`t` 切换三类，`d` 浏览，`o` 打开目录 |
 | Accounts | 账号列表、默认账号、离线账号、Microsoft 浏览器/设备码登录、登出 |
-| Settings | 界面语言（English / 中文）、内存、窗口尺寸、下载线程、官方/BMCLAPI 源、Java 运行时选择（带推荐项）、JVM 参数、GC 预设、减少动效、开场动画 |
+| Tools (`9`) | 环境诊断 (`Doctor`)、镜像测速与一键应用 (`Speedtest`)、快速/深度 SHA-1 修复 (`Repair`)、冗余缓存扫描与确认清理 (`Prune`)、崩溃日志分析 (`Diagnose`)、Java 21/17 安装 |
+| Settings | 语言、内存（`a` 智能推荐）、窗口尺寸、下载线程、下载源、Java 运行时选择器、JVM 参数、GC 预设、减少动效、开场动画、**体验模式**、**配色主题**、**全屏**、**下载限速**、**分片加速** |
 | Activity | 完整活动日志、实时追踪、暂停跟随、清空 |
-| 关于（About） | 版本、作者、GitHub（@Hotsteel2901）与 Codeberg（@hotsteel）仓库地址、许可证；`g` / `b` 在浏览器中打开 |
-| 全局 | 后台任务面板、分阶段进度、实时传输速度、每文件百分比、取消任务、Toast、帮助；底部状态栏与任务面板 |
+| About (`8`) | 版本、CLI-ONLY 徽章、作者、GitHub（@Hotsteel2901）与 Codeberg（@hotsteel）仓库地址、GPL-3.0-only 许可证；`g` / `b` 打开仓库 |
+| 全局 | **`Ctrl+P` / `:` 命令面板**、升级下载遥测面板（分片/镜像/ETA/Sparkline）、可取消任务、Toast、帮助 |
 
 ## 快捷键
 
@@ -72,13 +88,14 @@ hot-rs-launcher --dir ./minecraft tui
 
 | 按键 | 行为 |
 | --- | --- |
+| `Ctrl+P` / `:` | 打开全局命令面板（模糊搜索并执行任意动作） |
 | `Tab` / `Shift+Tab` | 下一个 / 上一个界面 |
-| `1` … `8` | 直接切换界面 |
+| `1` … `9` | 直接切换界面（`8` 关于，`9` 工具与维护） |
 | `↑` `↓` | 移动选择 |
 | `Enter` | 执行当前界面的主要动作 |
 | `Esc` | 返回 Dashboard；关闭弹窗；关闭已完成的任务面板 |
 | `?` | 帮助 |
-| `j` | 显示/隐藏任务面板 |
+| `j` | 显示/隐藏下载/任务面板 |
 | `c` | 取消正在运行的任务（任一界面） |
 | `q` / `Ctrl+C` | 退出（终端会恢复；运行中的任务会被取消） |
 

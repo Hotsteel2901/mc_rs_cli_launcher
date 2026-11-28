@@ -5,10 +5,84 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::http::SourceMode;
+use crate::tui::i18n::Lang;
+use crate::tui::theme::ThemeId;
 
 pub const CONFIG_FILE: &str = "launcher_tui.json";
 pub const DEFAULT_RAM_MB: u32 = 4096;
 pub const DEFAULT_THREADS: usize = 16;
+
+/// Adaptive user experience mode tailored to novice, everyday, and power users.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UxMode {
+    Guided,
+    #[default]
+    Standard,
+    Expert,
+}
+
+impl UxMode {
+    pub const ALL: [UxMode; 3] = [UxMode::Guided, UxMode::Standard, UxMode::Expert];
+
+    pub fn from_code(code: &str) -> Self {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "guided" | "beginner" | "novice" | "guide" => Self::Guided,
+            "expert" | "pro" | "power" | "compact" => Self::Expert,
+            _ => Self::Standard,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Guided => "guided",
+            Self::Standard => "standard",
+            Self::Expert => "expert",
+        }
+    }
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Guided => lang.pick("Guided", "引导模式"),
+            Self::Standard => lang.pick("Standard", "标准模式"),
+            Self::Expert => lang.pick("Expert", "专家模式"),
+        }
+    }
+
+    pub fn badge(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Guided => lang.pick("GUIDED", "引导"),
+            Self::Standard => lang.pick("STD", "标准"),
+            Self::Expert => lang.pick("EXPERT", "专家"),
+        }
+    }
+
+    pub fn description(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Guided => lang.pick(
+                "Step-by-step setup checklist, friendly explanations and safe defaults.",
+                "分步引导清单、友好说明与稳妥默认配置，适合新手快速上手。",
+            ),
+            Self::Standard => lang.pick(
+                "Clean balanced dashboard with instant launch, stats and quick actions.",
+                "简洁均衡的现代面板：一键启动、状态卡片与常用快捷操作。",
+            ),
+            Self::Expert => lang.pick(
+                "High-density telemetry, live CLI preview, skips splash for instant entry.",
+                "高密度遥测面板、实时等效 CLI 命令预览，跳过开场动画直达工作区。",
+            ),
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let index = Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0);
+        Self::ALL[(index + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -22,7 +96,7 @@ pub struct Settings {
     pub java: String,
     /// "en" (default) or "zh"; TUI-only.
     pub language: String,
-    /// Explicit launch loader: "fabric", "forge", "neoforge" or None for auto.
+    /// Explicit launch loader: "fabric", "quilt", "forge", "neoforge" or None for auto.
     pub active_loader: Option<String>,
     /// "auto", "official" or "bmcl".
     pub source: String,
@@ -33,6 +107,16 @@ pub struct Settings {
     /// "auto", "g1", "zgc", "parallel", "serial" or "none".
     pub gc: String,
     pub active_version: Option<String>,
+    /// Experience mode: "guided", "standard", or "expert".
+    pub ux_mode: String,
+    /// Visual theme: "emerald", "catppuccin", "tokyo", "nord", or "classic".
+    pub theme: String,
+    /// Launch Minecraft in fullscreen by default.
+    pub fullscreen: bool,
+    /// Global download bandwidth cap in bytes/sec (0 = unlimited).
+    pub max_speed_bps: u64,
+    /// Enable segmented parallel HTTP Range downloads for large files.
+    pub chunked_download: bool,
 }
 
 impl Default for Settings {
@@ -51,6 +135,11 @@ impl Default for Settings {
             jvm_args: String::new(),
             gc: "auto".into(),
             active_version: None,
+            ux_mode: "standard".into(),
+            theme: "emerald".into(),
+            fullscreen: false,
+            max_speed_bps: 0,
+            chunked_download: true,
         }
     }
 }
@@ -120,7 +209,7 @@ impl Settings {
             .active_loader
             .as_deref()
             .map(|value| value.trim().to_ascii_lowercase())
-            .filter(|value| matches!(value.as_str(), "fabric" | "forge" | "neoforge"));
+            .filter(|value| matches!(value.as_str(), "fabric" | "quilt" | "forge" | "neoforge"));
         self.source = match self.source.to_ascii_lowercase().as_str() {
             "official" | "mojang" => "official".into(),
             "bmcl" | "bmclapi" | "mirror" => "bmcl".into(),
@@ -150,6 +239,25 @@ impl Settings {
             .is_some_and(|v| crate::util::validate_component(v).is_err())
         {
             self.active_version = None;
+        }
+        self.ux_mode = UxMode::from_code(&self.ux_mode).code().into();
+        self.theme = ThemeId::from_code(&self.theme).code().into();
+        self.max_speed_bps = self.max_speed_bps.min(10 * 1024 * 1024 * 1024);
+    }
+
+    pub fn ux_mode_enum(&self) -> UxMode {
+        UxMode::from_code(&self.ux_mode)
+    }
+
+    pub fn theme_id(&self) -> ThemeId {
+        ThemeId::from_code(&self.theme)
+    }
+
+    pub fn max_speed_label(&self, lang: Lang) -> String {
+        if self.max_speed_bps == 0 {
+            lang.pick("Unlimited", "不限速").into()
+        } else {
+            crate::tui::theme::format_speed(self.max_speed_bps as f64)
         }
     }
 
@@ -211,6 +319,8 @@ mod tests {
             language: "中文".into(),
             active_loader: Some("../escape".into()),
             active_version: Some("../escape".into()),
+            ux_mode: "bogus".into(),
+            theme: "unknown".into(),
             ..Settings::default()
         };
         settings.normalize();
@@ -222,6 +332,8 @@ mod tests {
         assert_eq!(settings.language, "zh");
         assert_eq!(settings.active_loader, None);
         assert_eq!(settings.active_version, None);
+        assert_eq!(settings.ux_mode, "standard");
+        assert_eq!(settings.theme, "emerald");
     }
 
     #[test]
@@ -231,11 +343,16 @@ mod tests {
         let mut settings = Settings {
             ram_mb: 6144,
             threads: 8,
-            active_loader: Some("FORGE".into()),
+            active_loader: Some("QUILT".into()),
             source: "bmcl".into(),
             language: "zh-CN".into(),
             width: 1280,
             height: 720,
+            ux_mode: "expert".into(),
+            theme: "catppuccin".into(),
+            fullscreen: true,
+            max_speed_bps: 5 * 1024 * 1024,
+            chunked_download: false,
             ..Settings::default()
         };
         settings.normalize();
@@ -245,13 +362,18 @@ mod tests {
         assert_eq!(loaded, settings);
         assert_eq!(loaded.source_mode(), SourceMode::BmclApi);
         assert_eq!(loaded.language, "zh");
-        assert_eq!(loaded.active_loader.as_deref(), Some("forge"));
+        assert_eq!(loaded.active_loader.as_deref(), Some("quilt"));
+        assert_eq!(loaded.ux_mode_enum(), UxMode::Expert);
+        assert_eq!(loaded.theme_id(), ThemeId::Catppuccin);
 
         std::fs::write(&path, br#"{"ram_mb":3072}"#).unwrap();
         let (loaded, warning) = Settings::load(&path);
         assert!(warning.is_none());
         assert_eq!(loaded.ram_mb, 3072);
         assert_eq!(loaded.threads, DEFAULT_THREADS);
+        assert_eq!(loaded.ux_mode, "standard");
+        assert_eq!(loaded.theme, "emerald");
+        assert!(loaded.chunked_download);
     }
 
     #[test]

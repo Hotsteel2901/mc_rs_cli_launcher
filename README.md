@@ -4,7 +4,7 @@
 
 # Hot-RS-Launcher
 
-Rust 编写的 Minecraft 命令行启动器。支持 Microsoft / 离线账号、按 Minecraft 版本隔离游戏目录、Fabric / Forge / NeoForge、Java 运行时管理、实例重命名/复制/删除、Modrinth 模组/资源包/光影包浏览与下载、优化模组推荐安装、模组更新、.mrpack 整合包导入导出、崩溃诊断、存档与资源包管理，以及备份恢复。还提供环境自检、缓存清理、实例修复和 shell 补全。内置可选的全屏终端前端 `hot-rs-launcher tui`，仍然只依赖 CLI 核心，不引入 GUI。
+Rust 编写的纯终端（**CLI-ONLY**）Minecraft 启动器。支持 Microsoft / 离线账号、按 Minecraft 版本隔离游戏目录、**Fabric / Quilt / Forge / NeoForge**、**分片并行 HTTP Range 与流式 SHA-1 下载引擎**、**实例独立配置覆盖与游玩统计**、**镜像测速 (`speedtest`) 与原生服务器状态探测 (`ping`)**、**交互式 CLI 引导向导 (`wizard`)**、Java 运行时管理、实例重命名/复制/删除、Modrinth 模组/资源包/光影包浏览与下载、优化模组推荐安装、模组更新、.mrpack 整合包并行导入导出、崩溃诊断、存档与资源包管理，以及备份恢复。还提供环境自检（含物理内存智能推荐）、缓存清理、实例修复和 shell 补全。内置可选的现代化全屏终端前端 `hot-rs-launcher tui`（5 套配色主题、3 种体验模式、全局命令面板 `Ctrl+P` / `:`、内置工具与维护中心），坚持 **CLI-ONLY** 原则，绝不引入 GUI。
 
 > 离线账号不提供正版认证，不能进入要求正版认证的服务器。Microsoft 登录需要拥有 Minecraft Java Edition 的账号。
 
@@ -30,13 +30,26 @@ Windows 使用 `target\release\hot-rs-launcher.exe`。Java 会按版本元数据
 ## 快速开始
 
 ```sh
+# 首次使用可运行交互式 CLI 引导向导（纯终端，无需 TUI）
+hot-rs-launcher wizard --dir ./minecraft
+
 # 所有命令使用相同的 --dir；相对路径和带空格的路径均可
 hot-rs-launcher offline Steve --dir ./minecraft
 hot-rs-launcher download -v 1.21.4 --dir ./minecraft
 hot-rs-launcher play -v 1.21.4 --ram 4G --dir ./minecraft
 
-# 可选的全屏终端界面（同一二进制）
+# 可选的现代化全屏终端界面（同一二进制，支持体验模式与配色主题）
 hot-rs-launcher tui --dir ./minecraft
+hot-rs-launcher tui --mode guided --theme catppuccin --dir ./minecraft
+
+# 实例独立配置覆盖（保存在 versions/<id>/instance.json）
+hot-rs-launcher config -v 1.21.4 --ram 6G --gc zgc --fullscreen --server play.example.com
+hot-rs-launcher config -v 1.21.4 --json
+hot-rs-launcher config -v 1.21.4 --reset
+
+# 镜像测速与服务器状态探测（原生 SLP 协议）
+hot-rs-launcher speedtest
+hot-rs-launcher ping mc.hypixel.net --json
 
 # Microsoft 账号
 hot-rs-launcher login --dir ./minecraft
@@ -72,26 +85,26 @@ hot-rs-launcher completions fish > ~/.config/fish/completions/hot-rs-launcher.fi
 
 默认目录是可执行文件所在目录下的 `minecraft/`。`-v` / `--version` 指 **Minecraft 版本**；启动器版本使用 `--launcher-version`。`latest` 和 `latest-snapshot` 分别解析最新正式版和快照版。省略命令等同 `play`。
 
-## TUI 前端（可选）
+## TUI 前端（可选 · 现代化 CLI-ONLY 重设计）
 
 ```sh
 hot-rs-launcher tui
+hot-rs-launcher tui --mode guided --theme emerald     # 引导模式 / 翡翠深灰
+hot-rs-launcher tui --mode expert --theme tokyo       # 专家模式 / Tokyo Night（自动跳过开场）
 ```
 
-同一个 CLI 二进制里的键盘/鼠标驱动全屏界面，包含动态 Dashboard、远程版本选择与下载、加载器选择与安装、Modrinth 搜索/安装、模组启停与更新检查、账号管理、实例重命名/复制/删除/导出整合包、Modrinth 浏览下载（模组/资源包/光影包，默认浏览、可搜索、翻页和分类过滤）、优化模组一键安装、存档备份/导入/删除、资源包与光影包启停/导入/删除、设置（语言、内存、窗口、下载源、Java 运行时选择、JVM 参数、GC 预设）、活动日志和「关于」页（`8` 直达，`g` / `b` 可打开 GitHub / Codeberg）。文件下载有分阶段进度、实时速度、每文件百分比和可取消的任务面板；界面支持 30 FPS 渐变/脉冲/Toast/粒子动效；空闲 2 秒后暂停环境动画，终端输出从约 118 KiB/s 降到 1 KiB/s 以下，并可在设置中关闭开场动画和减少动效。
+同一个 CLI 二进制里的现代化键盘/鼠标驱动全屏界面：
 
-- 需要交互式终端和 ANSI 支持；stdin/stdout 不是 TTY 或 `TERM=dumb` 时会明确报错，不会在 CI 或管道中挂起。
-- 支持中英文界面切换（默认 English），在 Settings 第一项即时切换并自动保存。
-- 支持鼠标点击侧栏/标签、主按钮、列表行、设置项和弹窗按钮，滚轮可移动选择；点击列表行选中，双击执行主要动作。
-- 设置中的 Java 行会列出本机检测到的运行时并标注推荐项；模组页按 `u` 检查更新、按 `U` 批量应用，列表用 `↑` 标记可更新项；启动失败后崩溃诊断会写入活动日志。
-- 内容页按 `t` 在存档 / 资源包 / 光影包之间切换：`d` 浏览下载，`space` 启停资源包或光影，`b` 备份存档，`i` 导入，`x` 删除（确认），`o` 打开对应目录；备份和导入在后台任务中运行，带阶段进度。
-- 模组页按 `s` / `/` 打开 Modrinth 浏览（默认列出热门模组，输入关键词回车搜索）；按 `O` 一键安装推荐优化模组。资源包/光影的浏览结果会显示已安装状态，光影会标注 `Iris`、`OptiFine` 或两者，并在安装后提示安装对应的光影加载器。
-- 下载默认 16 并发、复用 HTTP/TLS 连接；资源下载使用更宽的并发池（默认 32，最高 64，BMCLAPI 上限 24），并在 `auto` 模式下先测速再决定用官方还是镜像。
-- 窗口宽度小于 96 列自动切换顶部标签布局；小于 52×16 显示尺寸提示。
-- 终端始终在退出、错误、挂起和主线程 panic 时恢复；运行任务退出时会被取消并清理子进程树。
-- 配置保存在游戏目录的 `launcher_tui.json`，不含令牌。
-- Microsoft 登录和游戏启动会临时离开备用屏幕，让钥匙串回退确认、设备码和游戏控制台正常显示；界面列表只读取账号元数据，只有登录或启动时 CLI 核心才访问钥匙串，令牌从不出现在界面中。
-- 完整按键表、截图、配置字段、架构与验证方式见 **[docs/TUI.md](docs/TUI.md)**。
+- **三种用户体验模式（`--mode` 或设置/命令面板切换）**：
+  - `guided`（引导模式）：Dashboard 显示 4 步交互式新手引导清单（账号 → 版本 → 加载器 → 启动）与友好提示；
+  - `standard`（标准模式）：清爽均衡的启动台、4 张状态卡、物理内存使用条与快捷操作栏；
+  - `expert`（专家模式）：自动跳过开场动画，直接展示高密度遥测卡片与实时等效 CLI 命令栏（`$ hot-rs-launcher play ...`）。
+- **五套现代配色主题（`--theme` 或即时切换）**：`emerald`（翡翠深灰）、`catppuccin`（Catppuccin Mocha）、`tokyo`（Tokyo Night）、`nord`（北欧冰蓝）、`classic`（经典暗色）。
+- **全局命令面板（`Ctrl+P` 或 `:`）**：在任意界面模糊搜索并执行启动、下载、切主题/模式/语言、镜像测速、环境诊断、修复、缓存清理、Java 安装等 30+ 项操作。
+- **全新工具与维护中心（`9` 直达）**：内置环境自检（`Doctor`）、官方/BMCLAPI 镜像测速对比与一键应用（`Speedtest`）、快速/深度 SHA-1 修复（`Repair`）、冗余缓存只读预览与确认清理（`Prune`）、崩溃日志分析（`Diagnose`）及 Java 21/17 一键安装。
+- **升级下载遥测面板**：实时展示阶段步进器、跨阶段平滑进度条、字节进度/文件计数、实时速度与 ETA、活跃并发数、镜像来源与 `CHUNKED` 分片标签、重试次数及实时吞吐 Sparkline。
+- **实例与生态管理**：版本页支持 `K` 编辑实例独立配置（RAM/自动进服/全屏/备注）、`I` 导入 `.mrpack`、`B` 备份实例，展示游玩时长与启动次数，完整支持 **Quilt**；设置页按 `a` 可按物理内存一键应用推荐 `-Xmx`。
+- **安全与边界不变**：非 TTY 或 `TERM=dumb` 立即报错不挂起；退出/错误/panic 始终恢复终端；空闲 2 秒后冻结动画省流；完整按键表、主题与架构说明见 **[docs/TUI.md](docs/TUI.md)**。
 
 TUI 是可选的便利层：所有自动化、脚本与服务器场景都可以继续只使用下面的 CLI 命令。
 
@@ -111,31 +124,34 @@ TUI 是可选的便利层：所有自动化、脚本与服务器场景都可以�
 
 > 兼容性说明：`MC_LAUNCHER_*` 环境变量和 `launcher_accounts.json` / `launcher_tui.json` / `launcher_secrets.*` 文件名保持不变，升级不需要迁移游戏目录。
 
-### 下载与缓存
+### 下载与缓存（极致优化引擎）
 
 ```sh
-hot-rs-launcher download -v 1.21.4 --threads 8 --official
-hot-rs-launcher download -v 1.21.4 --bmcl
-hot-rs-launcher download -v 1.21.4 --no-assets
+hot-rs-launcher download -v 1.21.4 --threads 16 --official
+hot-rs-launcher download -v 1.21.4 --bmcl --max-speed 20M
+hot-rs-launcher download -v 1.21.4 --no-chunked --no-assets
+hot-rs-launcher speedtest --json
 ```
 
-- 默认：官方优先，对支持映射的公共资源失败后尝试 BMCLAPI；不再用 ping 判断地区。
-- 资源（assets）阶段有单独的调度：`auto` 模式先用 2 个小型资源对象同时探测官方与 BMCLAPI，整批走更快的一方；资源并发默认是 `--threads` 的两倍（至少 16，最多 64），镜像上限 24，以避开 BMCLAPI 对高并发的限流。失败的文件会在最后单独重试一轮，不会因为一个 TLS 抖动而让整批资源失败。
-- `--official`：启动器自身请求不使用镜像。`--bmcl`：已支持的域名只走镜像，其他域名仍走官方（例如 NeoForge）。两者互斥。
-- 登录请求及携带额外请求头的请求不经过镜像。Forge-family **Java 安装器内部的网络请求由安装器控制**，不受这些选项约束。
-- 下载先写同目录临时文件，检查读取/写入错误、长度和元数据提供的 SHA-1，再替换目标。无摘要的 JAR/JSON 检查结构。失败保留原文件，不发布半成品。
-- 客户端、库和资源的已有缓存会重新校验可用摘要。指定已安装版本可以不访问全局版本列表；离线启动仍要求所需文件齐全，Microsoft 账号仍须有有效会话。
-- `--threads` 范围 1–64（默认 16）；`--ram` 范围 128–65536 MB（TUI 与 CLI 一致）；`--no-assets` 仅用于 `download`，后续正常启动仍会补全资源。
-- 校验结果缓存在游戏目录的 `.launcher_verify.json`，记录「路径 + 大小 + 修改时间 → 已验证摘要」。缓存命中只是跳过重复哈希，下载仍然先校验再原子替换；文件被修改后大小/时间变化会自动重新校验。删除该文件或设置 `MC_LAUNCHER_NO_VERIFY_CACHE=1` 可回到每次全量校验。
-- 代理可用 `--proxy http://127.0.0.1:7890`，未指定时读取 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`。SOCKS 代理需要 ureq 的额外特性，本版本会明确拒绝。
+参考 HMCL / PCL2 的多线程与多源调度理念，从零实现为纯 Rust 零新依赖的 CLI/TUI 共用下载引擎：
+
+- **流式内联 SHA-1 校验**：边下载边通过 `BufWriter` 增量计算 SHA-1，避免下载完再把数百 MB 文件读回磁盘校验一次，零额外 I/O。
+- **大文件多线程 HTTP Range 分片并发**：超过 4 MiB 且源站支持 `Accept-Ranges: bytes` 时，自动切分至多 6 路并发 Range 分片定位写入（Unix `write_all_at` / Windows `seek_write`），再统一校验 SHA-1 与原子落盘；可用 `--no-chunked` 关闭。
+- **断流 Range 续传重试**：单流传输中途断线时，重试携带 `Range: bytes=<已下>-` 续传已写入数据并校验 `206 Partial Content`。
+- **源健康跟踪与熔断器**：实时统计 Mojang Official 与 BMCLAPI 的 EWMA 吞吐与连续错误次数，遇到 429/5xx 自动短时熔断降权并切换健康源；扩展映射覆盖 `maven.neoforged.net` 与 `files.minecraftforge.net`。
+- **统一批量调度器（LPT + AIMD 自适应并发）**：客户端库、资源对象、Fabric/Quilt 加载器库、Mojang Java 运行时与 `.mrpack` 整合包文件全部走统一 `download_batch`——先并行过滤缓存、按文件大小降序（LPT）消除尾部拖尾、AIMD 遇限流自动降并发并平滑恢复、末尾翻转镜像源对拖尾失败项兜底重试。
+- **全局平滑限速**：`--max-speed`（支持 `5M`、`500K`、`10MB` 等）在所有工作线程间共享令牌桶限速；CLI 下使用 `indicatif` 显示速度/字节/ETA 进度条，TUI 下以批量事件驱动顶部进度条与 Sparkline。
+- **安全不变**：所有下载均写同目录临时文件、校验完整长度与 SHA-1（无摘要的 JAR/JSON 检查结构）后再原子替换；校验缓存 `.launcher_verify.json` 可通过 `MC_LAUNCHER_NO_VERIFY_CACHE=1` 关闭。代理支持 `--proxy` 及 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`。
 
 ### 加载器和模组
 
 ```sh
 hot-rs-launcher install-fabric -v 1.21.4
+hot-rs-launcher install-quilt -v 1.21.4
 hot-rs-launcher install-forge -v 1.20.1 --java /path/to/java
 hot-rs-launcher install-neoforge -v 1.21.4
 hot-rs-launcher play -v 1.21.4 --fabric --ram 4G --width 1280 --height 720
+hot-rs-launcher play -v 1.21.4 --quilt
 
 hot-rs-launcher search sodium --loader fabric -v 1.21.4
 hot-rs-launcher search-more sodium
@@ -146,7 +162,7 @@ hot-rs-launcher enable-mod sodium.jar.disabled -v 1.21.4
 hot-rs-launcher uninstall-mod sodium.jar -v 1.21.4
 ```
 
-可用 `--loader-version` / `--mod-version` 指定加载器/模组版本。`--fabric`、`--forge`、`--neoforge`、`--loader` 互斥。没有显式选择时，保留自动检测加载器行为（Fabric、NeoForge、Forge 顺序）。
+可用 `--loader-version` / `--mod-version` 指定加载器/模组版本。`--fabric`、`--quilt`、`--forge`、`--neoforge`、`--loader` 互斥。没有显式选择时，按自动检测顺序（Fabric → Quilt → NeoForge → Forge）选择已安装加载器。模组识别同时支持 `fabric.mod.json`、`quilt.mod.json`、`mods.toml`、`neoforge.mods.toml` 与 `mcmod.info`。
 
 Forge 和 NeoForge 执行官方安装器及其 processors，不再把“只解压 JAR”当作完整安装。旧式不含 `version.json` 的安装器不支持。旧版启动器保存的 Forge/NeoForge profile 需要重新运行相应安装命令，避免继续复用不完整安装。模组依赖会显示提示，必需依赖可交互确认安装；目前不是完整的依赖冲突求解器。安装模组或执行加载器安装器意味着运行第三方代码，仅使用可信项目。
 
@@ -180,6 +196,19 @@ hot-rs-launcher restore-backup ./backups/my-pack-20250101-120000.zip
 - 重命名/复制会同步版本 JSON、客户端 JAR、加载器 profile 和 natives 目录，并在实例目录写入 `instance.json` 记录原始 Minecraft 版本；加载器 profile 查找和整合包导出依赖这条信息。
 - `remove-version` 删除实例目录、加载器 profile 和 natives；`--keep-saves` / `--keep-mods` 可以保留存档或模组目录。CLI 不会交互确认，删除前请确认 `-v` 指向正确实例。
 - 备份是 ZIP：包含 `saves/`、`config/`、`options.txt`、`servers.dat`、实例元数据和版本 JSON；`--with-mods` 额外包含 `mods/`。恢复默认写回备份中记录的实例，`-v` 可指定目标实例。
+
+### 实例独立配置与游玩统计
+
+```sh
+hot-rs-launcher config -v 1.21.4                                 # 查看实例配置与游玩时长
+hot-rs-launcher config -v 1.21.4 --ram 6G --gc zgc --fullscreen  # 写入实例级覆盖
+hot-rs-launcher config -v 1.21.4 --server mc.example.com --notes "生存服"
+hot-rs-launcher config -v 1.21.4 --json                          # JSON 输出
+hot-rs-launcher config -v 1.21.4 --reset                         # 清除所有覆盖
+```
+
+- 每个实例的独立覆盖（内存、Java、GC、JVM 参数、窗口尺寸、全屏、直连服务器、备注）与游玩统计（启动次数、累计游玩时长、最后游玩时间）保存在 `versions/<id>/instance.json`。
+- 运行 `play` 或从 TUI 启动时，显式传入的命令行参数优先级最高，其次继承实例覆盖，最后回退全局默认值；游戏正常或异常退出后自动累计游玩时长。
 
 ## 整合包（Modrinth .mrpack）
 
@@ -225,7 +254,7 @@ hot-rs-launcher delete-resourcepack MyPack.zip -v 1.21.4 --yes
 - `backup-save` 把单个世界压成 ZIP（含 `level.dat`、区域文件和图标），默认写入 `backups/saves/`；`import-save` 接受启动器备份或原版世界压缩包，自动处理顶层文件夹、`__MACOSX` 和重名（追加 `-2`），并校验解压后存在 `level.dat`。
 - `delete-save` 需要 `--yes`；TUI 中对应操作为确认框。
 - 资源包启用状态直接读写实例 `options.txt` 的 `resourcePacks` 列表（启用时置顶，并清理 `incompatibleResourcePacks`），不会重命名文件。`import-resourcepack` 接受 `.zip` 或文件夹并校验根目录 `pack.mcmeta`；删除时同步清理 options.txt 中的引用。
-- `--json` 可用于脚本读取存档/资源包/光影列表，以及 `list-installed`、`list-mods`、`list-java`、`list-backups`、`doctor`、`prune`、`repair`。
+- `--json` 可用于脚本读取存档/资源包/光影列表，以及 `list-installed`、`list-mods`、`list-java`、`list-backups`、`config`、`speedtest`、`ping`、`doctor`、`prune`、`repair`。
 
 ## 资源包、光影包与优化模组
 
@@ -282,10 +311,13 @@ hot-rs-launcher optimize-mods -v 1.21.4 --apply --yes
 - 从 Modrinth 的 `optimization` 分类按下载量取推荐项，按当前版本与加载器过滤，并标注已安装；Iris/Oculus 属于光影加载器，不会出现在该列表。
 - `--apply --yes` 批量安装缺失项，已安装的跳过，必需依赖自动安装；TUI 模组页按 `O` 触发同样的流程。
 
-## 环境自检与磁盘维护
+## 环境自检、网络工具与磁盘维护
 
 ```sh
-hot-rs-launcher doctor                 # 平台、目录权限、账号、实例、Java、网络、代理
+hot-rs-launcher wizard                 # 交互式 CLI 引导向导（账号/源/内存/下载）
+hot-rs-launcher speedtest [--json]     # 并发对比 Mojang Official 与 BMCLAPI 延迟与吞吐
+hot-rs-launcher ping mc.example.com [--json] # 原生 TCP SLP 协议探测服务器状态与延迟
+hot-rs-launcher doctor                 # 平台、物理内存、目录权限、账号、实例、Java、下载源、网络、代理
 hot-rs-launcher doctor --json          # 脚本可读；有 FAIL 时退出码为 1
 hot-rs-launcher prune                  # 列出不被任何实例引用的库和资源（只预览）
 hot-rs-launcher prune --yes            # 删除它们并报告回收空间
@@ -294,7 +326,9 @@ hot-rs-launcher repair --yes --deep    # 重新校验 SHA-1 并补下缺失/损�
 hot-rs-launcher completions bash|zsh|fish|powershell|elvish
 ```
 
-- `doctor` 从不访问钥匙串，也不会创建账号或密钥文件；网络检查失败只记为警告，离线实例仍可启动。设置 `MC_LAUNCHER_NO_NETWORK=1` 可完全跳过联网探测。
+- `wizard`（别名 `init`）在交互式终端中按步骤完成账号、下载源、物理内存推荐与版本下载配置；非 TTY 环境会直接报错退出。
+- `speedtest` 并发探测官方与镜像源的延迟与下载速度并给出推荐；`ping` 使用原生 Minecraft Server List Ping TCP 握手返回服务器版本、协议号、在线人数、延迟与 MOTD。
+- `doctor` 探测宿主机物理内存并给出智能 `-Xmx` 建议，报告当前下载源/分片/限速配置；从不访问钥匙串，也不会创建账号或密钥文件；网络检查失败只记为警告，离线实例仍可启动。设置 `MC_LAUNCHER_NO_NETWORK=1` 可完全跳过联网探测。
 - `prune` 默认只预览，`--yes` 才删除。它先解析每个已安装实例的版本 JSON，只删除没有任何实例引用的 `libraries/**`（保留加载器 profile JSON）与 `assets/objects/**`；任一实例元数据无法解析时会拒绝执行，避免误删。
 - `repair` 的默认检查只看文件是否存在，`--deep` 会重算 SHA-1。确认损坏后按 `--yes` 调用与 `download` 相同的幂等下载流程，不会改变实例存档或模组。
 - `completions` 输出对应 shell 的补全脚本，包含全部动作与参数。
@@ -320,11 +354,11 @@ hot-rs-launcher play -v 1.21.4 --dry-run
 minecraft/
   .launcher_verify.json        # 可选：校验结果缓存（可安全删除）
   launcher_accounts.json       # 非敏感账号元数据
-  launcher_tui.json            # 可选：TUI 偏好（语言、内存、窗口、源、Java 等）
+  launcher_tui.json            # 可选：TUI 偏好（语言、体验模式、主题、内存、限速、分片、源、Java 等）
   launcher_secrets.enc         # 可选：钥匙串不可用时的加密令牌（需用户同意）
   launcher_secrets.key         # 可选：上述加密文件的本地密钥（0600）
   versions/<id>/               # 该实例的 saves、mods、resourcepacks、shaderpacks、config、日志及客户端
-    instance.json              # 可选：重命名/复制/整合包实例的基准版本与加载器
+    instance.json              # 可选：实例基准版本、加载器、独立参数覆盖与游玩统计
     launcher_content.json      # 可选：下载的光影包加载器支持与来源元数据
   libraries/                   # 共享库和加载器 profile
   assets/                      # 资源索引、对象及旧版虚拟资源
@@ -345,7 +379,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked --release
 ```
 
-CI 在 Linux、Windows、macOS 执行上述命令。测试使用本地 HTTP fixture 和模拟钥匙串，不需要正版账号；Unix 上用假的 Java 可执行文件验证离线启动参数、工作目录和子进程退出码。TUI 使用 `TestBackend` 在多种终端尺寸下渲染全部界面（含「关于」页）、弹窗和任务状态，并验证中英文切换、鼠标热区和 Java/GC/更新相关界面；开发验证中还使用伪终端冒烟测试检查备用屏幕、括号粘贴、鼠标捕获开关、实例重命名对话框与按键退出。实例生命周期、备份恢复、.mrpack 往返、存档 NBT/备份导入、资源包与光影 options 读写都有离线集成测试；浏览/搜索、光影加载器识别和优化推荐只对解析与筛选逻辑做单元测试，真实 Modrinth 下载需要网络（本地已用真实网络手测）。非 TTY 下的 `tui` 会明确失败，不会阻塞 CI。这不是实际 Minecraft 图形界面或 Microsoft 服务的端到端测试。参见 [验证记录](docs/VALIDATION.md) 与 [TUI 说明](docs/TUI.md)。
+CI 在 Linux、Windows、macOS 执行上述命令。测试使用本地 HTTP/TCP fixture 和模拟钥匙串，不需要正版账号：覆盖分段 Range 并发下载、断流续传、全局限速、镜像健康熔断、统一批量调度器、SLP `ping`、实例 `config` 覆盖继承与 `wizard` 非 TTY 拒绝；Unix 上用假的 Java 可执行文件验证离线启动参数、工作目录和子进程退出码。TUI 使用 `TestBackend` 在多种终端尺寸下渲染全部 9 个界面（含「工具与维护」「关于」页）、全局命令面板、3 种体验模式与 5 套配色主题，并验证中英文切换、鼠标热区与下载遥测抽屉；本地发布前还使用 120×36 真实伪终端冒烟验证开场动画跳过、命令面板切主题、专家模式 `LIVE CLI EQUIVALENT`、中文渲染以及退出后终端恢复。非 TTY 下的 `tui` 与 `wizard` 会明确失败，不会阻塞 CI。这不是实际 Minecraft 图形界面或 Microsoft 服务的端到端测试。参见 [验证记录](docs/VALIDATION.md) 与 [TUI 说明](docs/TUI.md)。
 
 ## 许可证
 

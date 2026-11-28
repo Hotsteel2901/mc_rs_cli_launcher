@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use crate::progress::{self, TransferEvent};
+use crate::progress::{self, BatchEvent, TransferEvent};
 use crate::tui::config::Settings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +43,10 @@ pub enum BackendEvent {
         id: u64,
         transfer: TransferEvent,
     },
+    Batch {
+        id: u64,
+        batch: BatchEvent,
+    },
     Finished {
         id: u64,
         result: Result<String, String>,
@@ -63,6 +67,16 @@ pub enum BackendEvent {
     ModUpdates {
         request: u64,
         result: Result<Vec<crate::update::ModUpdate>, String>,
+    },
+    Doctor {
+        report: crate::maintenance::Report,
+    },
+    Speedtest {
+        results: Vec<crate::http::MirrorBenchmark>,
+        recommended: String,
+    },
+    PrunePlan {
+        plan: Result<crate::maintenance::PrunePlan, String>,
     },
 }
 
@@ -688,6 +702,218 @@ pub fn start_fabric(
     );
 }
 
+pub fn start_quilt(
+    tx: EventSender,
+    id: u64,
+    game_dir: std::path::PathBuf,
+    mc_version: String,
+    loader_version: Option<String>,
+) {
+    spawn_job(
+        tx,
+        id,
+        format!("Install Quilt for {mc_version}"),
+        move |tx, id| {
+            phase(tx, id, 1, 2, "Fetching Quilt profile");
+            let manager = crate::quilt::QuiltManager::new(&game_dir);
+            let (jars, profile) = manager
+                .install(&mc_version, loader_version.as_deref())
+                .map_err(|e| format!("Quilt install failed: {e}"))?;
+            if progress::is_cancelled() {
+                return Err("Cancelled".into());
+            }
+            phase(tx, id, 2, 2, "Saving loader profile");
+            let name = profile["id"].as_str().unwrap_or("Quilt");
+            send_log(
+                tx,
+                id,
+                LogLevel::Info,
+                format!("{name}: {} libraries", jars.len()),
+            );
+            Ok(format!("Quilt installed for Minecraft {mc_version}"))
+        },
+    );
+}
+
+pub fn start_doctor(tx: EventSender, game_dir: std::path::PathBuf) {
+    let failure_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-tui-doctor".into())
+        .spawn(move || {
+            let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::maintenance::doctor(&game_dir)
+            }))
+            .unwrap_or_default();
+            let _ = tx.send(BackendEvent::Doctor { report });
+        });
+    if spawned.is_err() {
+        let _ = failure_tx.send(BackendEvent::Doctor {
+            report: crate::maintenance::Report::default(),
+        });
+    }
+}
+
+pub fn start_speedtest(tx: EventSender) {
+    let failure_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-tui-speedtest".into())
+        .spawn(move || {
+            let (results, recommended) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                crate::http::benchmark_sources,
+            ))
+            .unwrap_or_else(|_| (Vec::new(), "auto"));
+            let _ = tx.send(BackendEvent::Speedtest {
+                results,
+                recommended: recommended.to_string(),
+            });
+        });
+    if spawned.is_err() {
+        let _ = failure_tx.send(BackendEvent::Speedtest {
+            results: Vec::new(),
+            recommended: "auto".into(),
+        });
+    }
+}
+
+pub fn start_prune_preview(tx: EventSender, game_dir: std::path::PathBuf) {
+    let failure_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-tui-prune-plan".into())
+        .spawn(move || {
+            let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::maintenance::plan_prune(&game_dir).map_err(|e| e.to_string())
+            }))
+            .unwrap_or_else(|_| Err("Cache scan panicked".into()));
+            let _ = tx.send(BackendEvent::PrunePlan { plan });
+        });
+    if let Err(error) = spawned {
+        let _ = failure_tx.send(BackendEvent::PrunePlan {
+            plan: Err(format!("Cannot start cache scan: {error}")),
+        });
+    }
+}
+
+pub fn start_prune_apply(tx: EventSender, id: u64, plan: crate::maintenance::PrunePlan) {
+    spawn_job(tx, id, "Prune unused cache", move |tx, id| {
+        phase(tx, id, 1, 1, "Pruning unused cache");
+        let (deleted, freed) = crate::maintenance::apply_prune(&plan).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "Pruned {deleted} file(s), freed {}",
+            crate::tui::theme::format_bytes(freed)
+        ))
+    });
+}
+
+pub fn start_repair(
+    tx: EventSender,
+    id: u64,
+    game_dir: std::path::PathBuf,
+    settings: Settings,
+    deep: bool,
+) {
+    let title = if deep {
+        "Deep repair (SHA-1)".to_string()
+    } else {
+        "Quick repair".to_string()
+    };
+    let _ = tx.send(BackendEvent::JobStarted {
+        id,
+        title: title.clone(),
+    });
+    let failure_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-tui-repair".into())
+        .spawn(move || {
+            let mut args = Vec::new();
+            cli_base_args(&game_dir, &settings, &mut args);
+            args.push("repair".into());
+            args.push("--yes".into());
+            if deep {
+                args.push("--deep".into());
+            }
+            let result = run_child(&tx, id, &title, args);
+            let _ = tx.send(BackendEvent::Finished { id, result });
+        });
+    if let Err(error) = spawned {
+        let _ = failure_tx.send(BackendEvent::Finished {
+            id,
+            result: Err(format!("Cannot start repair worker: {error}")),
+        });
+    }
+}
+
+pub fn start_import_modpack(
+    tx: EventSender,
+    id: u64,
+    game_dir: std::path::PathBuf,
+    settings: Settings,
+    archive: std::path::PathBuf,
+) {
+    let name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "modpack.mrpack".into());
+    let title = format!("Import modpack {name}");
+    let _ = tx.send(BackendEvent::JobStarted {
+        id,
+        title: title.clone(),
+    });
+    let failure_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-tui-import-mrpack".into())
+        .spawn(move || {
+            let mut args = Vec::new();
+            cli_base_args(&game_dir, &settings, &mut args);
+            args.push("import-modpack".into());
+            args.push(archive.to_string_lossy().to_string());
+            let result = run_child(&tx, id, &title, args);
+            let _ = tx.send(BackendEvent::Finished { id, result });
+        });
+    if let Err(error) = spawned {
+        let _ = failure_tx.send(BackendEvent::Finished {
+            id,
+            result: Err(format!("Cannot start modpack importer: {error}")),
+        });
+    }
+}
+
+pub fn start_backup_instance(
+    tx: EventSender,
+    id: u64,
+    game_dir: std::path::PathBuf,
+    instance: String,
+    with_mods: bool,
+) {
+    spawn_job(tx, id, format!("Backup {instance}"), move |tx, id| {
+        phase(tx, id, 1, 1, "Archiving instance");
+        let path = crate::instance::InstanceManager::new(&game_dir)
+            .backup(&instance, with_mods)
+            .map_err(|e| e.to_string())?;
+        Ok(format!("Backup created: {}", path.display()))
+    });
+}
+
+pub fn start_install_java(
+    tx: EventSender,
+    id: u64,
+    game_dir: std::path::PathBuf,
+    major: u32,
+    threads: usize,
+) {
+    spawn_job(tx, id, format!("Install Java {major}"), move |tx, id| {
+        phase(tx, id, 1, 1, "Downloading Java runtime");
+        let component = match major {
+            8 => "jre-legacy",
+            16 => "java-runtime-alpha",
+            17 => "java-runtime-gamma",
+            _ => "java-runtime-delta",
+        };
+        let exe = crate::java::download_mojang_java(&game_dir, component, threads)
+            .ok_or_else(|| format!("Failed to download Mojang Java {major} ({component})"))?;
+        Ok(format!("Java {major} installed: {exe}"))
+    });
+}
+
 fn cli_base_args(game_dir: &std::path::Path, settings: &Settings, prefix: &mut Vec<String>) {
     prefix.push("--dir".into());
     prefix.push(game_dir.to_string_lossy().to_string());
@@ -697,6 +923,13 @@ fn cli_base_args(game_dir: &std::path::Path, settings: &Settings, prefix: &mut V
         crate::http::SourceMode::Official => prefix.push("--official".into()),
         crate::http::SourceMode::BmclApi => prefix.push("--bmcl".into()),
         crate::http::SourceMode::Auto => {}
+    }
+    if settings.max_speed_bps > 0 {
+        prefix.push("--max-speed".into());
+        prefix.push(settings.max_speed_bps.to_string());
+    }
+    if !settings.chunked_download {
+        prefix.push("--no-chunked".into());
     }
     if !settings.java.trim().is_empty() {
         prefix.push("--java".into());
@@ -894,6 +1127,19 @@ fn consume_line(tx: &EventSender, id: u64, line: &str) {
                     done: value["done"].as_bool().unwrap_or(false),
                 };
                 let _ = tx.send(BackendEvent::Transfer { id, transfer });
+            } else if value["kind"] == "batch" {
+                let batch = BatchEvent {
+                    label: value["label"].as_str().unwrap_or_default().to_string(),
+                    done_files: value["done_files"].as_u64().unwrap_or(0) as usize,
+                    total_files: value["total_files"].as_u64().unwrap_or(0) as usize,
+                    done_bytes: value["done_bytes"].as_u64().unwrap_or(0),
+                    total_bytes: value["total_bytes"].as_u64().unwrap_or(0),
+                    active_workers: value["active_workers"].as_u64().unwrap_or(0) as usize,
+                    source: value["source"].as_str().unwrap_or("auto").to_string(),
+                    chunked: value["chunked"].as_bool().unwrap_or(false),
+                    retries: value["retries"].as_u64().unwrap_or(0) as usize,
+                };
+                let _ = tx.send(BackendEvent::Batch { id, batch });
             } else if value["kind"] == "notice" {
                 let level = if value["level"] == "error" {
                     LogLevel::Error

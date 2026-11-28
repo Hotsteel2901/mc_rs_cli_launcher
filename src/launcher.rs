@@ -328,7 +328,7 @@ impl MinecraftLauncher {
                 if let Some(preferred) = marker.as_ref().and_then(|marker| marker.loader.clone()) {
                     list.push(preferred);
                 }
-                for name in ["fabric", "neoforge", "forge"] {
+                for name in ["fabric", "quilt", "neoforge", "forge"] {
                     if !list.iter().any(|entry| entry == name) {
                         list.push(name.to_string());
                     }
@@ -336,7 +336,7 @@ impl MinecraftLauncher {
                 list
             });
         for name in candidates {
-            if !["fabric", "forge", "neoforge"]
+            if !["fabric", "quilt", "forge", "neoforge"]
                 .iter()
                 .any(|known| *known == name)
             {
@@ -350,7 +350,9 @@ impl MinecraftLauncher {
             let profile: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
             if !profile["mainClass"].is_string()
                 || !profile["libraries"].is_array()
-                || (name != "fabric" && profile["profile_format"].as_u64() != Some(1))
+                || (name != "fabric"
+                    && name != "quilt"
+                    && profile["profile_format"].as_u64() != Some(1))
             {
                 return Err(AppError::Loader(format!("Invalid or legacy {name} profile. Reinstall with: hot-rs-launcher install-{name} -v {mc_version}")));
             }
@@ -501,6 +503,7 @@ impl MinecraftLauncher {
         if let Some(ref ln) = loader_name {
             let title = match ln.as_str() {
                 "fabric" => "Fabric",
+                "quilt" => "Quilt",
                 "forge" => "Forge",
                 "neoforge" => "NeoForge",
                 _ => ln,
@@ -995,6 +998,7 @@ impl MinecraftLauncher {
             .spawn()
             .map_err(|e| AppError::Generic(format!("Failed to start Minecraft: {}", e)))?;
 
+        let launched_at = std::time::Instant::now();
         let pid = child.id();
         crate::success!("Minecraft PID: {}", pid);
         crate::info!("Waiting for game to close... (Ctrl+C to force quit)\n");
@@ -1002,6 +1006,11 @@ impl MinecraftLauncher {
         let status = child
             .wait()
             .map_err(|e| AppError::Generic(format!("Error waiting for Minecraft: {e}")))?;
+        crate::instance::record_session(
+            &self.game_dir,
+            mc_version,
+            launched_at.elapsed().as_secs(),
+        );
         let code = status.code().unwrap_or(1);
         if code != 0 && diagnose {
             crate::warn_msg!("Minecraft exited with code {}.", code);
@@ -1094,7 +1103,7 @@ impl MinecraftLauncher {
             println!("      hot-rs-launcher play -v {}", version_id);
         }
 
-        for loader in &["fabric", "forge", "neoforge"] {
+        for loader in &["fabric", "quilt", "forge", "neoforge"] {
             let p = self
                 .game_dir
                 .join("libraries")
@@ -1105,6 +1114,7 @@ impl MinecraftLauncher {
                     "    {}:  detected -- add --{} to launch command",
                     match *loader {
                         "fabric" => "Fabric",
+                        "quilt" => "Quilt",
                         "forge" => "Forge",
                         "neoforge" => "NeoForge",
                         _ => loader,

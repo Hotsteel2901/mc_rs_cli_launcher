@@ -61,11 +61,28 @@ pub fn localize_job_phase(lang: Lang, label: &str) -> &str {
         "Assets skipped" => "已跳过资源",
         "Downloading assets" => "下载资源文件",
         "Fetching Fabric profile" => "获取 Fabric 配置",
+        "Fetching Quilt profile" => "获取 Quilt 配置",
         "Saving loader profile" => "保存加载器配置",
         "Finalizing loader profile" => "完成加载器配置",
-        "Running launcher worker" => "运行安装器",
+        "Running launcher worker" => "运行工作进程",
         "Hash installed mods" => "计算模组摘要",
         "Write .mrpack" => "写入 .mrpack",
+        "Pruning unused cache" => "清理未使用的缓存",
+        "Archiving instance" => "打包备份实例",
+        "Downloading Java runtime" => "下载 Java 运行时",
+        "Copy instance" => "复制实例",
+        "Remove instance" => "删除实例",
+        "Archive world files" => "打包世界存档",
+        "Finish archive" => "完成归档",
+        "Read world archive" => "读取存档压缩包",
+        "Extract world files" => "解压世界文件",
+        "Validate pack metadata" => "校验资源包元数据",
+        "Copy pack files" => "复制资源包文件",
+        "Validate shader files" => "校验光影包文件",
+        "Copy shader files" => "复制光影包文件",
+        "Resolve Modrinth project" => "解析 Modrinth 项目",
+        "Enable resource pack" => "启用资源包",
+        "Enable shader pack" => "启用光影包",
         _ => label,
     }
 }
@@ -107,6 +124,9 @@ pub fn localize_job_result(lang: Lang, message: &str) -> String {
     if let Some(rest) = message.strip_prefix("Fabric installed for Minecraft ") {
         return format!("Fabric 已安装到 Minecraft {rest}");
     }
+    if let Some(rest) = message.strip_prefix("Quilt installed for Minecraft ") {
+        return format!("Quilt 已安装到 Minecraft {rest}");
+    }
     if let Some(title) = message.strip_suffix(" completed") {
         if let Some(slug) = title.strip_prefix("Install mod ") {
             return format!("模组 {slug} 安装完成");
@@ -143,12 +163,20 @@ mod tests {
             "下载资源文件"
         );
         assert_eq!(
+            localize_job_phase(Lang::Chinese, "Fetching Quilt profile"),
+            "获取 Quilt 配置"
+        );
+        assert_eq!(
             localize_job_phase(Lang::Chinese, "installer output"),
             "installer output"
         );
         assert_eq!(
             localize_job_result(Lang::Chinese, "Minecraft 1.21.4 is ready to play"),
             "Minecraft 1.21.4 已就绪，可以启动"
+        );
+        assert_eq!(
+            localize_job_result(Lang::Chinese, "Quilt installed for Minecraft 1.21.4"),
+            "Quilt 已安装到 Minecraft 1.21.4"
         );
         assert_eq!(
             localize_job_result(Lang::Chinese, "Install mod sodium completed"),

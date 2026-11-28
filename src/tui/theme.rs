@@ -1,28 +1,233 @@
-//! Palette, gradient text and small animation helpers for the TUI.
+//! Dynamic themes, palettes, gradient text, and formatting helpers for the TUI.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
-pub const BG: Color = Color::Rgb(9, 12, 18);
-pub const SURFACE: Color = Color::Rgb(18, 23, 33);
-pub const SURFACE_ALT: Color = Color::Rgb(25, 31, 44);
-pub const BORDER: Color = Color::Rgb(46, 58, 78);
-pub const BORDER_HI: Color = Color::Rgb(82, 102, 136);
-pub const TEXT: Color = Color::Rgb(229, 235, 245);
-pub const TEXT_DIM: Color = Color::Rgb(135, 149, 173);
-pub const TEXT_FAINT: Color = Color::Rgb(82, 96, 120);
-pub const GREEN: Color = Color::Rgb(122, 214, 100);
-pub const GREEN_DARK: Color = Color::Rgb(55, 112, 54);
-pub const LIME: Color = Color::Rgb(190, 246, 128);
-pub const CYAN: Color = Color::Rgb(92, 205, 235);
-pub const BLUE: Color = Color::Rgb(122, 160, 245);
-pub const GOLD: Color = Color::Rgb(245, 199, 91);
-pub const RED: Color = Color::Rgb(240, 110, 120);
-pub const PURPLE: Color = Color::Rgb(176, 145, 245);
-pub const PINK: Color = Color::Rgb(240, 150, 195);
-pub const ORANGE: Color = Color::Rgb(245, 156, 92);
+use crate::tui::i18n::Lang;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeId {
+    #[default]
+    Emerald = 0,
+    Catppuccin = 1,
+    TokyoNight = 2,
+    Nord = 3,
+    Classic = 4,
+}
+
+impl ThemeId {
+    pub const ALL: [ThemeId; 5] = [
+        ThemeId::Emerald,
+        ThemeId::Catppuccin,
+        ThemeId::TokyoNight,
+        ThemeId::Nord,
+        ThemeId::Classic,
+    ];
+
+    pub fn from_code(code: &str) -> Self {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "catppuccin" | "mocha" => Self::Catppuccin,
+            "tokyo" | "tokyonight" | "tokyo-night" | "tokyo_night" => Self::TokyoNight,
+            "nord" => Self::Nord,
+            "classic" | "legacy" => Self::Classic,
+            _ => Self::Emerald,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Emerald => "emerald",
+            Self::Catppuccin => "catppuccin",
+            Self::TokyoNight => "tokyo",
+            Self::Nord => "nord",
+            Self::Classic => "classic",
+        }
+    }
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Emerald => lang.pick("Emerald", "翡翠深灰"),
+            Self::Catppuccin => "Catppuccin",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Nord => lang.pick("Nord", "北欧冰蓝"),
+            Self::Classic => lang.pick("Classic", "经典暗色"),
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|item| *item == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let index = Self::ALL.iter().position(|item| *item == self).unwrap_or(0);
+        Self::ALL[(index + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Catppuccin,
+            2 => Self::TokyoNight,
+            3 => Self::Nord,
+            4 => Self::Classic,
+            _ => Self::Emerald,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub bg: Color,
+    pub surface: Color,
+    pub surface_alt: Color,
+    pub surface_hi: Color,
+    pub border: Color,
+    pub border_hi: Color,
+    pub text: Color,
+    pub text_dim: Color,
+    pub text_faint: Color,
+    pub green: Color,
+    pub lime: Color,
+    pub cyan: Color,
+    pub blue: Color,
+    pub gold: Color,
+    pub red: Color,
+    pub purple: Color,
+    pub pink: Color,
+    pub orange: Color,
+}
+
+const EMERALD_PALETTE: Palette = Palette {
+    bg: Color::Rgb(11, 15, 23),
+    surface: Color::Rgb(18, 24, 36),
+    surface_alt: Color::Rgb(26, 34, 49),
+    surface_hi: Color::Rgb(34, 45, 65),
+    border: Color::Rgb(46, 58, 80),
+    border_hi: Color::Rgb(84, 106, 144),
+    text: Color::Rgb(232, 238, 247),
+    text_dim: Color::Rgb(142, 156, 180),
+    text_faint: Color::Rgb(86, 100, 126),
+    green: Color::Rgb(74, 222, 128),
+    lime: Color::Rgb(163, 240, 128),
+    cyan: Color::Rgb(56, 189, 248),
+    blue: Color::Rgb(110, 162, 248),
+    gold: Color::Rgb(251, 191, 36),
+    red: Color::Rgb(248, 113, 113),
+    purple: Color::Rgb(167, 139, 250),
+    pink: Color::Rgb(244, 143, 177),
+    orange: Color::Rgb(251, 146, 60),
+};
+
+const CATPPUCCIN_PALETTE: Palette = Palette {
+    bg: Color::Rgb(24, 24, 37),          // Mantle
+    surface: Color::Rgb(30, 30, 46),     // Base
+    surface_alt: Color::Rgb(42, 43, 60), // Surface0 tinted
+    surface_hi: Color::Rgb(56, 58, 80),
+    border: Color::Rgb(69, 71, 90), // Surface1
+    border_hi: Color::Rgb(108, 112, 134),
+    text: Color::Rgb(205, 214, 244), // Text
+    text_dim: Color::Rgb(166, 173, 200),
+    text_faint: Color::Rgb(108, 112, 134),
+    green: Color::Rgb(166, 227, 161),  // Green
+    lime: Color::Rgb(148, 226, 213),   // Teal
+    cyan: Color::Rgb(137, 220, 235),   // Sky
+    blue: Color::Rgb(137, 180, 250),   // Blue
+    gold: Color::Rgb(249, 226, 175),   // Yellow
+    red: Color::Rgb(243, 139, 168),    // Red
+    purple: Color::Rgb(203, 166, 247), // Mauve
+    pink: Color::Rgb(245, 194, 231),   // Pink
+    orange: Color::Rgb(250, 179, 135), // Peach
+};
+
+const TOKYO_PALETTE: Palette = Palette {
+    bg: Color::Rgb(22, 22, 30),
+    surface: Color::Rgb(26, 27, 38),
+    surface_alt: Color::Rgb(36, 40, 59),
+    surface_hi: Color::Rgb(49, 55, 82),
+    border: Color::Rgb(65, 72, 104),
+    border_hi: Color::Rgb(105, 118, 166),
+    text: Color::Rgb(192, 202, 245),
+    text_dim: Color::Rgb(144, 156, 202),
+    text_faint: Color::Rgb(86, 95, 137),
+    green: Color::Rgb(158, 206, 106),
+    lime: Color::Rgb(115, 218, 202),
+    cyan: Color::Rgb(125, 207, 255),
+    blue: Color::Rgb(122, 162, 247),
+    gold: Color::Rgb(224, 175, 104),
+    red: Color::Rgb(247, 118, 142),
+    purple: Color::Rgb(187, 154, 247),
+    pink: Color::Rgb(255, 117, 160),
+    orange: Color::Rgb(255, 158, 100),
+};
+
+const NORD_PALETTE: Palette = Palette {
+    bg: Color::Rgb(36, 41, 51),
+    surface: Color::Rgb(46, 52, 64),
+    surface_alt: Color::Rgb(59, 66, 82),
+    surface_hi: Color::Rgb(67, 76, 94),
+    border: Color::Rgb(76, 86, 106),
+    border_hi: Color::Rgb(118, 132, 158),
+    text: Color::Rgb(236, 239, 244),
+    text_dim: Color::Rgb(206, 214, 226),
+    text_faint: Color::Rgb(124, 136, 158),
+    green: Color::Rgb(163, 190, 140),
+    lime: Color::Rgb(143, 188, 187),
+    cyan: Color::Rgb(136, 192, 208),
+    blue: Color::Rgb(129, 161, 193),
+    gold: Color::Rgb(235, 203, 139),
+    red: Color::Rgb(191, 97, 106),
+    purple: Color::Rgb(180, 142, 173),
+    pink: Color::Rgb(210, 150, 180),
+    orange: Color::Rgb(208, 135, 112),
+};
+
+const CLASSIC_PALETTE: Palette = Palette {
+    bg: Color::Rgb(9, 12, 18),
+    surface: Color::Rgb(18, 23, 33),
+    surface_alt: Color::Rgb(25, 31, 44),
+    surface_hi: Color::Rgb(36, 44, 62),
+    border: Color::Rgb(46, 58, 78),
+    border_hi: Color::Rgb(82, 102, 136),
+    text: Color::Rgb(229, 235, 245),
+    text_dim: Color::Rgb(135, 149, 173),
+    text_faint: Color::Rgb(82, 96, 120),
+    green: Color::Rgb(122, 214, 100),
+    lime: Color::Rgb(190, 246, 128),
+    cyan: Color::Rgb(92, 205, 235),
+    blue: Color::Rgb(122, 160, 245),
+    gold: Color::Rgb(245, 199, 91),
+    red: Color::Rgb(240, 110, 120),
+    purple: Color::Rgb(176, 145, 245),
+    pink: Color::Rgb(240, 150, 195),
+    orange: Color::Rgb(245, 156, 92),
+};
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_theme(id: ThemeId) {
+    ACTIVE_THEME.store(id as u8, Ordering::Relaxed);
+}
+
+pub fn current_theme() -> ThemeId {
+    ThemeId::from_u8(ACTIVE_THEME.load(Ordering::Relaxed))
+}
+
+pub fn palette_for(id: ThemeId) -> &'static Palette {
+    match id {
+        ThemeId::Emerald => &EMERALD_PALETTE,
+        ThemeId::Catppuccin => &CATPPUCCIN_PALETTE,
+        ThemeId::TokyoNight => &TOKYO_PALETTE,
+        ThemeId::Nord => &NORD_PALETTE,
+        ThemeId::Classic => &CLASSIC_PALETTE,
+    }
+}
+
+pub fn palette() -> &'static Palette {
+    palette_for(current_theme())
+}
 
 pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -30,7 +235,7 @@ pub fn spinner(frame: u64) -> &'static str {
     SPINNER[(frame as usize / 2) % SPINNER.len()]
 }
 
-/// 0..1 triangle ease used for glowing borders and badges.
+/// 0..1 smooth sine ease used for subtle status indicators.
 pub fn pulse(t: f64, speed: f64) -> f64 {
     ((t * speed).sin() * 0.5 + 0.5).clamp(0.0, 1.0)
 }
@@ -58,10 +263,6 @@ pub fn mix(a: Color, b: Color, t: f64) -> Color {
     }
 }
 
-pub fn dim(color: Color, amount: f64) -> Color {
-    mix(color, BG, amount.clamp(0.0, 1.0))
-}
-
 pub fn brighten(color: Color, amount: f64) -> Color {
     mix(color, Color::Rgb(255, 255, 255), amount.clamp(0.0, 1.0))
 }
@@ -83,7 +284,7 @@ pub fn gradient_text_bg(
             let t = i as f64 / count.saturating_sub(1).max(1) as f64;
             let mut color = mix(from, to, t);
             let shimmer = ((i as f64 * 0.55) - phase * 1.6).sin() * 0.5 + 0.5;
-            color = brighten(color, shimmer.powf(8.0) * 0.25);
+            color = brighten(color, shimmer.powf(8.0) * 0.2);
             let mut style = Style::default().fg(color).bg(bg);
             if bold {
                 style = style.add_modifier(Modifier::BOLD);
@@ -105,6 +306,61 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+pub fn format_speed(bps: f64) -> String {
+    if !bps.is_finite() || bps <= 0.0 {
+        return "0 B/s".into();
+    }
+    format!("{}/s", format_bytes(bps as u64))
+}
+
+pub fn format_eta(remaining_bytes: u64, bps: f64) -> String {
+    if remaining_bytes == 0 {
+        return "0s".into();
+    }
+    if !bps.is_finite() || bps < 256.0 {
+        return "—".into();
+    }
+    let secs = (remaining_bytes as f64 / bps).ceil() as u64;
+    if secs >= 3600 {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+pub fn format_playtime(secs: u64, chinese: bool) -> String {
+    if secs == 0 {
+        return if chinese {
+            "未游玩".into()
+        } else {
+            "never".into()
+        };
+    }
+    if secs < 60 {
+        return if chinese {
+            "<1 分钟".into()
+        } else {
+            "<1m".into()
+        };
+    }
+    let mins = secs / 60;
+    let hours = mins / 60;
+    let rem = mins % 60;
+    if hours > 0 {
+        if chinese {
+            format!("{hours} 小时 {rem} 分")
+        } else {
+            format!("{hours}h {rem:02}m")
+        }
+    } else if chinese {
+        format!("{mins} 分钟")
+    } else {
+        format!("{mins}m")
     }
 }
 
@@ -150,8 +406,7 @@ pub fn truncate_chars(value: &str, max: usize) -> String {
 
 /// Terminal cell width for the characters used in the UI. This is a compact
 /// approximation of Unicode East Asian Width: CJK, Hangul, fullwidth forms and
-/// emoji take two cells; everything else takes one. Combining marks are rare in
-/// labels and are not specially handled.
+/// emoji take two cells; everything else takes one.
 pub fn char_width(ch: char) -> usize {
     let code = ch as u32;
     if code == 0 {
@@ -236,10 +491,33 @@ mod tests {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(1024), "1.0 KiB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(format_speed(2.0 * 1024.0 * 1024.0), "2.0 MiB/s");
+        assert_eq!(format_eta(1024 * 1024, 1024.0 * 1024.0), "1s");
+        assert_eq!(format_eta(1024, 0.0), "—");
+        assert_eq!(format_playtime(0, false), "never");
+        assert_eq!(format_playtime(30, true), "<1 分钟");
+        assert_eq!(format_playtime(3660, false), "1h 01m");
         assert_eq!(truncate_chars("abcdef", 4), "abc…");
         assert_eq!(truncate_chars("abc", 4), "abc");
         assert_eq!(one_line("a\nb\tc", 10), "a b c");
         assert_eq!(format_duration(Duration::from_secs(65)), "1m 05s");
+    }
+
+    #[test]
+    fn themes_cycle_and_round_trip() {
+        assert_eq!(ThemeId::from_code("catppuccin"), ThemeId::Catppuccin);
+        assert_eq!(ThemeId::from_code("tokyo-night"), ThemeId::TokyoNight);
+        assert_eq!(ThemeId::from_code("nord"), ThemeId::Nord);
+        assert_eq!(ThemeId::from_code("classic"), ThemeId::Classic);
+        assert_eq!(ThemeId::from_code("unknown"), ThemeId::Emerald);
+        let mut current = ThemeId::Emerald;
+        for _ in 0..ThemeId::ALL.len() {
+            let p = palette_for(current);
+            assert_ne!(p.bg, p.text);
+            current = current.next();
+        }
+        assert_eq!(current, ThemeId::Emerald);
+        assert_eq!(ThemeId::Emerald.prev(), ThemeId::Classic);
     }
 
     #[test]
@@ -250,7 +528,8 @@ mod tests {
 
     #[test]
     fn gradient_returns_one_span_per_char() {
-        let spans = gradient_text_bg("hello", GREEN, CYAN, SURFACE, 1.0, true);
+        let p = palette();
+        let spans = gradient_text_bg("hello", p.green, p.cyan, p.surface, 1.0, true);
         assert_eq!(spans.len(), 5);
         assert!(spans.iter().all(|span| span.style.fg.is_some()));
     }

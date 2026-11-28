@@ -7,8 +7,6 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rayon::prelude::*;
-
 use crate::http;
 use crate::util;
 
@@ -416,7 +414,7 @@ pub fn download_mojang_java(
     let files = files_data["files"].as_object()?;
 
     // Collect downloads
-    let mut downloads: Vec<(String, PathBuf, Option<String>)> = Vec::new();
+    let mut downloads: Vec<http::BatchItem> = Vec::new();
     let mut executables: Vec<PathBuf> = Vec::new();
     let mut links: Vec<(PathBuf, String)> = Vec::new();
 
@@ -430,16 +428,20 @@ pub fn download_mojang_java(
                 let raw = &info["downloads"]["raw"];
                 let url = raw["url"].as_str();
                 let sha1 = raw["sha1"].as_str();
+                let size = raw["size"].as_u64();
                 if let Some(url) = url {
-                    let need_dl = match (target.exists(), sha1) {
-                        (true, Some(expected)) => !crate::util::sha1_file(&target)
-                            .is_ok_and(|hash| hash.eq_ignore_ascii_case(expected)),
-                        (true, None) => false,
-                        (false, _) => true,
-                    };
-                    if need_dl {
-                        downloads.push((url.to_string(), target.clone(), sha1.map(String::from)));
-                    }
+                    let label = target
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "java".into());
+                    downloads.push(http::BatchItem {
+                        url: url.to_string(),
+                        fallback_urls: Vec::new(),
+                        dest: target.clone(),
+                        label,
+                        sha1: sha1.map(String::from),
+                        expected_size: size,
+                    });
                 }
                 if info["executable"].as_bool().unwrap_or(false) {
                     executables.push(target);
@@ -462,40 +464,9 @@ pub fn download_mojang_java(
         max_workers
     );
 
-    let total = downloads.len();
-    let completed = std::sync::atomic::AtomicUsize::new(0);
-    let fail = std::sync::atomic::AtomicUsize::new(0);
-    let workers = max_workers.clamp(1, 64);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
-        .build()
-        .ok()?;
-
-    pool.install(|| {
-        downloads.par_iter().for_each(|(url, dest, sha1)| {
-            if http::download_file(url, dest, "", sha1.as_deref(), 2, false).is_err() {
-                fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            let n = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            // Redraw every tenth file (and the last one) instead of for every
-            // completion, so the progress line does not become the bottleneck.
-            if n == total || n.is_multiple_of(10) {
-                let pct = n * 100 / total.max(1);
-                let filled = pct * 25 / 100;
-                let bar: String = (0..25)
-                    .map(|i| if i < filled { '\u{2588}' } else { '\u{2591}' })
-                    .collect();
-                print!("\r  [{:3}%] {} {}/{} files", pct, bar, n, total);
-                use std::io::Write;
-                std::io::stdout().flush().ok();
-            }
-        });
-    });
-    println!();
-
-    let fails = fail.load(std::sync::atomic::Ordering::Relaxed);
-    if fails > 0 {
-        crate::warn_msg!("{} Java runtime file(s) failed to download.", fails);
+    let options = http::BatchOptions::new(format!("Java {ver_name}"), max_workers.clamp(1, 64));
+    if let Err(error) = http::download_batch(downloads, options) {
+        crate::warn_msg!("Java runtime download failed: {error}");
         return None;
     }
 

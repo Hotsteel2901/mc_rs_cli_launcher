@@ -21,7 +21,9 @@ mod maintenance;
 mod mod_manager;
 mod modrinth;
 mod neoforge;
+mod ping;
 mod progress;
+mod quilt;
 mod tui;
 mod update;
 mod util;
@@ -44,6 +46,7 @@ use crate::launcher::MinecraftLauncher;
 use crate::mod_manager::{DependencyMode, ModManager};
 use crate::modrinth as mr;
 use crate::neoforge::NeoForgeManager;
+use crate::quilt::QuiltManager;
 use crate::version::VersionManager;
 
 /// Parse a RAM string like "4G", "2048M", or plain integer in MB.
@@ -257,6 +260,11 @@ fn build_cli() -> Command {
              hot-rs-launcher list-shaders -v 1.21.4\n  \
              hot-rs-launcher optimize-mods -v 1.21.4 --limit 8\n  \
              hot-rs-launcher optimize-mods -v 1.21.4 --apply --yes\n  \
+             hot-rs-launcher install-quilt -v 1.21.4     # Install Quilt\n  \
+             hot-rs-launcher config -v 1.21.4 --ram 6G --gc zgc\n  \
+             hot-rs-launcher speedtest                   # Benchmark Mojang vs BMCLAPI\n  \
+             hot-rs-launcher ping mc.hypixel.net         # Ping a Minecraft server\n  \
+             hot-rs-launcher wizard                      # Interactive CLI quick-setup\n  \
              hot-rs-launcher tui                         # Full-screen terminal UI",
         )
         // Global options
@@ -269,8 +277,8 @@ fn build_cli() -> Command {
         .arg(arg!(-j --java <PATH> "Path to Java executable"))
         .arg(arg!(-v --version <VERSION> "Minecraft version").value_parser(parse_component))
         .arg(
-            arg!(-l --loader <LOADER> "Mod loader filter (fabric, forge, neoforge)")
-                .value_parser(["fabric", "forge", "neoforge"]),
+            arg!(-l --loader <LOADER> "Mod loader filter (fabric, quilt, forge, neoforge)")
+                .value_parser(["fabric", "quilt", "forge", "neoforge"]),
         )
         .arg(arg!(--"loader-version" <VERSION> "Specific loader version ID"))
         .arg(arg!(--"mod-version" <ID> "Specific mod version ID"))
@@ -285,6 +293,7 @@ fn build_cli() -> Command {
                 .value_parser(value_parser!(u32).range(1..)),
         )
         .arg(arg!(--fabric "Launch with Fabric loader").action(ArgAction::SetTrue))
+        .arg(arg!(--quilt "Launch with Quilt loader").action(ArgAction::SetTrue))
         .arg(arg!(--forge "Launch with Forge loader").action(ArgAction::SetTrue))
         .arg(arg!(--neoforge "Launch with NeoForge loader").action(ArgAction::SetTrue))
         .arg(arg!(--"no-assets" "Skip asset downloads").action(ArgAction::SetTrue))
@@ -296,6 +305,24 @@ fn build_cli() -> Command {
         .arg(
             arg!(--proxy <URL> "HTTP(S) proxy, e.g. http://127.0.0.1:7890 (also reads HTTPS_PROXY)"),
         )
+        .arg(
+            arg!(--"max-speed" <RATE> "Download speed cap (e.g. 5M, 500K, 0 for unlimited)")
+                .value_parser(clap::builder::ValueParser::new(http::parse_speed_limit)),
+        )
+        .arg(
+            arg!(--"no-chunked" "Disable segmented parallel Range downloads for large files")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            arg!(--mode <MODE> "TUI experience mode: guided, standard, expert")
+                .value_parser(["guided", "standard", "expert"]),
+        )
+        .arg(
+            arg!(--theme <THEME> "TUI color theme: emerald, catppuccin, tokyo, nord, classic")
+                .value_parser(["emerald", "catppuccin", "tokyo", "nord", "classic"]),
+        )
+        .arg(arg!(--reset "Reset per-instance launch overrides (config)").action(ArgAction::SetTrue))
+        .arg(arg!(--notes <TEXT> "Optional note saved on the instance (config)"))
         .arg(arg!(--"device-code" "Use device code login").action(ArgAction::SetTrue))
         .arg(
             arg!(--limit <N> "Max search results")
@@ -401,6 +428,7 @@ fn build_cli() -> Command {
                     "download-shader",
                     "optimize-mods",
                     "install-fabric",
+                    "install-quilt",
                     "install-forge",
                     "install-neoforge",
                     "install-mod",
@@ -413,6 +441,7 @@ fn build_cli() -> Command {
                     "delete-version",
                     "rename-version",
                     "copy-version",
+                    "config",
                     "export-modpack",
                     "import-modpack",
                     "update-mods",
@@ -437,13 +466,17 @@ fn build_cli() -> Command {
                     "doctor",
                     "prune",
                     "repair",
+                    "speedtest",
+                    "ping",
+                    "wizard",
+                    "init",
                     "completions",
                     "tui",
                     "ui",
                 ]),
         )
         // Positional: query
-        .arg(arg!([QUERY] "Username (offline) or mod search query / mod slug"))
+        .arg(arg!([QUERY] "Username (offline), server address (ping), or mod search query / slug"))
         .arg(arg!(--"launcher-version" "Print launcher version").action(ArgAction::Version))
         .arg(
             arg!(--about "Show project, author and repository information")
@@ -452,7 +485,7 @@ fn build_cli() -> Command {
         .arg(arg!(--verbose "Enable diagnostic logging").action(ArgAction::SetTrue))
         .group(
             clap::ArgGroup::new("loader-choice")
-                .args(["loader", "fabric", "forge", "neoforge"])
+                .args(["loader", "fabric", "quilt", "forge", "neoforge"])
                 .multiple(false),
         )
         .group(
@@ -487,6 +520,12 @@ fn main() {
     if let Some(proxy) = matches.get_one::<String>("proxy") {
         http::set_proxy(Some(proxy)).unwrap_or_else(|error| crate::die!(error));
     }
+    if let Some(&speed) = matches.get_one::<u64>("max-speed") {
+        http::set_max_speed(speed);
+    }
+    if matches.get_flag("no-chunked") {
+        http::set_chunked_download(false);
+    }
     if matches.get_flag("about") {
         print_about();
         return;
@@ -520,8 +559,15 @@ fn main() {
     let official_flag = matches.get_flag("official");
     let bmcl_flag = matches.get_flag("bmcl");
     let fabric_flag = matches.get_flag("fabric");
+    let quilt_flag = matches.get_flag("quilt");
     let forge_flag = matches.get_flag("forge");
     let neoforge_flag = matches.get_flag("neoforge");
+    let reset_flag = matches.get_flag("reset");
+    let notes_arg = matches.get_one::<String>("notes").cloned();
+    let ux_mode_arg = matches.get_one::<String>("mode").cloned();
+    let theme_arg = matches.get_one::<String>("theme").cloned();
+    let no_chunked = matches.get_flag("no-chunked");
+    let max_speed_arg = matches.get_one::<u64>("max-speed").copied();
     let limit = *matches.get_one::<u32>("limit").unwrap();
     let java_major = matches.get_one::<u32>("java-major").copied();
     let jvm_args = match matches.get_one::<String>("jvm-args") {
@@ -595,7 +641,13 @@ fn main() {
     }
 
     // Resolve loader from flags
-    let loader = resolve_loader(loader_arg, fabric_flag, forge_flag, neoforge_flag);
+    let loader = resolve_loader(
+        loader_arg,
+        fabric_flag,
+        quilt_flag,
+        forge_flag,
+        neoforge_flag,
+    );
 
     if no_assets && action != "download" {
         crate::die!("--no-assets is only supported for the download action.");
@@ -685,6 +737,7 @@ fn main() {
         ),
         "search-more" => cmd_search_more(&game_dir, query),
         "install-fabric" => cmd_install_fabric(&game_dir, mc_version, loader_version.as_deref()),
+        "install-quilt" => cmd_install_quilt(&game_dir, mc_version, loader_version.as_deref()),
         "install-forge" => cmd_install_forge(
             &game_dir,
             mc_version,
@@ -742,6 +795,44 @@ fn main() {
                 )
             });
             cmd_copy_version(&game_dir, &from, &to);
+        }
+        "config" => {
+            let id = instance_arg(&query, &mc_version);
+            let explicit_ram = matches.value_source("ram") == Some(ValueSource::CommandLine);
+            let explicit_gc = matches.value_source("gc") == Some(ValueSource::CommandLine);
+            let explicit_java = matches.value_source("java") == Some(ValueSource::CommandLine);
+            let explicit_jvm = matches.value_source("jvm-args") == Some(ValueSource::CommandLine);
+            let explicit_width = matches.value_source("width") == Some(ValueSource::CommandLine);
+            let explicit_height = matches.value_source("height") == Some(ValueSource::CommandLine);
+            let explicit_full =
+                matches.value_source("fullscreen") == Some(ValueSource::CommandLine);
+            let explicit_server = matches.value_source("server") == Some(ValueSource::CommandLine);
+            cmd_instance_config(
+                &game_dir,
+                &id,
+                InstanceConfigPatch {
+                    reset: reset_flag,
+                    ram_mb: explicit_ram.then_some(ram_mb),
+                    java: explicit_java.then(|| java_path.clone().unwrap_or_default()),
+                    gc: explicit_gc.then(|| gc.label().to_string()),
+                    jvm_args: explicit_jvm.then(|| {
+                        matches
+                            .get_one::<String>("jvm-args")
+                            .cloned()
+                            .unwrap_or_default()
+                    }),
+                    width: if explicit_width { width } else { None },
+                    height: if explicit_height { height } else { None },
+                    fullscreen: explicit_full.then_some(fullscreen),
+                    server: if explicit_server {
+                        server.clone()
+                    } else {
+                        None
+                    },
+                    notes: notes_arg.clone(),
+                },
+                json_output,
+            );
         }
         "export-modpack" => {
             let id = instance_arg(&query, &mc_version);
@@ -908,16 +999,73 @@ fn main() {
             cmd_delete_shader(&game_dir, mc_version.clone(), &file);
         }
         "play" => {
+            // Merge per-instance overrides from versions/<id>/instance.json for
+            // any launch flag that wasn't explicitly set on the command line.
+            let mut eff_ram = ram_mb;
+            let mut eff_width = width;
+            let mut eff_height = height;
+            let mut eff_jvm = jvm_args.clone();
+            let mut eff_gc = gc;
+            let mut eff_fullscreen = fullscreen;
+            let mut eff_server = server.clone();
+            let mut eff_loader = loader.clone();
+
+            if let Some(ref target_id) = mc_version {
+                if let Some(marker) = crate::instance::marker_for(&game_dir, target_id) {
+                    if matches.value_source("ram") != Some(ValueSource::CommandLine) {
+                        if let Some(m_ram) = marker.ram_mb {
+                            eff_ram = m_ram;
+                        }
+                    }
+                    if matches.value_source("java") != Some(ValueSource::CommandLine) {
+                        if let Some(ref m_java) = marker.java {
+                            launcher.set_java(m_java).unwrap_or_else(|e| crate::die!(e));
+                        }
+                    }
+                    if matches.value_source("gc") != Some(ValueSource::CommandLine) {
+                        if let Some(ref m_gc) = marker.gc {
+                            if let Ok(parsed) = crate::launcher::GcPreset::parse(m_gc) {
+                                eff_gc = parsed;
+                            }
+                        }
+                    }
+                    if matches.value_source("jvm-args") != Some(ValueSource::CommandLine) {
+                        if let Some(ref m_jvm) = marker.jvm_args {
+                            if let Ok(parsed) = split_args(m_jvm) {
+                                eff_jvm = parsed;
+                            }
+                        }
+                    }
+                    if matches.value_source("width") != Some(ValueSource::CommandLine) {
+                        eff_width = marker.width.or(eff_width);
+                    }
+                    if matches.value_source("height") != Some(ValueSource::CommandLine) {
+                        eff_height = marker.height.or(eff_height);
+                    }
+                    if matches.value_source("fullscreen") != Some(ValueSource::CommandLine) {
+                        if let Some(m_full) = marker.fullscreen {
+                            eff_fullscreen = m_full;
+                        }
+                    }
+                    if matches.value_source("server") != Some(ValueSource::CommandLine) {
+                        eff_server = marker.server.or(eff_server);
+                    }
+                    if eff_loader.is_none() {
+                        eff_loader = marker.loader;
+                    }
+                }
+            }
+
             let options = crate::launcher::LaunchOptions {
                 version: mc_version.clone(),
-                ram_mb,
-                loader: loader.clone(),
-                width,
-                height,
-                extra_jvm: jvm_args.clone(),
-                gc,
-                fullscreen,
-                server: server.clone(),
+                ram_mb: eff_ram,
+                loader: eff_loader,
+                width: eff_width,
+                height: eff_height,
+                extra_jvm: eff_jvm,
+                gc: eff_gc,
+                fullscreen: eff_fullscreen,
+                server: eff_server,
                 dry_run,
                 diagnose,
             };
@@ -926,6 +1074,9 @@ fn main() {
         "doctor" => cmd_doctor(&game_dir, json_output),
         "prune" => cmd_prune(&game_dir, json_output, assume_yes),
         "repair" => cmd_repair(&mut launcher, &game_dir, json_output, deep, assume_yes),
+        "speedtest" => cmd_speedtest(json_output),
+        "ping" => cmd_ping(query.as_deref(), json_output),
+        "wizard" | "init" => cmd_wizard(&mut launcher, &game_dir),
         "completions" => cmd_completions(query.as_deref()),
         "tui" => {
             let explicit_ram = matches.value_source("ram") == Some(ValueSource::CommandLine);
@@ -946,6 +1097,10 @@ fn main() {
                     None
                 },
                 source: manual_mode,
+                ux_mode: ux_mode_arg,
+                theme: theme_arg,
+                max_speed: max_speed_arg,
+                chunked: no_chunked.then_some(false),
                 no_splash: false,
             };
             tui::run(launcher, bootstrap)
@@ -961,6 +1116,7 @@ fn main() {
 fn resolve_loader(
     loader_arg: Option<String>,
     fabric: bool,
+    quilt: bool,
     forge: bool,
     neoforge: bool,
 ) -> Option<String> {
@@ -975,6 +1131,9 @@ fn resolve_loader(
     }
     if forge {
         return Some("forge".into());
+    }
+    if quilt {
+        return Some("quilt".into());
     }
     if fabric {
         return Some("fabric".into());
@@ -1079,7 +1238,7 @@ fn cmd_list_loaders() {
         println!("  - {}", l);
     }
     println!("  Built-in loaders:");
-    for l in &["fabric", "forge", "neoforge"] {
+    for l in &["fabric", "quilt", "forge", "neoforge"] {
         println!("  - {}", l);
     }
     crate::info!(
@@ -1124,6 +1283,9 @@ fn cmd_list_installed(game_dir: &std::path::Path, launcher: &MinecraftLauncher, 
                 "saves_size": detail.saves_size,
                 "mods_enabled": detail.mods_enabled,
                 "mods_disabled": detail.mods_disabled,
+                "play_time_secs": detail.play_time_secs,
+                "launch_count": detail.launch_count,
+                "has_overrides": detail.has_overrides,
                 "last_played": detail.last_played.and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|age| age.as_secs()),
             })).collect::<Vec<_>>(),
         });
@@ -1165,6 +1327,17 @@ fn cmd_list_installed(game_dir: &std::path::Path, launcher: &MinecraftLauncher, 
             if name != detail.id && name != detail.base {
                 tags.push(format!("\"{name}\""));
             }
+        }
+        if detail.has_overrides {
+            tags.push("[custom]".into());
+        }
+        if detail.play_time_secs > 0 {
+            tags.push(format!(
+                "played {}",
+                crate::tui::theme::format_duration(std::time::Duration::from_secs(
+                    detail.play_time_secs
+                ))
+            ));
         }
         println!(
             "  {:<28} {:>9}  {}",
@@ -1791,7 +1964,7 @@ fn cmd_search_more(_game_dir: &std::path::Path, query: Option<String>) {
     }
 
     println!("\n  Loader support (highest game version):");
-    let shown_loaders = ["fabric", "forge", "neoforge"];
+    let shown_loaders = ["fabric", "quilt", "forge", "neoforge"];
     for l in &shown_loaders {
         if let Some((mc, modver)) = support.get(*l) {
             println!(
@@ -1925,6 +2098,34 @@ fn cmd_install_fabric(
     );
 }
 
+fn cmd_install_quilt(
+    game_dir: &std::path::Path,
+    mc_version: Option<String>,
+    loader_version: Option<&str>,
+) {
+    let mc_version = resolve_mc_version_or_latest(mc_version, game_dir);
+    crate::log::header("Install Quilt Loader");
+    crate::info!("Target MC version: {}", mc_version);
+
+    let qm = QuiltManager::new(game_dir);
+    let (all_jars, profile) = qm
+        .install(&mc_version, loader_version)
+        .unwrap_or_else(|e| crate::die!(format!("Quilt install failed: {}", e)));
+
+    crate::success!("Quilt Loader installed successfully!");
+    println!("    MC Version: {}", mc_version);
+    println!("    Profile:    {}", profile["id"].as_str().unwrap_or("?"));
+    println!(
+        "    Libraries:  {} jars -> {}",
+        all_jars.len(),
+        game_dir.join("libraries").display()
+    );
+    println!(
+        "\n  Launch with: hot-rs-launcher play -v {} --quilt",
+        mc_version
+    );
+}
+
 fn cmd_install_forge(
     game_dir: &std::path::Path,
     mc_version: Option<String>,
@@ -2013,7 +2214,7 @@ fn cmd_install_mod(
     );
 
     // Check which loader is installed for launch hint
-    for l in &["fabric", "neoforge", "forge"] {
+    for l in &["fabric", "quilt", "neoforge", "forge"] {
         if game_dir
             .join("libraries")
             .join(l)
@@ -2653,6 +2854,9 @@ fn cmd_import_modpack(
                 "fabric" => FabricManager::new(game_dir)
                     .install(&report.base, report.loader_version.as_deref())
                     .map(|(jars, _)| format!("{} libraries", jars.len())),
+                "quilt" => QuiltManager::new(game_dir)
+                    .install(&report.base, report.loader_version.as_deref())
+                    .map(|(jars, _)| format!("{} libraries", jars.len())),
                 "forge" => ForgeManager::new(game_dir)
                     .install(&report.base, report.loader_version.as_deref(), java)
                     .map(|(id, _)| id),
@@ -2992,6 +3196,416 @@ fn cmd_repair(
     }
 }
 
+struct InstanceConfigPatch {
+    reset: bool,
+    ram_mb: Option<u32>,
+    java: Option<String>,
+    gc: Option<String>,
+    jvm_args: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fullscreen: Option<bool>,
+    server: Option<String>,
+    notes: Option<String>,
+}
+
+impl InstanceConfigPatch {
+    fn is_write(&self) -> bool {
+        self.reset
+            || self.ram_mb.is_some()
+            || self.java.is_some()
+            || self.gc.is_some()
+            || self.jvm_args.is_some()
+            || self.width.is_some()
+            || self.height.is_some()
+            || self.fullscreen.is_some()
+            || self.server.is_some()
+            || self.notes.is_some()
+    }
+}
+
+fn cmd_instance_config(
+    game_dir: &std::path::Path,
+    id: &str,
+    patch: InstanceConfigPatch,
+    json: bool,
+) {
+    let manager = InstanceManager::new(game_dir);
+    let dir = manager
+        .instance_dir(id)
+        .unwrap_or_else(|e| crate::die!(e.to_string()));
+    if !dir.join(format!("{id}.json")).is_file() {
+        crate::die!(format!("Instance '{id}' is not installed."));
+    }
+    let mut marker = crate::instance::InstanceMarker::read(&dir).unwrap_or_default();
+    let wrote = patch.is_write();
+    if wrote {
+        if patch.reset {
+            marker.clear_overrides();
+        }
+        if let Some(ram) = patch.ram_mb {
+            marker.ram_mb = Some(ram);
+        }
+        if let Some(java) = patch.java {
+            let trimmed = java.trim().to_string();
+            marker.java = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(gc) = patch.gc {
+            marker.gc = if gc == "auto" { None } else { Some(gc) };
+        }
+        if let Some(jvm) = patch.jvm_args {
+            let trimmed = jvm.trim().to_string();
+            marker.jvm_args = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(w) = patch.width {
+            marker.width = Some(w);
+        }
+        if let Some(h) = patch.height {
+            marker.height = Some(h);
+        }
+        if let Some(full) = patch.fullscreen {
+            marker.fullscreen = Some(full);
+        }
+        if let Some(srv) = patch.server {
+            let trimmed = srv.trim().to_string();
+            marker.server = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(notes) = patch.notes {
+            let trimmed = notes.trim().to_string();
+            marker.notes = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        marker
+            .write(&dir)
+            .unwrap_or_else(|e| crate::die!(format!("Cannot save instance config: {e}")));
+    }
+
+    if json {
+        let value = serde_json::json!({
+            "id": id,
+            "base": marker.base.as_deref().unwrap_or(id),
+            "has_overrides": marker.has_overrides(),
+            "ram_mb": marker.ram_mb,
+            "java": marker.java,
+            "gc": marker.gc,
+            "jvm_args": marker.jvm_args,
+            "width": marker.width,
+            "height": marker.height,
+            "fullscreen": marker.fullscreen,
+            "server": marker.server,
+            "notes": marker.notes,
+            "play_time_secs": marker.play_time_secs,
+            "launch_count": marker.launch_count,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).unwrap_or_default()
+        );
+        return;
+    }
+
+    crate::log::header(&format!("Instance Config · {id}"));
+    if wrote {
+        crate::success!("Saved per-instance settings to versions/{id}/instance.json");
+    }
+    let show = |label: &str, value: String| println!("  {:<14} {}", label, value);
+    show(
+        "RAM:",
+        marker
+            .ram_mb
+            .map(|m| format!("{m} MB"))
+            .unwrap_or_else(|| "global default".into()),
+    );
+    show(
+        "Java:",
+        marker
+            .java
+            .clone()
+            .unwrap_or_else(|| "global / auto".into()),
+    );
+    show(
+        "GC preset:",
+        marker.gc.clone().unwrap_or_else(|| "global default".into()),
+    );
+    show(
+        "JVM args:",
+        marker
+            .jvm_args
+            .clone()
+            .unwrap_or_else(|| "global default".into()),
+    );
+    show(
+        "Window:",
+        match (marker.width, marker.height) {
+            (Some(w), Some(h)) => format!("{w}x{h}"),
+            (Some(w), None) => format!("{w}x?"),
+            (None, Some(h)) => format!("?x{h}"),
+            (None, None) => "global default".into(),
+        },
+    );
+    show(
+        "Fullscreen:",
+        marker
+            .fullscreen
+            .map(|b| if b { "on" } else { "off" }.into())
+            .unwrap_or_else(|| "global default".into()),
+    );
+    show(
+        "Server:",
+        marker.server.clone().unwrap_or_else(|| "none".into()),
+    );
+    if let Some(ref notes) = marker.notes {
+        show("Notes:", notes.clone());
+    }
+    show(
+        "Telemetry:",
+        format!(
+            "{} launch(es) · {}",
+            marker.launch_count,
+            crate::tui::theme::format_duration(std::time::Duration::from_secs(
+                marker.play_time_secs
+            ))
+        ),
+    );
+}
+
+fn cmd_speedtest(json: bool) {
+    if !json {
+        crate::log::header("Download Source Speedtest");
+        crate::info!("Probing Mojang Official and BMCLAPI concurrently...");
+    }
+    let (results, recommended) = http::benchmark_sources();
+    if json {
+        let value = serde_json::json!({
+            "recommended": recommended,
+            "sources": results.iter().map(|entry| serde_json::json!({
+                "id": entry.id,
+                "name": entry.name,
+                "url": entry.url,
+                "latency_ms": entry.latency_ms,
+                "bytes": entry.bytes,
+                "speed_bps": entry.speed_bps,
+                "error": entry.error,
+            })).collect::<Vec<_>>(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).unwrap_or_default()
+        );
+        return;
+    }
+    for entry in &results {
+        match (&entry.error, entry.latency_ms) {
+            (None, Some(ms)) => {
+                println!(
+                    "  [OK]   {:<18} {:>5} ms   {:>10}/s   ({})",
+                    entry.name,
+                    ms,
+                    crate::tui::theme::format_bytes(entry.speed_bps as u64),
+                    crate::tui::theme::format_bytes(entry.bytes)
+                );
+            }
+            (Some(err), _) => {
+                println!("  [FAIL] {:<18} {}", entry.name, err);
+            }
+            _ => {
+                println!("  [WARN] {:<18} no response", entry.name);
+            }
+        }
+    }
+    println!();
+    crate::success!("Recommended source: --{recommended} (or auto)");
+}
+
+fn cmd_ping(address: Option<&str>, json: bool) {
+    let addr = address.unwrap_or_else(|| {
+        crate::die!(
+            "Provide a Minecraft server address to ping.",
+            "Example: hot-rs-launcher ping mc.hypixel.net"
+        )
+    });
+    let status = crate::ping::ping_server(addr, std::time::Duration::from_secs(6))
+        .unwrap_or_else(|e| crate::die!(format!("Ping failed: {e}")));
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).unwrap_or_default()
+        );
+        return;
+    }
+    crate::log::header(&format!("Server Status · {}:{}", status.host, status.port));
+    println!(
+        "  Version:  {} (protocol {})",
+        status.version_name, status.protocol
+    );
+    println!(
+        "  Players:  {} / {}",
+        status.players_online, status.players_max
+    );
+    println!("  Latency:  {} ms", status.latency_ms);
+    if !status.motd.is_empty() {
+        println!("  MOTD:     {}", status.motd);
+    }
+    if !status.sample_players.is_empty() {
+        println!("  Online:   {}", status.sample_players.join(", "));
+    }
+}
+
+fn prompt_line(prompt: &str, default: &str) -> String {
+    use std::io::Write;
+    if default.is_empty() {
+        print!("  {prompt}: ");
+    } else {
+        print!("  {prompt} [{default}]: ");
+    }
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return default.to_string();
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        default.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Interactive CLI-only guided setup wizard for first-time users.
+fn cmd_wizard(launcher: &mut MinecraftLauncher, game_dir: &std::path::Path) {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        crate::die!(
+            "The setup wizard requires an interactive terminal.",
+            "  For scripts/CI, run 'offline <name>', 'download -v <ver>', and 'play' directly."
+        );
+    }
+    crate::log::header("Hot-RS-Launcher · Interactive CLI Quickstart");
+    println!("  Game directory: {}", game_dir.display());
+    let host_ram = util::system_memory_mb();
+    let rec_ram = util::recommended_ram_mb();
+    if let Some(mem) = host_ram {
+        println!(
+            "  System memory:  {:.1} GiB  -> recommended -Xmx: {} MB",
+            mem as f64 / 1024.0,
+            rec_ram
+        );
+    }
+    println!();
+
+    // Step 1: Experience mode & mirror
+    let mode_choice = prompt_line("Experience mode (guided / standard / expert)", "guided");
+    let ux_mode = match mode_choice.to_ascii_lowercase().as_str() {
+        "expert" | "pro" => "expert",
+        "standard" | "normal" => "standard",
+        _ => "guided",
+    };
+
+    let run_bench = prompt_line("Run mirror speedtest (Official vs BMCLAPI)? (y/N)", "n");
+    let mut source_str = "auto".to_string();
+    if run_bench.eq_ignore_ascii_case("y") || run_bench.eq_ignore_ascii_case("yes") {
+        let (results, rec) = http::benchmark_sources();
+        for entry in &results {
+            if let Some(ms) = entry.latency_ms {
+                println!(
+                    "    {:<16} {:>4} ms  {}/s",
+                    entry.name,
+                    ms,
+                    crate::tui::theme::format_bytes(entry.speed_bps as u64)
+                );
+            }
+        }
+        source_str = prompt_line("Download source (auto / official / bmcl)", rec);
+    } else {
+        source_str = prompt_line("Download source (auto / official / bmcl)", &source_str);
+    }
+    let source_mode = match source_str.to_ascii_lowercase().as_str() {
+        "official" => SourceMode::Official,
+        "bmcl" | "bmclapi" => SourceMode::BmclApi,
+        _ => SourceMode::Auto,
+    };
+    http::set_source_mode(source_mode);
+
+    // Step 2: Account
+    if launcher.accounts.get_default().is_none() {
+        println!();
+        let acc_choice = prompt_line(
+            "Account setup: [1] Offline username, [2] Microsoft browser login, [3] Skip",
+            "1",
+        );
+        match acc_choice.as_str() {
+            "2" => cmd_login(launcher, false),
+            "3" => crate::info!("Skipped account setup."),
+            _ => {
+                let name = prompt_line("Offline username (1-16 ASCII chars)", "Steve");
+                cmd_offline(launcher, &name);
+            }
+        }
+    } else {
+        crate::success!("Account already configured.");
+    }
+
+    // Step 3: RAM & settings persistence
+    println!();
+    let ram_input = prompt_line("Memory allocation (-Xmx, e.g. 4G)", &format!("{rec_ram}M"));
+    let chosen_ram = parse_ram(&ram_input).unwrap_or(rec_ram);
+
+    let cfg_path = tui::config::Settings::path(game_dir);
+    let (mut settings, _) = tui::config::Settings::load(&cfg_path);
+    settings.ram_mb = chosen_ram;
+    settings.set_source_mode(source_mode);
+    settings.ux_mode = ux_mode.into();
+    settings.normalize();
+    let _ = settings.save(&cfg_path);
+
+    // Step 4: Download Minecraft version + optional loader
+    println!();
+    let dl_choice = prompt_line(
+        "Download a Minecraft version now? (version id or 'latest' / 'skip')",
+        "skip",
+    );
+    if !dl_choice.eq_ignore_ascii_case("skip") && !dl_choice.is_empty() {
+        let (resolved, _) = launcher
+            .download_version(Some(&dl_choice), false)
+            .unwrap_or_else(|e| crate::die!(format!("Download failed: {e}")));
+        settings.active_version = Some(resolved.clone());
+        let _ = settings.save(&cfg_path);
+
+        let loader_choice = prompt_line(
+            "Install a mod loader? (none / fabric / quilt / neoforge / forge)",
+            "none",
+        );
+        match loader_choice.to_ascii_lowercase().as_str() {
+            "fabric" => cmd_install_fabric(game_dir, Some(resolved.clone()), None),
+            "quilt" => cmd_install_quilt(game_dir, Some(resolved.clone()), None),
+            "neoforge" => cmd_install_neoforge(game_dir, Some(resolved.clone()), None, None),
+            "forge" => cmd_install_forge(game_dir, Some(resolved.clone()), None, None),
+            _ => {}
+        }
+    }
+
+    println!();
+    crate::success!("Setup complete! Next steps:");
+    println!("  hot-rs-launcher play      # Launch directly from CLI");
+    println!("  hot-rs-launcher tui       # Open the modern terminal UI");
+    println!("  hot-rs-launcher doctor    # Check environment health");
+}
+
 fn cmd_completions(shell: Option<&str>) {
     use clap_complete::{generate, shells};
     let shell = shell.unwrap_or_else(|| {
@@ -3149,8 +3763,11 @@ mod cli_tests {
             vec!["--width", "0"],
             vec!["--limit", "101"],
             vec!["-v", "../escape"],
-            vec!["--loader", "quilt"],
+            vec!["--loader", "bogus"],
             vec!["--ram", "0"],
+            vec!["--max-speed", "invalid"],
+            vec!["--mode", "invalid"],
+            vec!["--theme", "invalid"],
         ] {
             assert!(build_cli()
                 .try_get_matches_from(std::iter::once("hot-rs-launcher").chain(args))
@@ -3202,6 +3819,15 @@ mod cli_tests {
             vec!["backup", "-v", "1.21.4", "--with-mods"],
             vec!["list-backups"],
             vec!["restore-backup", "b.zip", "-v", "1.21.4"],
+            vec!["install-quilt", "-v", "1.21.4"],
+            vec!["play", "--quilt", "--max-speed", "5M", "--no-chunked"],
+            vec![
+                "config", "-v", "1.21.4", "--ram", "6G", "--gc", "zgc", "--notes", "main",
+            ],
+            vec!["speedtest", "--json"],
+            vec!["ping", "mc.example.com:25565", "--json"],
+            vec!["wizard"],
+            vec!["tui", "--mode", "expert", "--theme", "catppuccin"],
             vec![
                 "play",
                 "--gc",

@@ -1,8 +1,8 @@
 [package]
 name = "hot-rs-launcher"
-version = "2.8.0"
+version = "2.9.0"
 edition = "2021"
-description = "Hot-RS-Launcher — a Rust Minecraft CLI launcher with Microsoft/offline accounts, Fabric/Forge/NeoForge, Modrinth mods and an optional terminal UI"
+description = "Hot-RS-Launcher — a CLI-ONLY Rust Minecraft launcher with Microsoft/offline accounts, Fabric/Quilt/Forge/NeoForge, segmented parallel downloads, Modrinth ecosystem and an optional modern TUI"
 authors = ["Hotsteel2901"]
 license = "GPL-3.0-only"
 

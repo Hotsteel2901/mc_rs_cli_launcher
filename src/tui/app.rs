@@ -19,16 +19,18 @@ use crate::http::{self, SourceMode};
 use crate::instance::InstanceManager;
 use crate::launcher::MinecraftLauncher;
 use crate::mod_manager::ModManager;
-use crate::progress::{self, TransferEvent};
-use crate::tui::config::Settings;
+use crate::progress::{self, BatchEvent, TransferEvent};
+use crate::tui::config::{Settings, UxMode};
 use crate::tui::i18n::{self, Lang};
 use crate::tui::input::TextInput;
 use crate::tui::jobs::{self, BackendEvent, EventSender, LogLevel};
-use crate::tui::theme;
+use crate::tui::theme::{self, ThemeId};
 
 pub const SPLASH_MS: u64 = 1100;
 /// Number of rows rendered by the Settings screen.
-pub const SETTINGS_ROWS: usize = 11;
+pub const SETTINGS_ROWS: usize = 16;
+/// Number of tools shown on the Tools & Maintenance screen.
+pub const TOOLS_COUNT: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -40,10 +42,11 @@ pub enum Screen {
     Settings,
     Logs,
     About,
+    Tools,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 8] = [
+    pub const ALL: [Screen; 9] = [
         Screen::Dashboard,
         Screen::Versions,
         Screen::Mods,
@@ -52,6 +55,7 @@ impl Screen {
         Screen::Settings,
         Screen::Logs,
         Screen::About,
+        Screen::Tools,
     ];
 
     pub fn title(self, lang: Lang) -> &'static str {
@@ -64,6 +68,7 @@ impl Screen {
             Screen::Settings => lang.pick("Settings", "设置"),
             Screen::Logs => lang.pick("Activity", "活动"),
             Screen::About => lang.pick("About", "关于"),
+            Screen::Tools => lang.pick("Tools", "工具"),
         }
     }
 
@@ -77,6 +82,21 @@ impl Screen {
             Screen::Settings => "✧",
             Screen::Logs => "≡",
             Screen::About => "✦",
+            Screen::Tools => "⌘",
+        }
+    }
+
+    pub fn shortcut(self) -> char {
+        match self {
+            Screen::Dashboard => '1',
+            Screen::Versions => '2',
+            Screen::Mods => '3',
+            Screen::Content => '4',
+            Screen::Accounts => '5',
+            Screen::Settings => '6',
+            Screen::Logs => '7',
+            Screen::About => '8',
+            Screen::Tools => '9',
         }
     }
 
@@ -145,6 +165,11 @@ pub struct VersionRow {
     pub mods_enabled: usize,
     pub mods_disabled: usize,
     pub age: Option<Duration>,
+    pub play_time_secs: u64,
+    pub launch_count: u64,
+    pub has_overrides: bool,
+    pub override_summary: Option<String>,
+    pub notes: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +216,7 @@ pub enum PickerKind {
     Loaders,
     InstalledVersions,
     JavaRuntimes,
+    InstanceConfig,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,9 +227,13 @@ pub enum InputAction {
     RenameVersion,
     CopyVersion,
     ExportModpack,
+    ImportModpack,
     ImportSave,
     ImportResourcePack,
     ImportShader,
+    InstanceRam,
+    InstanceServer,
+    InstanceNotes,
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +250,7 @@ pub enum ConfirmAction {
     },
     ResetSettings,
     RemoveVersion(String),
+    BackupInstance(String),
     ApplyUpdates,
     DeleteSave(String),
     DeleteResourcePack(String),
@@ -234,7 +265,23 @@ pub enum ConfirmAction {
         support: ShaderSupport,
     },
     InstallOptimizations,
+    Repair {
+        deep: bool,
+    },
+    ApplyPrune,
+    InstallJava(u32),
     Dismiss,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickAction {
+    Download,
+    Loader,
+    SearchMods,
+    Accounts,
+    Speedtest,
+    Doctor,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,8 +308,11 @@ pub enum AppCommand {
 pub enum MouseAction {
     Noop,
     Nav(Screen),
+    OpenPalette,
+    PaletteRow(usize),
     DashboardPrimary,
     DashboardActivity,
+    QuickAction(QuickAction),
     StatVersions,
     StatMods,
     StatSettings,
@@ -274,6 +324,10 @@ pub enum MouseAction {
     ContentTab(usize),
     ContentRow(usize),
     AccountsRow(usize),
+    ToolsRow(usize),
+    ToolsRun,
+    ToolsApplyMirror,
+    ToolsApplyPrune,
     SearchInput,
     SearchRow(usize),
     PickerRow(usize),
@@ -369,6 +423,421 @@ impl PickerState {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct CommandItem {
+    pub id: &'static str,
+    pub category: &'static str,
+    pub title: &'static str,
+    pub hint: &'static str,
+    pub shortcut: &'static str,
+    pub keywords: &'static str,
+}
+
+pub fn palette_commands(lang: Lang) -> Vec<CommandItem> {
+    let tr = |en: &'static str, zh: &'static str| lang.pick(en, zh);
+    vec![
+        CommandItem {
+            id: "play",
+            category: tr("ACTION", "操作"),
+            title: tr(
+                "Launch active Minecraft instance",
+                "启动当前活跃 Minecraft 实例",
+            ),
+            hint: tr(
+                "Start the active version with current settings",
+                "按当前配置启动活跃版本",
+            ),
+            shortcut: "Enter",
+            keywords: "play launch start run game",
+        },
+        CommandItem {
+            id: "download-version",
+            category: tr("ACTION", "操作"),
+            title: tr("Download Minecraft version", "下载 Minecraft 版本"),
+            hint: tr(
+                "Browse Mojang manifest and install a version",
+                "浏览 Mojang 版本清单并下载",
+            ),
+            shortcut: "n",
+            keywords: "download install version manifest release snapshot",
+        },
+        CommandItem {
+            id: "install-loader",
+            category: tr("ACTION", "操作"),
+            title: tr("Select or install Mod Loader", "选择或安装模组加载器"),
+            hint: tr(
+                "Fabric, Quilt, NeoForge, or Forge",
+                "Fabric、Quilt、NeoForge 或 Forge",
+            ),
+            shortcut: "i",
+            keywords: "loader fabric quilt forge neoforge modloader",
+        },
+        CommandItem {
+            id: "search-mods",
+            category: tr("DISCOVER", "发现"),
+            title: tr("Browse / Search Modrinth Mods", "浏览 / 搜索 Modrinth 模组"),
+            hint: tr(
+                "Discover and install mods for the active instance",
+                "为活跃实例浏览并安装模组",
+            ),
+            shortcut: "s",
+            keywords: "modrinth search browse mods sodium iris",
+        },
+        CommandItem {
+            id: "search-packs",
+            category: tr("DISCOVER", "发现"),
+            title: tr("Browse Modrinth Resource Packs", "浏览 Modrinth 资源包"),
+            hint: tr(
+                "Download and enable texture & resource packs",
+                "下载并启用材质/资源包",
+            ),
+            shortcut: "",
+            keywords: "resourcepack texture pack modrinth",
+        },
+        CommandItem {
+            id: "search-shaders",
+            category: tr("DISCOVER", "发现"),
+            title: tr("Browse Modrinth Shaders", "浏览 Modrinth 光影包"),
+            hint: tr(
+                "Download shaders with Iris / OptiFine hints",
+                "下载光影包并检测 Iris / OptiFine 支持",
+            ),
+            shortcut: "",
+            keywords: "shader shaders iris optifine modrinth",
+        },
+        CommandItem {
+            id: "check-updates",
+            category: tr("MODS", "模组"),
+            title: tr("Check Modrinth mod updates", "检查 Modrinth 模组更新"),
+            hint: tr(
+                "Hash installed jars and compare with Modrinth",
+                "校验已安装模组哈希并检查更新",
+            ),
+            shortcut: "u",
+            keywords: "update upgrade mods check",
+        },
+        CommandItem {
+            id: "import-modpack",
+            category: tr("INSTANCE", "实例"),
+            title: tr("Import .mrpack modpack", "导入 .mrpack 整合包"),
+            hint: tr(
+                "Create an isolated instance from a local .mrpack",
+                "从本地 .mrpack 创建独立实例",
+            ),
+            shortcut: "I",
+            keywords: "import modpack mrpack pack",
+        },
+        CommandItem {
+            id: "backup-instance",
+            category: tr("INSTANCE", "实例"),
+            title: tr("Backup active instance", "备份当前实例"),
+            hint: tr(
+                "Archive saves, config and options as a zip",
+                "将存档、配置和选项打包备份",
+            ),
+            shortcut: "B",
+            keywords: "backup archive instance zip",
+        },
+        CommandItem {
+            id: "tool-doctor",
+            category: tr("TOOLS", "工具"),
+            title: tr("Run Environment Doctor", "运行环境诊断 (Doctor)"),
+            hint: tr(
+                "Check Java, memory, directory, accounts and network",
+                "检查 Java、内存、目录、账号与网络",
+            ),
+            shortcut: "9",
+            keywords: "doctor diagnostics health check system",
+        },
+        CommandItem {
+            id: "tool-speedtest",
+            category: tr("TOOLS", "工具"),
+            title: tr("Benchmark Download Mirrors", "下载镜像测速 (Speedtest)"),
+            hint: tr(
+                "Test Mojang Official vs BMCLAPI latency and speed",
+                "测试 Mojang 官方与 BMCLAPI 延迟和带宽",
+            ),
+            shortcut: "",
+            keywords: "speedtest mirror bmcl official latency benchmark",
+        },
+        CommandItem {
+            id: "tool-repair",
+            category: tr("TOOLS", "工具"),
+            title: tr("Quick Repair missing files", "快速修复缺失文件"),
+            hint: tr(
+                "Re-download any missing jars, libraries or assets",
+                "补全缺失的客户端、库与资源文件",
+            ),
+            shortcut: "",
+            keywords: "repair fix missing files verify",
+        },
+        CommandItem {
+            id: "tool-repair-deep",
+            category: tr("TOOLS", "工具"),
+            title: tr("Deep Repair (re-verify SHA-1)", "深度校验与修复 (SHA-1)"),
+            hint: tr(
+                "Re-hash every cached file and repair corruption",
+                "全量重算 SHA-1 并修复损坏文件",
+            ),
+            shortcut: "",
+            keywords: "deep repair sha1 verify checksum corrupt",
+        },
+        CommandItem {
+            id: "tool-prune",
+            category: tr("TOOLS", "工具"),
+            title: tr("Scan Unused Cache (Prune)", "扫描可清理缓存 (Prune)"),
+            hint: tr(
+                "Find libraries and assets no longer referenced",
+                "查找不再被引用的库与资源对象",
+            ),
+            shortcut: "",
+            keywords: "prune clean cache disk space free",
+        },
+        CommandItem {
+            id: "tool-diagnose",
+            category: tr("TOOLS", "工具"),
+            title: tr("Analyze Latest Crash Report", "分析最近一次崩溃报告"),
+            hint: tr(
+                "Inspect crash-reports and logs/latest.log",
+                "检查崩溃报告和 latest.log 原因",
+            ),
+            shortcut: "",
+            keywords: "crash diagnose analyze log error",
+        },
+        CommandItem {
+            id: "install-java-21",
+            category: tr("TOOLS", "工具"),
+            title: tr(
+                "Install Java 21 (Mojang runtime)",
+                "安装 Java 21 (Mojang 运行时)",
+            ),
+            hint: tr(
+                "Required for Minecraft 1.20.5+",
+                "适用于 Minecraft 1.20.5 及以上",
+            ),
+            shortcut: "",
+            keywords: "java 21 jdk jre runtime install",
+        },
+        CommandItem {
+            id: "install-java-17",
+            category: tr("TOOLS", "工具"),
+            title: tr(
+                "Install Java 17 (Mojang runtime)",
+                "安装 Java 17 (Mojang 运行时)",
+            ),
+            hint: tr(
+                "Required for Minecraft 1.18 – 1.20.4",
+                "适用于 Minecraft 1.18 – 1.20.4",
+            ),
+            shortcut: "",
+            keywords: "java 17 jdk jre runtime install",
+        },
+        CommandItem {
+            id: "auto-ram",
+            category: tr("PREF", "偏好"),
+            title: tr(
+                "Auto-recommend RAM for this host",
+                "根据本机内存智能推荐 -Xmx",
+            ),
+            hint: tr(
+                "Detect physical memory and pick a safe heap size",
+                "检测物理内存并自动设定合理堆内存",
+            ),
+            shortcut: "a",
+            keywords: "ram memory auto recommend xmx heap",
+        },
+        CommandItem {
+            id: "mode-cycle",
+            category: tr("PREF", "偏好"),
+            title: tr(
+                "Cycle UX Mode (Guided / Standard / Expert)",
+                "切换体验模式（引导 / 标准 / 专家）",
+            ),
+            hint: tr(
+                "Adapt dashboard density and guidance level",
+                "切换引导清单、标准布局或专家高密度面板",
+            ),
+            shortcut: "",
+            keywords: "mode ux guided standard expert novice beginner pro",
+        },
+        CommandItem {
+            id: "theme-cycle",
+            category: tr("PREF", "偏好"),
+            title: tr("Cycle Color Theme", "切换配色主题"),
+            hint: tr(
+                "Emerald · Catppuccin · Tokyo Night · Nord · Classic",
+                "翡翠深灰 · Catppuccin · Tokyo Night · 北欧冰蓝 · 经典",
+            ),
+            shortcut: "",
+            keywords: "theme color palette emerald catppuccin tokyo nord classic",
+        },
+        CommandItem {
+            id: "lang-toggle",
+            category: tr("PREF", "偏好"),
+            title: tr(
+                "Switch Language (English / 中文)",
+                "切换界面语言（English / 中文）",
+            ),
+            hint: tr(
+                "Apply immediately across every screen",
+                "立即在所有界面生效",
+            ),
+            shortcut: "",
+            keywords: "language chinese english en zh i18n",
+        },
+        CommandItem {
+            id: "nav-dashboard",
+            category: tr("GO TO", "跳转"),
+            title: tr("Go to Dashboard", "跳转到 概览 (Dashboard)"),
+            hint: "",
+            shortcut: "1",
+            keywords: "dashboard home overview",
+        },
+        CommandItem {
+            id: "nav-versions",
+            category: tr("GO TO", "跳转"),
+            title: tr("Go to Versions & Instances", "跳转到 版本与实例 (Versions)"),
+            hint: "",
+            shortcut: "2",
+            keywords: "versions instances",
+        },
+        CommandItem {
+            id: "nav-mods",
+            category: tr("GO TO", "跳转"),
+            title: tr("Go to Mods", "跳转到 模组管理 (Mods)"),
+            hint: "",
+            shortcut: "3",
+            keywords: "mods jar",
+        },
+        CommandItem {
+            id: "nav-content",
+            category: tr("GO TO", "跳转"),
+            title: tr(
+                "Go to Content (Saves / Packs / Shaders)",
+                "跳转到 内容管理（存档/资源包/光影）",
+            ),
+            hint: "",
+            shortcut: "4",
+            keywords: "content saves worlds resourcepacks shaders",
+        },
+        CommandItem {
+            id: "nav-accounts",
+            category: tr("GO TO", "跳转"),
+            title: tr("Go to Accounts", "跳转到 账号管理 (Accounts)"),
+            hint: "",
+            shortcut: "5",
+            keywords: "accounts login msa microsoft offline",
+        },
+        CommandItem {
+            id: "nav-settings",
+            category: tr("GO TO", "跳转"),
+            title: tr("Go to Settings", "跳转到 偏好设置 (Settings)"),
+            hint: "",
+            shortcut: "6",
+            keywords: "settings preferences config",
+        },
+        CommandItem {
+            id: "nav-logs",
+            category: tr("GO TO", "跳转"),
+            title: tr("Go to Activity Log", "跳转到 活动日志 (Activity)"),
+            hint: "",
+            shortcut: "7",
+            keywords: "logs activity history",
+        },
+        CommandItem {
+            id: "nav-tools",
+            category: tr("GO TO", "跳转"),
+            title: tr("Go to Tools & Maintenance", "跳转到 工具与维护 (Tools)"),
+            hint: "",
+            shortcut: "9",
+            keywords: "tools maintenance doctor speedtest repair prune",
+        },
+        CommandItem {
+            id: "nav-about",
+            category: tr("GO TO", "跳转"),
+            title: tr("Go to About", "跳转到 关于 (About)"),
+            hint: "",
+            shortcut: "8",
+            keywords: "about repo license author",
+        },
+        CommandItem {
+            id: "help",
+            category: tr("HELP", "帮助"),
+            title: tr("Open Keyboard Shortcuts & Help", "打开快捷键与帮助"),
+            hint: "",
+            shortcut: "?",
+            keywords: "help shortcuts keys manual",
+        },
+    ]
+}
+
+pub struct CommandPaletteState {
+    pub input: TextInput,
+    pub filtered: Vec<usize>,
+    pub selected: usize,
+    pub list_state: ListState,
+}
+
+impl CommandPaletteState {
+    pub fn new(lang: Lang) -> Self {
+        let mut state = Self {
+            input: TextInput::new("").with_max_chars(128),
+            filtered: Vec::new(),
+            selected: 0,
+            list_state: ListState::default(),
+        };
+        state.refilter(lang);
+        state
+    }
+
+    pub fn refilter(&mut self, lang: Lang) {
+        let commands = palette_commands(lang);
+        let query = self.input.value().trim().to_ascii_lowercase();
+        let terms: Vec<&str> = query.split_whitespace().collect();
+        self.filtered = commands
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                if terms.is_empty() {
+                    return true;
+                }
+                let hay = format!(
+                    "{} {} {} {} {}",
+                    item.title.to_ascii_lowercase(),
+                    item.category.to_ascii_lowercase(),
+                    item.hint.to_ascii_lowercase(),
+                    item.keywords.to_ascii_lowercase(),
+                    item.id.to_ascii_lowercase()
+                );
+                terms.iter().all(|term| hay.contains(term))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        self.selected = 0;
+        self.list_state = ListState::default();
+        if !self.filtered.is_empty() {
+            self.list_state.select(Some(0));
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        let max = self.filtered.len() - 1;
+        let next = (self.selected as isize + delta).clamp(0, max as isize) as usize;
+        self.selected = next;
+        self.list_state.select(Some(next));
+    }
+
+    pub fn selected_command(&self, lang: Lang) -> Option<CommandItem> {
+        let commands = palette_commands(lang);
+        self.filtered
+            .get(self.selected)
+            .and_then(|index| commands.get(*index).copied())
+    }
+}
+
 pub enum Modal {
     Help {
         scroll: usize,
@@ -390,6 +859,7 @@ pub enum Modal {
     Login {
         selected: usize,
     },
+    CommandPalette(CommandPaletteState),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -493,10 +963,21 @@ pub struct JobView {
     pub done_files: usize,
     pub active_files: usize,
     pub latest: Option<TransferInfo>,
+    pub batch_label: Option<String>,
+    pub batch_done_files: usize,
+    pub batch_total_files: usize,
+    pub batch_done_bytes: u64,
+    pub batch_total_bytes: u64,
+    pub batch_active_workers: usize,
+    pub batch_source: Option<String>,
+    pub batch_chunked: bool,
+    pub batch_retries: usize,
+    last_batch_bytes: u64,
     pub started: Instant,
     pub last_rate_at: Instant,
     pub last_rate_bytes: u64,
     pub rate: f64,
+    pub peak_rate: f64,
     pub rate_history: VecDeque<u64>,
     pub display_ratio: f64,
     pub log_tail: VecDeque<(LogLevel, String)>,
@@ -520,10 +1001,21 @@ impl JobView {
             done_files: 0,
             active_files: 0,
             latest: None,
+            batch_label: None,
+            batch_done_files: 0,
+            batch_total_files: 0,
+            batch_done_bytes: 0,
+            batch_total_bytes: 0,
+            batch_active_workers: 0,
+            batch_source: None,
+            batch_chunked: false,
+            batch_retries: 0,
+            last_batch_bytes: 0,
             started: now,
             last_rate_at: now,
             last_rate_bytes: 0,
             rate: 0.0,
+            peak_rate: 0.0,
             rate_history: VecDeque::new(),
             display_ratio: 0.0,
             log_tail: VecDeque::new(),
@@ -538,6 +1030,34 @@ impl JobView {
         self.phase_total = total.max(1);
         self.phase_label = label;
         self.latest = None;
+        self.batch_label = None;
+        self.batch_done_files = 0;
+        self.batch_total_files = 0;
+        self.batch_done_bytes = 0;
+        self.batch_total_bytes = 0;
+        self.batch_active_workers = 0;
+        self.last_batch_bytes = 0;
+    }
+
+    pub fn on_batch(&mut self, batch: BatchEvent) {
+        let delta = if batch.done_bytes >= self.last_batch_bytes {
+            batch.done_bytes - self.last_batch_bytes
+        } else {
+            batch.done_bytes
+        };
+        self.last_batch_bytes = batch.done_bytes;
+        self.total_bytes = self.total_bytes.saturating_add(delta);
+        self.batch_label = Some(batch.label);
+        self.batch_done_files = batch.done_files;
+        self.batch_total_files = batch.total_files;
+        self.batch_done_bytes = batch.done_bytes;
+        self.batch_total_bytes = batch.total_bytes;
+        self.batch_active_workers = batch.active_workers;
+        self.batch_source = Some(batch.source);
+        self.batch_chunked = batch.chunked;
+        self.batch_retries = batch.retries;
+        self.done_files = self.done_files.max(batch.done_files);
+        self.active_files = batch.active_workers;
     }
 
     pub fn on_transfer(&mut self, transfer: TransferEvent) {
@@ -569,6 +1089,31 @@ impl JobView {
         }
     }
 
+    fn sub_phase_ratio(&self) -> Option<f64> {
+        if self.batch_total_bytes > 0 {
+            return Some(
+                (self.batch_done_bytes as f64 / self.batch_total_bytes as f64).clamp(0.0, 1.0),
+            );
+        }
+        if self.batch_total_files > 0 {
+            return Some(
+                (self.batch_done_files as f64 / self.batch_total_files as f64).clamp(0.0, 1.0),
+            );
+        }
+        let info = self.current_transfer()?;
+        let total = info.total.filter(|total| *total > 0)?;
+        Some((info.bytes as f64 / total as f64).clamp(0.0, 1.0))
+    }
+
+    pub fn remaining_bytes(&self) -> Option<u64> {
+        if self.batch_total_bytes > self.batch_done_bytes {
+            return Some(self.batch_total_bytes - self.batch_done_bytes);
+        }
+        let info = self.current_transfer()?;
+        let total = info.total?;
+        (total > info.bytes).then_some(total - info.bytes)
+    }
+
     pub fn target_ratio(&self) -> Option<f64> {
         if let Some(result) = &self.finished {
             return match result {
@@ -577,14 +1122,13 @@ impl JobView {
             };
         }
         if self.phase_total > 1 {
+            let sub = self.sub_phase_ratio().unwrap_or(0.0);
             return Some(
-                (self.phase_index.saturating_sub(1) as f64 / self.phase_total as f64)
+                ((self.phase_index.saturating_sub(1) as f64 + sub) / self.phase_total as f64)
                     .clamp(0.0, 1.0),
             );
         }
-        let info = self.current_transfer()?;
-        let total = info.total.filter(|total| *total > 0)?;
-        Some((info.bytes as f64 / total as f64).clamp(0.0, 1.0))
+        self.sub_phase_ratio()
     }
 
     /// The transfer most worth showing: a live one if any, otherwise the last.
@@ -608,6 +1152,9 @@ impl JobView {
         if elapsed >= Duration::from_millis(500) {
             let delta = self.total_bytes.saturating_sub(self.last_rate_bytes);
             self.rate = delta as f64 / elapsed.as_secs_f64().max(0.001);
+            if self.rate > self.peak_rate {
+                self.peak_rate = self.rate;
+            }
             self.last_rate_at = now;
             self.last_rate_bytes = self.total_bytes;
             self.rate_history
@@ -644,6 +1191,10 @@ pub struct Bootstrap {
     pub version: Option<String>,
     pub source: Option<SourceMode>,
     pub no_splash: bool,
+    pub ux_mode: Option<String>,
+    pub theme: Option<String>,
+    pub max_speed: Option<u64>,
+    pub chunked: Option<bool>,
 }
 
 pub struct App {
@@ -704,12 +1255,25 @@ pub struct App {
     pub updates_request: u64,
     pub updates_loading: bool,
     pending_update_apply: bool,
-    /// Context for the rename/copy/export input dialogs.
+    /// Context for the rename/copy/export/instance-config input dialogs.
     rename_source: Option<String>,
     copy_source: Option<String>,
     export_source: Option<String>,
+    config_target: Option<String>,
     /// Crash analysis produced by the last failed launch, replayed in Activity.
     pending_diagnosis: Option<crate::diagnose::Diagnosis>,
+    /// Tools & Maintenance screen state.
+    pub tools_cursor: usize,
+    pub doctor_report: Option<crate::maintenance::Report>,
+    pub doctor_loading: bool,
+    pub speedtest_results: Vec<crate::http::MirrorBenchmark>,
+    pub speedtest_recommended: Option<String>,
+    pub speedtest_loading: bool,
+    pub prune_plan: Option<crate::maintenance::PrunePlan>,
+    pub prune_loading: bool,
+    pub last_diagnosis: Option<crate::diagnose::Diagnosis>,
+    /// Cached physical host RAM in MiB so rendering never probes the OS per frame.
+    pub host_memory_mb: Option<u64>,
     pub next_job_id: u64,
     pub next_request_id: u64,
     pub manifest_request: u64,
@@ -722,6 +1286,14 @@ pub struct App {
 impl App {
     pub fn lang(&self) -> Lang {
         Lang::from_code(&self.settings.language)
+    }
+
+    pub fn ux_mode(&self) -> UxMode {
+        self.settings.ux_mode_enum()
+    }
+
+    pub fn theme_id(&self) -> ThemeId {
+        self.settings.theme_id()
     }
 
     pub fn new(launcher: MinecraftLauncher, tx: EventSender, bootstrap: Bootstrap) -> Self {
@@ -745,11 +1317,30 @@ impl App {
         if let Some(source) = bootstrap.source {
             settings.set_source_mode(source);
         }
+        if let Some(mode) = bootstrap.ux_mode {
+            settings.ux_mode = mode;
+        }
+        if let Some(theme) = bootstrap.theme {
+            settings.theme = theme;
+        }
+        if let Some(max_speed) = bootstrap.max_speed {
+            settings.max_speed_bps = max_speed;
+        }
+        if let Some(chunked) = bootstrap.chunked {
+            settings.chunked_download = chunked;
+        }
         settings.normalize();
         http::set_source_mode(settings.source_mode());
+        http::set_max_speed(settings.max_speed_bps);
+        http::set_chunked_download(settings.chunked_download);
+        theme::set_theme(settings.theme_id());
 
         let now = Instant::now();
-        let splash = settings.splash && !settings.reduced_motion && !bootstrap.no_splash;
+        let splash = settings.splash
+            && !settings.reduced_motion
+            && !bootstrap.no_splash
+            && settings.ux_mode_enum() != UxMode::Expert;
+        let host_memory_mb = crate::util::system_memory_mb();
         let mut app = Self {
             launcher,
             game_dir,
@@ -805,7 +1396,18 @@ impl App {
             rename_source: None,
             copy_source: None,
             export_source: None,
+            config_target: None,
             pending_diagnosis: None,
+            tools_cursor: 0,
+            doctor_report: None,
+            doctor_loading: false,
+            speedtest_results: Vec::new(),
+            speedtest_recommended: None,
+            speedtest_loading: false,
+            prune_plan: None,
+            prune_loading: false,
+            last_diagnosis: None,
+            host_memory_mb,
             next_job_id: 1,
             next_request_id: 1,
             manifest_request: 0,
@@ -909,6 +1511,7 @@ impl App {
             let mut loaders = Vec::new();
             for (loader, label) in [
                 ("fabric", "Fabric"),
+                ("quilt", "Quilt"),
                 ("neoforge", "NeoForge"),
                 ("forge", "Forge"),
             ] {
@@ -935,6 +1538,33 @@ impl App {
                 .and_then(|meta| meta.modified())
                 .ok()
                 .and_then(|modified| SystemTime::now().duration_since(modified).ok());
+            let marker = InstanceManager::new(&self.game_dir).read_config(&id);
+            let has_overrides = marker.has_overrides();
+            let override_summary = if has_overrides {
+                let mut parts = Vec::new();
+                if let Some(ram) = marker.ram_mb {
+                    parts.push(format!("{ram}M"));
+                }
+                if let Some(gc) = marker.gc.as_deref() {
+                    parts.push(format!("gc:{gc}"));
+                }
+                if marker.fullscreen == Some(true) {
+                    parts.push("fullscreen".into());
+                }
+                if let Some(server) = marker.server.as_deref() {
+                    parts.push(format!("@{server}"));
+                }
+                if marker.java.is_some() {
+                    parts.push("java".into());
+                }
+                if !parts.is_empty() {
+                    Some(parts.join(" · "))
+                } else {
+                    Some("custom".into())
+                }
+            } else {
+                None
+            };
             rows.push(VersionRow {
                 id: id.clone(),
                 kind,
@@ -946,6 +1576,11 @@ impl App {
                 mods_enabled,
                 mods_disabled,
                 age,
+                play_time_secs: marker.play_time_secs,
+                launch_count: marker.launch_count,
+                has_overrides,
+                override_summary,
+                notes: marker.notes,
             });
         }
         self.versions = rows;
@@ -1314,6 +1949,46 @@ impl App {
             }
             9 => self.settings.reduced_motion = !self.settings.reduced_motion,
             10 => self.settings.splash = !self.settings.splash,
+            11 => {
+                let next = if direction >= 0 {
+                    self.ux_mode().next()
+                } else {
+                    self.ux_mode().prev()
+                };
+                self.settings.ux_mode = next.code().into();
+            }
+            12 => {
+                let next = if direction >= 0 {
+                    self.theme_id().next()
+                } else {
+                    self.theme_id().prev()
+                };
+                self.settings.theme = next.code().into();
+                theme::set_theme(next);
+            }
+            13 => self.settings.fullscreen = !self.settings.fullscreen,
+            14 => {
+                const SPEEDS: [u64; 7] = [
+                    0,
+                    1024 * 1024,
+                    2 * 1024 * 1024,
+                    5 * 1024 * 1024,
+                    10 * 1024 * 1024,
+                    20 * 1024 * 1024,
+                    50 * 1024 * 1024,
+                ];
+                let idx = SPEEDS
+                    .iter()
+                    .position(|speed| *speed == self.settings.max_speed_bps)
+                    .unwrap_or(0);
+                let next = (idx as i32 + direction).rem_euclid(SPEEDS.len() as i32) as usize;
+                self.settings.max_speed_bps = SPEEDS[next];
+                http::set_max_speed(self.settings.max_speed_bps);
+            }
+            15 => {
+                self.settings.chunked_download = !self.settings.chunked_download;
+                http::set_chunked_download(self.settings.chunked_download);
+            }
             _ => {}
         }
         self.settings.normalize();
@@ -1345,8 +2020,87 @@ impl App {
                 self.settings_autosave_blocked = false;
                 self.save_settings_silent();
             }
+            11 => {
+                self.settings_adjust(1);
+                let lang = self.lang();
+                let label = self.ux_mode().label(lang);
+                self.toast(
+                    LogLevel::Info,
+                    if lang == Lang::Chinese {
+                        format!("体验模式：{label}")
+                    } else {
+                        format!("Experience mode: {label}")
+                    },
+                );
+            }
+            12 => {
+                self.settings_adjust(1);
+                let lang = self.lang();
+                let label = self.theme_id().label(lang);
+                self.toast(
+                    LogLevel::Info,
+                    if lang == Lang::Chinese {
+                        format!("配色主题：{label}")
+                    } else {
+                        format!("Theme: {label}")
+                    },
+                );
+            }
             _ => self.settings_adjust(1),
         }
+    }
+
+    pub fn apply_auto_ram(&mut self) {
+        let recommended = crate::util::recommended_ram_for_host(self.host_memory_mb);
+        self.settings.ram_mb = recommended;
+        self.settings.normalize();
+        self.settings_autosave_blocked = false;
+        self.save_settings_silent();
+        let lang = self.lang();
+        let label = self.settings.ram_label();
+        self.log_and_toast(
+            LogLevel::Ok,
+            if lang == Lang::Chinese {
+                format!("已按本机内存推荐设置内存：{label} ({recommended} MiB)")
+            } else {
+                format!("Recommended RAM applied: {label} ({recommended} MiB)")
+            },
+        );
+    }
+
+    pub fn cycle_ux_mode(&mut self) {
+        let next = self.ux_mode().next();
+        self.settings.ux_mode = next.code().into();
+        self.settings.normalize();
+        self.settings_autosave_blocked = false;
+        self.save_settings_silent();
+        let lang = self.lang();
+        self.log_and_toast(
+            LogLevel::Info,
+            if lang == Lang::Chinese {
+                format!("体验模式已切换：{}", next.label(lang))
+            } else {
+                format!("UX Mode: {}", next.label(lang))
+            },
+        );
+    }
+
+    pub fn cycle_theme(&mut self) {
+        let next = self.theme_id().next();
+        self.settings.theme = next.code().into();
+        theme::set_theme(next);
+        self.settings.normalize();
+        self.settings_autosave_blocked = false;
+        self.save_settings_silent();
+        let lang = self.lang();
+        self.log_and_toast(
+            LogLevel::Info,
+            if lang == Lang::Chinese {
+                format!("配色主题已切换：{}", next.label(lang))
+            } else {
+                format!("Theme: {}", next.label(lang))
+            },
+        );
     }
 
     pub fn reset_settings(&mut self) {
@@ -1354,6 +2108,9 @@ impl App {
         self.settings = Settings::default();
         self.settings.active_version = active;
         http::set_source_mode(self.settings.source_mode());
+        http::set_max_speed(self.settings.max_speed_bps);
+        http::set_chunked_download(self.settings.chunked_download);
+        theme::set_theme(self.settings.theme_id());
         self.settings_autosave_blocked = false;
         self.save_settings_silent();
         self.toast(
@@ -1363,7 +2120,7 @@ impl App {
         );
     }
 
-    pub fn settings_labels(lang: Lang) -> [&'static str; 11] {
+    pub fn settings_labels(lang: Lang) -> [&'static str; SETTINGS_ROWS] {
         [
             lang.pick("Language", "界面语言"),
             lang.pick("Memory", "内存"),
@@ -1376,6 +2133,11 @@ impl App {
             lang.pick("Garbage collector", "垃圾回收器"),
             lang.pick("Reduced motion", "减少动效"),
             lang.pick("Intro splash", "开场动画"),
+            lang.pick("Experience mode", "体验模式"),
+            lang.pick("Color theme", "配色主题"),
+            lang.pick("Fullscreen", "全屏启动"),
+            lang.pick("Speed limit", "下载限速"),
+            lang.pick("Chunked download", "分片加速"),
         ]
     }
 
@@ -1441,11 +2203,12 @@ impl App {
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
             let c = ((seed >> 33) % 1000) as f64 / 1000.0;
+            let p = theme::palette();
             let color = match (seed % 4) as u8 {
                 0 => color,
-                1 => theme::GOLD,
-                2 => theme::CYAN,
-                _ => theme::LIME,
+                1 => p.gold,
+                2 => p.cyan,
+                _ => p.lime,
             };
             let life = 0.9 + a * 1.1;
             self.particles.push(Particle {
@@ -1591,16 +2354,17 @@ impl App {
     }
 
     pub fn job_status_color(&self) -> Color {
+        let p = theme::palette();
         match &self.job {
-            Some(job) if job.is_running() => theme::GOLD,
+            Some(job) if job.is_running() => p.gold,
             Some(job) => match &job.finished {
-                Some(Ok(_)) => theme::GREEN,
-                Some(Err(_)) => theme::RED,
-                None => theme::GOLD,
+                Some(Ok(_)) => p.green,
+                Some(Err(_)) => p.red,
+                None => p.gold,
             },
-            None if self.search.open => theme::CYAN,
-            None if self.modal.is_some() => theme::GOLD,
-            None => theme::GREEN,
+            None if self.search.open => p.cyan,
+            None if self.modal.is_some() => p.gold,
+            None => p.green,
         }
     }
 
@@ -1608,12 +2372,17 @@ impl App {
 
     pub fn handle_paste(&mut self, text: &str) {
         self.note_activity();
+        let lang = self.lang();
         if let Some(modal) = self.modal.as_mut() {
             match modal {
                 Modal::Input { input, .. } => input.insert_str(text),
                 Modal::Picker(picker) => {
                     picker.input.insert_str(text);
                     picker.refilter();
+                }
+                Modal::CommandPalette(palette) => {
+                    palette.input.insert_str(text);
+                    palette.refilter(lang);
                 }
                 _ => {}
             }
@@ -1622,6 +2391,11 @@ impl App {
         if self.search.open && self.search.focus == SearchFocus::Input {
             self.search.input.insert_str(text);
         }
+    }
+
+    pub fn open_command_palette(&mut self) {
+        self.search.open = false;
+        self.modal = Some(Modal::CommandPalette(CommandPaletteState::new(self.lang())));
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> AppCommand {
@@ -1640,8 +2414,16 @@ impl App {
         if self.modal.is_some() {
             return self.handle_modal_key(key);
         }
+        if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.open_command_palette();
+            return AppCommand::None;
+        }
         if self.search.open {
             return self.handle_search_key(key);
+        }
+        if key.code == KeyCode::Char(':') {
+            self.open_command_palette();
+            return AppCommand::None;
         }
         if key.code == KeyCode::Esc && self.job.as_ref().is_some_and(|job| job.finished.is_some()) {
             self.job = None;
@@ -1708,6 +2490,10 @@ impl App {
                 self.screen = Screen::About;
                 AppCommand::None
             }
+            KeyCode::Char('9') => {
+                self.screen = Screen::Tools;
+                AppCommand::None
+            }
             KeyCode::Esc => {
                 if self.screen != Screen::Dashboard {
                     self.screen = Screen::Dashboard;
@@ -1725,6 +2511,7 @@ impl App {
                 Screen::Settings => self.handle_settings_key(key),
                 Screen::Logs => self.handle_logs_key(key),
                 Screen::About => self.handle_about_key(key),
+                Screen::Tools => self.handle_tools_key(key),
             },
         }
     }
@@ -1771,8 +2558,45 @@ impl App {
                 self.screen = screen;
                 self.search.open = false;
             }
+            MouseAction::OpenPalette => self.open_command_palette(),
+            MouseAction::PaletteRow(index) => {
+                let lang = self.lang();
+                let mut chosen: Option<&'static str> = None;
+                if let Some(Modal::CommandPalette(palette)) = self.modal.as_mut() {
+                    if index >= palette.filtered.len() {
+                        return AppCommand::None;
+                    }
+                    if double_click && palette.selected == index {
+                        chosen = palette.selected_command(lang).map(|item| item.id);
+                    } else {
+                        palette.selected = index;
+                        palette.list_state.select(Some(index));
+                    }
+                }
+                if let Some(cmd_id) = chosen {
+                    self.modal = None;
+                    return self.execute_palette_command(cmd_id);
+                }
+            }
             MouseAction::DashboardPrimary => return self.play_active(),
             MouseAction::DashboardActivity => self.screen = Screen::Logs,
+            MouseAction::QuickAction(quick) => match quick {
+                QuickAction::Download => self.open_remote_picker(),
+                QuickAction::Loader => self.open_loader_picker(),
+                QuickAction::SearchMods => self.open_search(),
+                QuickAction::Accounts => self.screen = Screen::Accounts,
+                QuickAction::Speedtest => {
+                    self.screen = Screen::Tools;
+                    self.tools_cursor = 1;
+                    self.begin_speedtest();
+                }
+                QuickAction::Doctor => {
+                    self.screen = Screen::Tools;
+                    self.tools_cursor = 0;
+                    self.begin_doctor();
+                }
+                QuickAction::Settings => self.screen = Screen::Settings,
+            },
             MouseAction::StatVersions => self.screen = Screen::Versions,
             MouseAction::StatMods => self.screen = Screen::Mods,
             MouseAction::StatSettings => self.screen = Screen::Settings,
@@ -1781,7 +2605,7 @@ impl App {
             }
             MouseAction::SettingsDecrease(index) => {
                 self.settings_cursor = index.min(SETTINGS_ROWS - 1);
-                if matches!(index, 0 | 6 | 7 | 9 | 10) {
+                if matches!(index, 0 | 6 | 7 | 9 | 10 | 13 | 15) {
                     self.settings_activate();
                 } else {
                     self.settings_adjust(-1);
@@ -1789,7 +2613,7 @@ impl App {
             }
             MouseAction::SettingsIncrease(index) => {
                 self.settings_cursor = index.min(SETTINGS_ROWS - 1);
-                if matches!(index, 0 | 6 | 7 | 9 | 10) {
+                if matches!(index, 0 | 6 | 7 | 9 | 10 | 13 | 15) {
                     self.settings_activate();
                 } else {
                     self.settings_adjust(1);
@@ -1869,6 +2693,17 @@ impl App {
                     self.account_state.select(Some(index));
                 }
             }
+            MouseAction::ToolsRow(index) => {
+                let idx = index.min(TOOLS_COUNT - 1);
+                if double_click && self.tools_cursor == idx {
+                    self.run_selected_tool();
+                } else {
+                    self.tools_cursor = idx;
+                }
+            }
+            MouseAction::ToolsRun => self.run_selected_tool(),
+            MouseAction::ToolsApplyMirror => self.apply_speedtest_recommended(),
+            MouseAction::ToolsApplyPrune => self.confirm_apply_prune(),
             MouseAction::SearchInput => {
                 self.search.focus = SearchFocus::Input;
             }
@@ -1952,6 +2787,7 @@ impl App {
                         *selected = (*selected + 1).min(1);
                     }
                 }
+                Modal::CommandPalette(palette) => palette.move_selection(if up { -1 } else { 1 }),
                 Modal::Confirm { .. } | Modal::Input { .. } => {}
             }
             return;
@@ -2021,6 +2857,13 @@ impl App {
                 }
             }
             Screen::About => {}
+            Screen::Tools => {
+                self.tools_cursor = if up {
+                    self.tools_cursor.saturating_sub(1)
+                } else {
+                    (self.tools_cursor + 1).min(TOOLS_COUNT - 1)
+                };
+            }
         }
     }
 
@@ -2164,6 +3007,18 @@ impl App {
             }
             KeyCode::Char('e') => {
                 self.open_export_input();
+                AppCommand::None
+            }
+            KeyCode::Char('I') => {
+                self.open_import_modpack_input();
+                AppCommand::None
+            }
+            KeyCode::Char('B') => {
+                self.confirm_backup_instance();
+                AppCommand::None
+            }
+            KeyCode::Char('K') => {
+                self.open_instance_config_picker();
                 AppCommand::None
             }
             _ => AppCommand::None,
@@ -3072,6 +3927,10 @@ impl App {
                 self.save_settings();
                 AppCommand::None
             }
+            KeyCode::Char('a') => {
+                self.apply_auto_ram();
+                AppCommand::None
+            }
             KeyCode::Char('R') => {
                 let lang = self.lang();
                 self.modal = Some(Modal::Confirm {
@@ -3098,6 +3957,146 @@ impl App {
         match key.code {
             KeyCode::Char('g') => open_url(crate::GITHUB_REPO),
             KeyCode::Char('b') => open_url(crate::CODEBERG_REPO),
+            _ => {}
+        }
+        AppCommand::None
+    }
+
+    fn handle_tools_key(&mut self, key: KeyEvent) -> AppCommand {
+        match key.code {
+            KeyCode::Up => {
+                self.tools_cursor = self.tools_cursor.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                self.tools_cursor = (self.tools_cursor + 1).min(TOOLS_COUNT - 1);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => self.run_selected_tool(),
+            KeyCode::Char('d') => {
+                self.tools_cursor = 0;
+                self.begin_doctor();
+            }
+            KeyCode::Char('t') => {
+                self.tools_cursor = 1;
+                self.begin_speedtest();
+            }
+            KeyCode::Char('a') => {
+                self.apply_speedtest_recommended();
+            }
+            KeyCode::Char('r') => {
+                self.tools_cursor = 2;
+                self.confirm_repair(false);
+            }
+            KeyCode::Char('R') => {
+                self.tools_cursor = 3;
+                self.confirm_repair(true);
+            }
+            KeyCode::Char('p') => {
+                self.tools_cursor = 4;
+                self.begin_prune_preview();
+            }
+            KeyCode::Char('y') => {
+                self.confirm_apply_prune();
+            }
+            KeyCode::Char('c') => {
+                self.tools_cursor = 5;
+                self.run_crash_diagnose();
+            }
+            _ => {}
+        }
+        AppCommand::None
+    }
+
+    pub fn run_selected_tool(&mut self) {
+        match self.tools_cursor {
+            0 => self.begin_doctor(),
+            1 => self.begin_speedtest(),
+            2 => self.confirm_repair(false),
+            3 => self.confirm_repair(true),
+            4 => {
+                if self
+                    .prune_plan
+                    .as_ref()
+                    .is_some_and(|plan| !plan.is_empty() && plan.unreadable.is_empty())
+                {
+                    self.confirm_apply_prune();
+                } else {
+                    self.begin_prune_preview();
+                }
+            }
+            5 => self.run_crash_diagnose(),
+            6 => self.confirm_install_java(21),
+            7 => self.confirm_install_java(17),
+            _ => {}
+        }
+    }
+
+    pub fn execute_palette_command(&mut self, id: &str) -> AppCommand {
+        match id {
+            "play" => return self.play_active(),
+            "download-version" => self.open_remote_picker(),
+            "install-loader" => self.open_loader_picker(),
+            "search-mods" => self.open_discover(DiscoverKind::Mods),
+            "search-packs" => self.open_discover(DiscoverKind::ResourcePacks),
+            "search-shaders" => self.open_discover(DiscoverKind::Shaders),
+            "check-updates" => {
+                self.screen = Screen::Mods;
+                self.begin_update_check();
+            }
+            "import-modpack" => self.open_import_modpack_input(),
+            "backup-instance" => self.confirm_backup_instance(),
+            "tool-doctor" => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 0;
+                self.begin_doctor();
+            }
+            "tool-speedtest" => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 1;
+                self.begin_speedtest();
+            }
+            "tool-repair" => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 2;
+                self.confirm_repair(false);
+            }
+            "tool-repair-deep" => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 3;
+                self.confirm_repair(true);
+            }
+            "tool-prune" => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 4;
+                self.begin_prune_preview();
+            }
+            "tool-diagnose" => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 5;
+                self.run_crash_diagnose();
+            }
+            "install-java-21" => self.confirm_install_java(21),
+            "install-java-17" => self.confirm_install_java(17),
+            "auto-ram" => self.apply_auto_ram(),
+            "mode-cycle" => self.cycle_ux_mode(),
+            "theme-cycle" => self.cycle_theme(),
+            "lang-toggle" => {
+                self.settings.language = self.lang().next().code().into();
+                self.settings.normalize();
+                self.settings_autosave_blocked = false;
+                self.save_settings_silent();
+                let lang = self.lang();
+                self.toast(LogLevel::Info, lang.pick("Language: English", "语言：中文"));
+            }
+            "nav-dashboard" => self.screen = Screen::Dashboard,
+            "nav-versions" => self.screen = Screen::Versions,
+            "nav-mods" => self.screen = Screen::Mods,
+            "nav-content" => self.screen = Screen::Content,
+            "nav-accounts" => self.screen = Screen::Accounts,
+            "nav-settings" => self.screen = Screen::Settings,
+            "nav-logs" => self.screen = Screen::Logs,
+            "nav-tools" => self.screen = Screen::Tools,
+            "nav-about" => self.screen = Screen::About,
+            "help" => self.modal = Some(Modal::Help { scroll: 0 }),
             _ => {}
         }
         AppCommand::None
@@ -3344,6 +4343,46 @@ impl App {
                 }
                 _ => {}
             },
+            Modal::CommandPalette(palette) => {
+                let lang = self.lang();
+                match key.code {
+                    KeyCode::Esc => close = true,
+                    KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        close = true;
+                    }
+                    KeyCode::Up => palette.move_selection(-1),
+                    KeyCode::Down => palette.move_selection(1),
+                    KeyCode::PageUp => palette.move_selection(-6),
+                    KeyCode::PageDown => palette.move_selection(6),
+                    KeyCode::Enter => {
+                        if let Some(cmd) = palette.selected_command(lang) {
+                            request = Some(ModalRequest::Command(cmd.id));
+                            close = true;
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        palette.input.backspace();
+                        palette.refilter(lang);
+                    }
+                    KeyCode::Delete => {
+                        palette.input.delete();
+                        palette.refilter(lang);
+                    }
+                    KeyCode::Left => palette.input.left(),
+                    KeyCode::Right => palette.input.right(),
+                    KeyCode::Home => palette.input.home(),
+                    KeyCode::End => palette.input.end(),
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        palette.input.kill_to_start();
+                        palette.refilter(lang);
+                    }
+                    KeyCode::Char(ch) if text_modifier(key.modifiers) => {
+                        palette.input.insert_char(ch);
+                        palette.refilter(lang);
+                    }
+                    _ => {}
+                }
+            }
         }
         if !close {
             self.modal = Some(modal);
@@ -3352,6 +4391,9 @@ impl App {
             Some(ModalRequest::Confirm(action)) => {
                 let suspend = self.apply_confirm(action);
                 return suspend;
+            }
+            Some(ModalRequest::Command(cmd_id)) => {
+                return self.execute_palette_command(cmd_id);
             }
             Some(ModalRequest::Input(action, value)) => match self.apply_input(action, &value) {
                 Ok(()) => {
@@ -3628,6 +4670,22 @@ impl App {
                 self.begin_optimize_mods();
                 AppCommand::None
             }
+            ConfirmAction::BackupInstance(instance) => {
+                self.begin_backup_instance(instance);
+                AppCommand::None
+            }
+            ConfirmAction::Repair { deep } => {
+                self.begin_repair(deep);
+                AppCommand::None
+            }
+            ConfirmAction::ApplyPrune => {
+                self.begin_prune_apply();
+                AppCommand::None
+            }
+            ConfirmAction::InstallJava(major) => {
+                self.begin_install_java(major);
+                AppCommand::None
+            }
             ConfirmAction::Dismiss => AppCommand::None,
         }
     }
@@ -3836,6 +4894,112 @@ impl App {
                 self.export_source = None;
                 Ok(())
             }
+            InputAction::ImportModpack => {
+                let lang = self.lang();
+                let raw = value.trim();
+                if raw.is_empty() {
+                    return Err(lang
+                        .pick("Modpack .mrpack path is empty", "整合包 .mrpack 路径为空")
+                        .to_string());
+                }
+                let path = crate::util::absolute_path(std::path::Path::new(raw))
+                    .map_err(|error| error.to_string())?;
+                if !path.is_file() {
+                    return Err(if lang == Lang::Chinese {
+                        format!("找不到整合包文件：{}", path.display())
+                    } else {
+                        format!("Modpack file not found: {}", path.display())
+                    });
+                }
+                self.begin_import_modpack(path);
+                Ok(())
+            }
+            InputAction::InstanceRam => {
+                let lang = self.lang();
+                let id = self
+                    .config_target
+                    .clone()
+                    .or_else(|| self.settings.active_version.clone())
+                    .ok_or_else(|| lang.pick("No instance selected", "未选择实例").to_string())?;
+                let raw = value.trim();
+                let ram = if raw.is_empty() || raw.eq_ignore_ascii_case("global") {
+                    None
+                } else {
+                    Some(crate::parse_ram(raw).map_err(|e| e.to_string())?)
+                };
+                let manager = InstanceManager::new(&self.game_dir);
+                let mut marker = manager.read_config(&id);
+                marker.ram_mb = ram;
+                manager
+                    .write_config(&id, &marker)
+                    .map_err(|e| e.to_string())?;
+                self.refresh_local();
+                let message = match ram {
+                    Some(mb) if lang == Lang::Chinese => format!("实例 {id} 内存覆盖为 {mb} MiB"),
+                    Some(mb) => format!("Instance {id} RAM override: {mb} MiB"),
+                    None if lang == Lang::Chinese => format!("实例 {id} 已恢复使用全局内存"),
+                    None => format!("Instance {id} RAM reset to global"),
+                };
+                self.log_and_toast(LogLevel::Ok, message);
+                Ok(())
+            }
+            InputAction::InstanceServer => {
+                let lang = self.lang();
+                let id = self
+                    .config_target
+                    .clone()
+                    .or_else(|| self.settings.active_version.clone())
+                    .ok_or_else(|| lang.pick("No instance selected", "未选择实例").to_string())?;
+                let raw = value.trim();
+                let server = if raw.is_empty() {
+                    None
+                } else {
+                    Some(raw.to_string())
+                };
+                let manager = InstanceManager::new(&self.game_dir);
+                let mut marker = manager.read_config(&id);
+                marker.server = server.clone();
+                manager
+                    .write_config(&id, &marker)
+                    .map_err(|e| e.to_string())?;
+                self.refresh_local();
+                let message = match server {
+                    Some(host) if lang == Lang::Chinese => {
+                        format!("实例 {id} 自动连接服务器：{host}")
+                    }
+                    Some(host) => format!("Instance {id} auto-join server: {host}"),
+                    None if lang == Lang::Chinese => format!("实例 {id} 已清除默认服务器"),
+                    None => format!("Instance {id} server cleared"),
+                };
+                self.log_and_toast(LogLevel::Ok, message);
+                Ok(())
+            }
+            InputAction::InstanceNotes => {
+                let lang = self.lang();
+                let id = self
+                    .config_target
+                    .clone()
+                    .or_else(|| self.settings.active_version.clone())
+                    .ok_or_else(|| lang.pick("No instance selected", "未选择实例").to_string())?;
+                let raw = value.trim();
+                let notes = if raw.is_empty() {
+                    None
+                } else {
+                    Some(raw.to_string())
+                };
+                let manager = InstanceManager::new(&self.game_dir);
+                let mut marker = manager.read_config(&id);
+                marker.notes = notes;
+                manager
+                    .write_config(&id, &marker)
+                    .map_err(|e| e.to_string())?;
+                self.refresh_local();
+                self.log_and_toast(
+                    LogLevel::Ok,
+                    lang.pick("Instance notes saved", "实例备注已保存"),
+                );
+                Ok(())
+            }
         }
     }
 
@@ -3950,6 +5114,119 @@ impl App {
                         self.log_and_toast(LogLevel::Ok, message);
                     }
                     Err(error) => self.log_and_toast(LogLevel::Error, error),
+                }
+            }
+            PickerKind::InstanceConfig => {
+                let lang = self.lang();
+                let Some(target) = self
+                    .config_target
+                    .clone()
+                    .or_else(|| self.selected_version().map(|v| v.id.clone()))
+                else {
+                    return AppCommand::None;
+                };
+                let manager = InstanceManager::new(&self.game_dir);
+                let mut marker = manager.read_config(&target);
+                match id {
+                    "ram" => {
+                        let initial = marker.ram_mb.map(|mb| format!("{mb}M")).unwrap_or_default();
+                        self.modal = Some(Modal::Input {
+                            title: if lang == Lang::Chinese {
+                                format!("实例内存覆盖 · {target}")
+                            } else {
+                                format!("Instance RAM override · {target}")
+                            },
+                            hint: lang
+                                .pick(
+                                    "e.g. 6G or 6144M; leave empty to use global RAM",
+                                    "例如 6G 或 6144M；留空则使用全局内存",
+                                )
+                                .into(),
+                            input: TextInput::new(initial).with_max_chars(32),
+                            action: InputAction::InstanceRam,
+                            error: None,
+                        });
+                    }
+                    "server" => {
+                        self.modal = Some(Modal::Input {
+                            title: if lang == Lang::Chinese {
+                                format!("默认自动连接服务器 · {target}")
+                            } else {
+                                format!("Auto-join server · {target}")
+                            },
+                            hint: lang
+                                .pick(
+                                    "host or host:port (leave empty to disable)",
+                                    "服务器地址 host 或 host:port（留空禁用）",
+                                )
+                                .into(),
+                            input: TextInput::new(marker.server.unwrap_or_default())
+                                .with_max_chars(128),
+                            action: InputAction::InstanceServer,
+                            error: None,
+                        });
+                    }
+                    "fullscreen" => {
+                        marker.fullscreen = match marker.fullscreen {
+                            None => Some(true),
+                            Some(true) => Some(false),
+                            Some(false) => None,
+                        };
+                        if let Err(error) = manager.write_config(&target, &marker) {
+                            self.log_and_toast(LogLevel::Error, error.to_string());
+                        } else {
+                            self.refresh_local();
+                            let state = match marker.fullscreen {
+                                Some(true) => lang.pick("On", "开启"),
+                                Some(false) => lang.pick("Off", "关闭"),
+                                None => lang.pick("Global", "跟随全局"),
+                            };
+                            self.log_and_toast(
+                                LogLevel::Ok,
+                                if lang == Lang::Chinese {
+                                    format!("实例 {target} 全屏覆盖：{state}")
+                                } else {
+                                    format!("Instance {target} fullscreen: {state}")
+                                },
+                            );
+                        }
+                    }
+                    "notes" => {
+                        self.modal = Some(Modal::Input {
+                            title: if lang == Lang::Chinese {
+                                format!("实例备注 · {target}")
+                            } else {
+                                format!("Instance notes · {target}")
+                            },
+                            hint: lang
+                                .pick(
+                                    "Short memo shown on instance details (empty clears)",
+                                    "显示在实例详情中的简短备注（留空清除）",
+                                )
+                                .into(),
+                            input: TextInput::new(marker.notes.unwrap_or_default())
+                                .with_max_chars(200),
+                            action: InputAction::InstanceNotes,
+                            error: None,
+                        });
+                    }
+                    "reset" => {
+                        marker.clear_overrides();
+                        if let Err(error) = manager.write_config(&target, &marker) {
+                            self.log_and_toast(LogLevel::Error, error.to_string());
+                        } else {
+                            self.refresh_local();
+                            self.log_and_toast(
+                                LogLevel::Ok,
+                                if lang == Lang::Chinese {
+                                    format!("已清除实例 {target} 的所有独立覆盖配置")
+                                } else {
+                                    format!("Cleared all overrides for instance {target}")
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -4291,6 +5568,8 @@ impl App {
         self.pending_loader = Some(loader.clone());
         self.show_job_panel = true;
         let label = match loader.as_str() {
+            "fabric" => "Fabric",
+            "quilt" => "Quilt",
             "forge" => "Forge",
             "neoforge" => "NeoForge",
             other => other,
@@ -4308,6 +5587,8 @@ impl App {
         progress::set_job(id);
         if loader == "fabric" {
             jobs::start_fabric(self.tx.clone(), id, self.game_dir.clone(), version, None);
+        } else if loader == "quilt" {
+            jobs::start_quilt(self.tx.clone(), id, self.game_dir.clone(), version, None);
         } else {
             jobs::start_loader_install(
                 self.tx.clone(),
@@ -4459,6 +5740,518 @@ impl App {
             action: InputAction::ExportModpack,
             error: None,
         });
+    }
+
+    pub fn open_import_modpack_input(&mut self) {
+        let lang = self.lang();
+        self.modal = Some(Modal::Input {
+            title: lang
+                .pick("Import Modrinth .mrpack", "导入 Modrinth 整合包")
+                .into(),
+            hint: lang
+                .pick(
+                    "Path to a local .mrpack archive (creates an isolated instance)",
+                    "本地 .mrpack 整合包路径（将创建独立实例）",
+                )
+                .into(),
+            input: TextInput::new("").with_max_chars(1024),
+            action: InputAction::ImportModpack,
+            error: None,
+        });
+    }
+
+    pub fn confirm_backup_instance(&mut self) {
+        let lang = self.lang();
+        let Some(version) = self
+            .selected_version()
+            .or_else(|| self.current_version())
+            .map(|row| row.id.clone())
+        else {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("No instance selected", "未选择实例"),
+            );
+            return;
+        };
+        self.modal = Some(Modal::Confirm {
+            title: if lang == Lang::Chinese {
+                format!("备份实例 {version}")
+            } else {
+                format!("Backup instance {version}")
+            },
+            lines: vec![
+                lang.pick(
+                    "Creates a timestamped zip of saves, config and options under backups/.",
+                    "将在 backups/ 下创建包含存档、配置与选项的时间戳压缩包。",
+                )
+                .into(),
+                lang.pick(
+                    "Mods are excluded to keep archives lean (use CLI --with-mods to include).",
+                    "默认不包含模组文件以减小体积（如需包含可用 CLI --with-mods）。",
+                )
+                .into(),
+            ],
+            action: ConfirmAction::BackupInstance(version),
+            danger: false,
+        });
+    }
+
+    pub fn open_instance_config_picker(&mut self) {
+        let lang = self.lang();
+        let Some(version) = self
+            .selected_version()
+            .or_else(|| self.current_version())
+            .map(|row| row.id.clone())
+        else {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("No instance selected", "未选择实例"),
+            );
+            return;
+        };
+        self.config_target = Some(version.clone());
+        let marker = InstanceManager::new(&self.game_dir).read_config(&version);
+        let ram_meta = marker
+            .ram_mb
+            .map(|mb| format!("{mb} MiB"))
+            .unwrap_or_else(|| lang.pick("global default", "跟随全局").into());
+        let server_meta = marker
+            .server
+            .clone()
+            .unwrap_or_else(|| lang.pick("none", "无").into());
+        let fs_meta = match marker.fullscreen {
+            Some(true) => lang.pick("On", "开启"),
+            Some(false) => lang.pick("Off", "关闭"),
+            None => lang.pick("global default", "跟随全局"),
+        };
+        let notes_meta = marker
+            .notes
+            .clone()
+            .unwrap_or_else(|| lang.pick("none", "无").into());
+        let items = vec![
+            PickerItem {
+                id: "ram".into(),
+                label: lang
+                    .pick("RAM override (-Xmx)", "独立内存覆盖 (-Xmx)")
+                    .into(),
+                meta: ram_meta,
+                tag: if marker.ram_mb.is_some() {
+                    "custom".into()
+                } else {
+                    String::new()
+                },
+                installed: marker.ram_mb.is_some(),
+            },
+            PickerItem {
+                id: "server".into(),
+                label: lang.pick("Auto-join server", "启动自动进服").into(),
+                meta: server_meta,
+                tag: if marker.server.is_some() {
+                    "custom".into()
+                } else {
+                    String::new()
+                },
+                installed: marker.server.is_some(),
+            },
+            PickerItem {
+                id: "fullscreen".into(),
+                label: lang.pick("Fullscreen override", "全屏覆盖").into(),
+                meta: fs_meta.into(),
+                tag: if marker.fullscreen.is_some() {
+                    "custom".into()
+                } else {
+                    String::new()
+                },
+                installed: marker.fullscreen.is_some(),
+            },
+            PickerItem {
+                id: "notes".into(),
+                label: lang.pick("Instance notes", "实例备注").into(),
+                meta: notes_meta,
+                tag: String::new(),
+                installed: marker.notes.is_some(),
+            },
+            PickerItem {
+                id: "reset".into(),
+                label: lang
+                    .pick("Reset all overrides to global", "清除所有覆盖（恢复全局）")
+                    .into(),
+                meta: lang
+                    .pick("keeps playtime and launch count", "保留游玩时长和启动次数")
+                    .into(),
+                tag: String::new(),
+                installed: false,
+            },
+        ];
+        self.modal = Some(Modal::Picker(PickerState::new(
+            if lang == Lang::Chinese {
+                format!("实例独立配置 · {version}")
+            } else {
+                format!("Instance Config · {version}")
+            },
+            lang.pick(
+                "enter edit override · saved to instance.json · esc close",
+                "回车编辑覆盖 · 保存到 instance.json · esc 关闭",
+            ),
+            PickerKind::InstanceConfig,
+            items,
+        )));
+    }
+
+    // ── tools & maintenance actions ──────────────────────────────
+
+    pub fn begin_doctor(&mut self) {
+        if self.doctor_loading {
+            return;
+        }
+        self.doctor_loading = true;
+        self.add_log(
+            LogLevel::Info,
+            self.lang()
+                .pick("Running environment diagnostics…", "正在运行环境诊断…"),
+        );
+        jobs::start_doctor(self.tx.clone(), self.game_dir.clone());
+    }
+
+    pub fn begin_speedtest(&mut self) {
+        if self.speedtest_loading {
+            return;
+        }
+        self.speedtest_loading = true;
+        self.add_log(
+            LogLevel::Info,
+            self.lang().pick(
+                "Benchmarking Mojang Official vs BMCLAPI…",
+                "正在测试 Mojang 官方与 BMCLAPI 镜像速度…",
+            ),
+        );
+        jobs::start_speedtest(self.tx.clone());
+    }
+
+    pub fn apply_speedtest_recommended(&mut self) {
+        let Some(rec) = self.speedtest_recommended.clone() else {
+            self.toast(
+                LogLevel::Warn,
+                self.lang().pick("Run speedtest first", "请先运行镜像测速"),
+            );
+            return;
+        };
+        self.settings.source = rec.clone();
+        self.settings.normalize();
+        http::set_source_mode(self.settings.source_mode());
+        self.settings_autosave_blocked = false;
+        self.save_settings_silent();
+        let lang = self.lang();
+        self.log_and_toast(
+            LogLevel::Ok,
+            if lang == Lang::Chinese {
+                format!("已应用推荐下载源：{rec}")
+            } else {
+                format!("Applied recommended download source: {rec}")
+            },
+        );
+    }
+
+    pub fn begin_prune_preview(&mut self) {
+        if self.prune_loading {
+            return;
+        }
+        self.prune_loading = true;
+        self.add_log(
+            LogLevel::Info,
+            self.lang().pick(
+                "Scanning unused libraries and assets…",
+                "正在扫描未使用的库和资源缓存…",
+            ),
+        );
+        jobs::start_prune_preview(self.tx.clone(), self.game_dir.clone());
+    }
+
+    pub fn confirm_apply_prune(&mut self) {
+        let lang = self.lang();
+        let Some(plan) = self.prune_plan.as_ref() else {
+            self.begin_prune_preview();
+            return;
+        };
+        if !plan.unreadable.is_empty() {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick(
+                    "Refusing prune: some instance JSON files are unreadable",
+                    "无法清理：存在无法解析的实例 JSON",
+                ),
+            );
+            return;
+        }
+        if plan.is_empty() {
+            self.toast(
+                LogLevel::Ok,
+                lang.pick("Cache is already clean", "缓存已很干净，无需清理"),
+            );
+            return;
+        }
+        let files = plan.libraries.len() + plan.assets.len();
+        let bytes = theme::format_bytes(plan.bytes);
+        self.modal = Some(Modal::Confirm {
+            title: lang.pick("Prune unused cache", "清理未使用缓存").into(),
+            lines: vec![
+                if lang == Lang::Chinese {
+                    format!("删除 {files} 个未引用的缓存文件，预计释放 {bytes}？")
+                } else {
+                    format!("Delete {files} unreferenced cached file(s) to free {bytes}?")
+                },
+                lang.pick(
+                    "Installed worlds, mods, configs and active version files are untouched.",
+                    "已安装的存档、模组、配置和当前版本文件不会被触动。",
+                )
+                .into(),
+            ],
+            action: ConfirmAction::ApplyPrune,
+            danger: true,
+        });
+    }
+
+    fn begin_prune_apply(&mut self) {
+        let lang = self.lang();
+        if self.job.as_ref().is_some_and(JobView::is_running) {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("Wait for the current task to finish", "请等待当前任务完成"),
+            );
+            return;
+        }
+        let Some(plan) = self.prune_plan.take() else {
+            return;
+        };
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        self.show_job_panel = true;
+        self.job = Some(JobView::new(
+            id,
+            lang.pick("Prune unused cache", "清理未使用缓存"),
+        ));
+        progress::reset_cancel();
+        progress::set_job(id);
+        jobs::start_prune_apply(self.tx.clone(), id, plan);
+    }
+
+    pub fn confirm_repair(&mut self, deep: bool) {
+        let lang = self.lang();
+        self.modal = Some(Modal::Confirm {
+            title: if deep {
+                lang.pick("Deep SHA-1 repair", "深度 SHA-1 校验修复")
+            } else {
+                lang.pick("Quick file repair", "快速修复缺失文件")
+            }
+            .into(),
+            lines: vec![
+                if deep {
+                    lang.pick(
+                        "Re-hash every installed jar, library and asset object and re-download any damaged files?",
+                        "重新校验所有客户端、库与资源对象的 SHA-1 并重新下载损坏文件？",
+                    )
+                } else {
+                    lang.pick(
+                        "Check all installed instances and re-download any missing client jars, libraries or assets?",
+                        "检查所有已安装实例并补全缺失的客户端、库和资源文件？",
+                    )
+                }
+                .into(),
+                lang.pick(
+                    "Progress will stream in the download drawer below.",
+                    "实时进度将显示在底部任务面板中。",
+                )
+                .into(),
+            ],
+            action: ConfirmAction::Repair { deep },
+            danger: false,
+        });
+    }
+
+    fn begin_repair(&mut self, deep: bool) {
+        let lang = self.lang();
+        if self.job.as_ref().is_some_and(JobView::is_running) {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("Wait for the current task to finish", "请等待当前任务完成"),
+            );
+            return;
+        }
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        self.show_job_panel = true;
+        self.job = Some(JobView::new(
+            id,
+            if deep {
+                lang.pick("Deep repair (SHA-1)", "深度校验修复 (SHA-1)")
+            } else {
+                lang.pick("Quick repair", "快速修复缺失文件")
+            },
+        ));
+        progress::reset_cancel();
+        progress::set_job(id);
+        jobs::start_repair(
+            self.tx.clone(),
+            id,
+            self.game_dir.clone(),
+            self.settings.clone(),
+            deep,
+        );
+    }
+
+    fn begin_import_modpack(&mut self, archive: std::path::PathBuf) {
+        let lang = self.lang();
+        if self.job.as_ref().is_some_and(JobView::is_running) {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("Wait for the current task to finish", "请等待当前任务完成"),
+            );
+            return;
+        }
+        let label = archive
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "modpack.mrpack".into());
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        self.show_job_panel = true;
+        self.job = Some(JobView::new(
+            id,
+            if lang == Lang::Chinese {
+                format!("导入整合包 {label}")
+            } else {
+                format!("Import modpack {label}")
+            },
+        ));
+        progress::reset_cancel();
+        progress::set_job(id);
+        jobs::start_import_modpack(
+            self.tx.clone(),
+            id,
+            self.game_dir.clone(),
+            self.settings.clone(),
+            archive,
+        );
+    }
+
+    fn begin_backup_instance(&mut self, instance: String) {
+        let lang = self.lang();
+        if self.job.as_ref().is_some_and(JobView::is_running) {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("Wait for the current task to finish", "请等待当前任务完成"),
+            );
+            return;
+        }
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        self.show_job_panel = true;
+        self.job = Some(JobView::new(
+            id,
+            if lang == Lang::Chinese {
+                format!("备份实例 {instance}")
+            } else {
+                format!("Backup instance {instance}")
+            },
+        ));
+        progress::reset_cancel();
+        progress::set_job(id);
+        jobs::start_backup_instance(self.tx.clone(), id, self.game_dir.clone(), instance, false);
+    }
+
+    pub fn confirm_install_java(&mut self, major: u32) {
+        let lang = self.lang();
+        self.modal = Some(Modal::Confirm {
+            title: if lang == Lang::Chinese {
+                format!("安装 Java {major}")
+            } else {
+                format!("Install Java {major}")
+            },
+            lines: vec![
+                if lang == Lang::Chinese {
+                    format!("从 Mojang 运行时镜像下载 Java {major} 到本启动器目录？")
+                } else {
+                    format!("Download Mojang's Java {major} runtime into the launcher directory?")
+                },
+                lang.pick(
+                    "Stored privately under <game_dir>/java without modifying system Java.",
+                    "私有安装到 <游戏目录>/java，不影响系统自带 Java。",
+                )
+                .into(),
+            ],
+            action: ConfirmAction::InstallJava(major),
+            danger: false,
+        });
+    }
+
+    fn begin_install_java(&mut self, major: u32) {
+        let lang = self.lang();
+        if self.job.as_ref().is_some_and(JobView::is_running) {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("Wait for the current task to finish", "请等待当前任务完成"),
+            );
+            return;
+        }
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        self.show_job_panel = true;
+        self.job = Some(JobView::new(
+            id,
+            if lang == Lang::Chinese {
+                format!("下载安装 Java {major}")
+            } else {
+                format!("Install Java {major}")
+            },
+        ));
+        progress::reset_cancel();
+        progress::set_job(id);
+        jobs::start_install_java(
+            self.tx.clone(),
+            id,
+            self.game_dir.clone(),
+            major,
+            self.settings.threads,
+        );
+    }
+
+    pub fn run_crash_diagnose(&mut self) {
+        let lang = self.lang();
+        let Some(version) = self.settings.active_version.clone() else {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("No active version selected", "未选择活跃版本"),
+            );
+            return;
+        };
+        match crate::diagnose::analyze_instance(&self.game_dir, &version) {
+            Some(diagnosis) => {
+                let count = diagnosis.findings.len();
+                self.last_diagnosis = Some(diagnosis);
+                self.log_and_toast(
+                    if count == 0 {
+                        LogLevel::Ok
+                    } else {
+                        LogLevel::Warn
+                    },
+                    if lang == Lang::Chinese {
+                        format!("崩溃分析完成：发现 {count} 条线索")
+                    } else {
+                        format!("Crash analysis complete: {count} finding(s)")
+                    },
+                );
+            }
+            None => {
+                self.last_diagnosis = None;
+                self.toast(
+                    LogLevel::Info,
+                    lang.pick(
+                        "No crash reports or logs found for the active instance",
+                        "活跃实例暂无崩溃报告或日志文件",
+                    ),
+                );
+            }
+        }
     }
 
     /// Check every installed jar against Modrinth in the background.
@@ -4664,6 +6457,14 @@ impl App {
                     lang.pick(
                         "Lightweight, fast updates, great mod compatibility",
                         "轻量、更新快、模组兼容性好",
+                    ),
+                ),
+                (
+                    "quilt",
+                    "Quilt",
+                    lang.pick(
+                        "Community-driven Fabric-compatible mod loader",
+                        "社区驱动的 Fabric 兼容模组加载器",
                     ),
                 ),
                 (
@@ -5215,6 +7016,79 @@ impl App {
                     }
                 }
             }
+            BackendEvent::Batch { id, batch } => {
+                if let Some(job) = self.job.as_mut() {
+                    if job.id == id {
+                        job.on_batch(batch);
+                    }
+                }
+            }
+            BackendEvent::Doctor { report } => {
+                self.doctor_loading = false;
+                let fails = report.failures();
+                let warns = report.warnings();
+                self.doctor_report = Some(report);
+                let lang = self.lang();
+                let level = if fails > 0 {
+                    LogLevel::Error
+                } else if warns > 0 {
+                    LogLevel::Warn
+                } else {
+                    LogLevel::Ok
+                };
+                self.log_and_toast(
+                    level,
+                    if lang == Lang::Chinese {
+                        format!("环境诊断完成：{fails} 错误 · {warns} 警告")
+                    } else {
+                        format!("Doctor finished: {fails} error(s), {warns} warning(s)")
+                    },
+                );
+            }
+            BackendEvent::Speedtest {
+                results,
+                recommended,
+            } => {
+                self.speedtest_loading = false;
+                self.speedtest_results = results;
+                self.speedtest_recommended = Some(recommended.clone());
+                let lang = self.lang();
+                self.log_and_toast(
+                    LogLevel::Ok,
+                    if lang == Lang::Chinese {
+                        format!("镜像测速完成 · 推荐：{recommended}（按 a 应用）")
+                    } else {
+                        format!(
+                            "Speedtest complete · recommended: {recommended} (press a to apply)"
+                        )
+                    },
+                );
+            }
+            BackendEvent::PrunePlan { plan } => {
+                self.prune_loading = false;
+                let lang = self.lang();
+                match plan {
+                    Ok(plan) => {
+                        let files = plan.libraries.len() + plan.assets.len();
+                        let bytes = theme::format_bytes(plan.bytes);
+                        self.prune_plan = Some(plan);
+                        self.log_and_toast(
+                            LogLevel::Info,
+                            if files == 0 {
+                                lang.pick("Cache scan: nothing unused", "缓存扫描：没有冗余文件")
+                                    .into()
+                            } else if lang == Lang::Chinese {
+                                format!("发现 {files} 个冗余缓存（{bytes}）· 按 y 确认清理")
+                            } else {
+                                format!("Found {files} unused file(s) ({bytes}) · press y to prune")
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        self.log_and_toast(LogLevel::Error, error);
+                    }
+                }
+            }
             BackendEvent::Finished { id, result } => self.finish_job(id, result),
             BackendEvent::Search {
                 request,
@@ -5408,7 +7282,7 @@ impl App {
                     job.finished_at = Some(Instant::now());
                 }
                 self.log_and_toast(LogLevel::Ok, message);
-                self.spawn_particles(theme::GREEN, 34);
+                self.spawn_particles(theme::palette().green, 34);
                 let activated = self.pending_activate.take();
                 if let Some(version) = activated.as_ref() {
                     self.settings.active_version = Some(version.clone());
@@ -5480,8 +7354,31 @@ impl App {
         // An explicit loader choice is validated by refresh_local; auto mode
         // lets the launcher core pick the first valid detected profile.
         let loader = self.settings.active_loader.clone();
-        let (width, height) = self.settings.window();
-        let ram = self.settings.ram_mb;
+        let marker = InstanceManager::new(&self.game_dir).read_config(&version);
+        let (global_w, global_h) = self.settings.window();
+        let width = marker.width.or(global_w);
+        let height = marker.height.or(global_h);
+        let ram = marker.ram_mb.unwrap_or(self.settings.ram_mb);
+        let fullscreen = marker.fullscreen.unwrap_or(self.settings.fullscreen);
+        let server = marker.server.clone();
+        let gc = marker
+            .gc
+            .as_deref()
+            .and_then(|value| crate::launcher::GcPreset::parse(value).ok())
+            .unwrap_or_else(|| self.settings.gc_preset());
+        let extra_jvm = marker
+            .jvm_args
+            .as_deref()
+            .and_then(|raw| crate::split_args(raw).ok())
+            .unwrap_or_else(|| self.settings.jvm_arguments());
+        let java_override = marker
+            .java
+            .as_deref()
+            .filter(|j| !j.trim().is_empty())
+            .or_else(|| {
+                let trimmed = self.settings.java.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            });
 
         if lang == Lang::Chinese {
             println!("\n  Hot-RS-Launcher  ·  正在启动 Minecraft {version}");
@@ -5490,16 +7387,14 @@ impl App {
             println!("\n  Hot-RS-Launcher  ·  starting Minecraft {version}");
             println!("  Terminal control returns here when the game exits.\n");
         }
-        if !self.settings.java.trim().is_empty() {
-            self.launcher
-                .set_java(self.settings.java.trim())
-                .map_err(|e| {
-                    if lang == Lang::Chinese {
-                        format!("Java 路径无效：{e}")
-                    } else {
-                        format!("Invalid Java path: {e}")
-                    }
-                })?;
+        if let Some(java_path) = java_override {
+            self.launcher.set_java(java_path).map_err(|e| {
+                if lang == Lang::Chinese {
+                    format!("Java 路径无效：{e}")
+                } else {
+                    format!("Invalid Java path: {e}")
+                }
+            })?;
         }
         // Account metadata may have been edited natively by the TUI. Reload
         // from disk so logout/login/default changes are not lost or bypassed.
@@ -5525,10 +7420,10 @@ impl App {
             loader,
             width,
             height,
-            extra_jvm: self.settings.jvm_arguments(),
-            gc: self.settings.gc_preset(),
-            fullscreen: false,
-            server: None,
+            extra_jvm,
+            gc,
+            fullscreen,
+            server,
             dry_run: false,
             // The TUI prints a localized diagnosis itself.
             diagnose: false,
@@ -5649,7 +7544,7 @@ impl App {
             Ok(message) => {
                 self.log_and_toast(LogLevel::Ok, message);
                 if task == SuspendTask::Launch {
-                    self.spawn_particles(theme::GOLD, 26);
+                    self.spawn_particles(theme::palette().gold, 26);
                 }
             }
             Err(error) => {
@@ -5722,6 +7617,7 @@ enum ModalRequest {
     Pick(PickerKind, String),
     ReloadManifest,
     Login(LoginMode),
+    Command(&'static str),
 }
 
 fn version_kind_label(lang: Lang, kind: &str) -> String {
@@ -5735,6 +7631,7 @@ fn version_kind_label(lang: Lang, kind: &str) -> String {
 fn loader_label(id: &str) -> &'static str {
     match id {
         "fabric" => "Fabric",
+        "quilt" => "Quilt",
         "forge" => "Forge",
         "neoforge" => "NeoForge",
         _ => "Auto",
@@ -5744,6 +7641,8 @@ fn loader_label(id: &str) -> &'static str {
 fn loader_id(label: &str) -> &'static str {
     if label.eq_ignore_ascii_case("Fabric") {
         "fabric"
+    } else if label.eq_ignore_ascii_case("Quilt") {
+        "quilt"
     } else if label.eq_ignore_ascii_case("Forge") {
         "forge"
     } else if label.eq_ignore_ascii_case("NeoForge") {
@@ -6096,6 +7995,10 @@ mod tests {
                 version: None,
                 source: Some(SourceMode::BmclApi),
                 no_splash: true,
+                ux_mode: Some("expert".into()),
+                theme: Some("nord".into()),
+                max_speed: Some(5 * 1024 * 1024),
+                chunked: Some(false),
             },
         );
         assert_eq!(app.settings.ram_mb, 6144);
@@ -6104,6 +8007,10 @@ mod tests {
         assert_eq!(app.settings.width, 1600);
         assert_eq!(app.settings.height, 900);
         assert_eq!(app.settings.source, "bmcl");
+        assert_eq!(app.settings.ux_mode, "expert");
+        assert_eq!(app.settings.theme, "nord");
+        assert_eq!(app.settings.max_speed_bps, 5 * 1024 * 1024);
+        assert!(!app.settings.chunked_download);
     }
 
     #[test]

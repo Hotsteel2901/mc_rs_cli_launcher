@@ -108,27 +108,29 @@ impl FabricManager {
         let mut all_jars = Vec::new();
 
         if let Some(libs) = libraries {
-            crate::info!("Profile: {} libraries to download", libs.len());
-
+            crate::info!("Profile: {} libraries to verify/download", libs.len());
+            let mut batch_items = Vec::with_capacity(libs.len());
             for lib in libs {
                 let name = lib["name"].as_str().unwrap_or("");
                 let url_base = lib["url"].as_str().unwrap_or("https://maven.fabricmc.net/");
                 let rel_path = crate::util::maven_rel_path(name)?;
                 let jar_path = self.lib_dir.join(&rel_path);
-
-                if !http::cached_file_valid(&jar_path, None) {
-                    let full_url = format!("{}/{}", url_base.trim_end_matches('/'), rel_path);
-                    let label = name.split(':').nth(1).unwrap_or("unknown");
-                    if let Err(e) = http::download_file(&full_url, &jar_path, label, None, 3, false)
-                    {
-                        return Err(AppError::Http(format!(
-                            "Failed to download Fabric library {}: {}",
-                            label, e
-                        )));
-                    }
-                }
+                let full_url = format!("{}/{}", url_base.trim_end_matches('/'), rel_path);
+                let label = name.split(':').nth(1).unwrap_or("fabric-lib").to_string();
+                let sha1 = lib["sha1"].as_str().map(String::from);
+                let expected_size = lib["size"].as_u64();
+                batch_items.push(http::BatchItem {
+                    url: full_url,
+                    fallback_urls: Vec::new(),
+                    dest: jar_path.clone(),
+                    label,
+                    sha1,
+                    expected_size,
+                });
                 all_jars.push(jar_path);
             }
+            http::download_batch(batch_items, http::BatchOptions::new("Fabric libraries", 16))
+                .map_err(|e| AppError::Http(format!("Failed to download Fabric libraries: {e}")))?;
         }
 
         crate::success!("Fabric {} installed ({} jars)", loader_ver, all_jars.len());

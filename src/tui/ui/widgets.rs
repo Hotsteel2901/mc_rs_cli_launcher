@@ -1,4 +1,5 @@
-//! Shared drawing primitives: panels, badges, progress bars and text inputs.
+//! Shared modern drawing primitives: calm panels, pills, meters, progress bars
+//! and text inputs backed by the active theme palette.
 
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -10,23 +11,25 @@ use crate::tui::app::App;
 use crate::tui::input::TextInput;
 use crate::tui::theme;
 
+/// Modern card container with calm, high-legibility borders (no manic neon pulse).
 pub fn panel(
     title: impl Into<String>,
     accent: Color,
     focused: bool,
-    t: f64,
+    _t: f64,
     bg: Color,
 ) -> Block<'static> {
+    let p = theme::palette();
     let title = title.into();
     let border = if focused {
-        theme::mix(accent, theme::BORDER_HI, 0.25 + theme::pulse(t, 2.2) * 0.35)
+        theme::mix(accent, p.border_hi, 0.35)
     } else {
-        theme::BORDER
+        p.border
     };
     let title_color = if focused {
-        theme::mix(accent, theme::TEXT, 0.2)
+        theme::mix(accent, p.text, 0.22)
     } else {
-        theme::TEXT_DIM
+        p.text_dim
     };
     Block::default()
         .borders(Borders::ALL)
@@ -39,60 +42,92 @@ pub fn panel(
                 .bg(bg)
                 .add_modifier(Modifier::BOLD),
         )]))
-        .style(Style::default().fg(theme::TEXT).bg(bg))
+        .style(Style::default().fg(p.text).bg(bg))
 }
 
-pub fn mini_panel(title: impl Into<String>, accent: Color, t: f64) -> Block<'static> {
+/// Compact metric card block with subtle accent framing.
+pub fn mini_panel(title: impl Into<String>, accent: Color, _t: f64) -> Block<'static> {
+    let p = theme::palette();
     let title = title.into();
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::mix(
-            accent,
-            theme::BORDER,
-            0.55 + theme::pulse(t, 1.7) * 0.2,
-        )))
+        .border_style(
+            Style::default()
+                .fg(theme::mix(accent, p.border, 0.65))
+                .bg(p.surface),
+        )
         .title(Span::styled(
             format!(" {title} "),
             Style::default()
-                .fg(theme::mix(accent, theme::TEXT, 0.25))
+                .fg(theme::mix(accent, p.text, 0.25))
+                .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         ))
-        .style(Style::default().fg(theme::TEXT).bg(theme::SURFACE))
+        .style(Style::default().fg(p.text).bg(p.surface))
 }
 
 pub fn badge(text: impl Into<String>, color: Color, bg: Color) -> Span<'static> {
+    let p = theme::palette();
     Span::styled(
         format!(" {} ", text.into()),
         Style::default()
-            .fg(theme::mix(color, theme::TEXT, 0.12))
-            .bg(theme::mix(bg, color, 0.2))
+            .fg(theme::mix(color, p.text, 0.14))
+            .bg(theme::mix(bg, color, 0.22))
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+pub fn solid_badge(text: impl Into<String>, color: Color) -> Span<'static> {
+    let p = theme::palette();
+    Span::styled(
+        format!(" {} ", text.into()),
+        Style::default()
+            .fg(p.bg)
+            .bg(color)
             .add_modifier(Modifier::BOLD),
     )
 }
 
 pub fn soft_badge(text: impl Into<String>, color: Color, bg: Color) -> Span<'static> {
+    let p = theme::palette();
     Span::styled(
         format!(" {} ", text.into()),
         Style::default()
-            .fg(theme::mix(color, theme::TEXT, 0.15))
+            .fg(theme::mix(color, p.text, 0.18))
             .bg(bg)
             .add_modifier(Modifier::BOLD),
     )
 }
 
+/// Soft modern keycap hint (subtle elevated surface rather than harsh white blocks).
 pub fn hint(key: &str, what: &str, bg: Color) -> Vec<Span<'static>> {
+    let p = theme::palette();
     vec![
         Span::styled(
             format!(" {key} "),
             Style::default()
-                .fg(theme::BG)
-                .bg(theme::mix(theme::TEXT_DIM, theme::TEXT, 0.15))
+                .fg(p.text)
+                .bg(p.surface_hi)
                 .add_modifier(Modifier::BOLD),
         ),
+        Span::styled(format!(" {what}  "), Style::default().fg(p.text_dim).bg(bg)),
+    ]
+}
+
+/// Compact inline utilization bar (e.g. RAM allocation against host RAM).
+pub fn meter_spans(ratio: f64, width: usize, color: Color, bg: Color) -> Vec<Span<'static>> {
+    let p = theme::palette();
+    if width == 0 {
+        return Vec::new();
+    }
+    let filled = ((ratio.clamp(0.0, 1.0)) * width as f64).round() as usize;
+    let empty = width.saturating_sub(filled);
+    vec![
+        Span::styled("━".repeat(filled), Style::default().fg(color).bg(bg)),
         Span::styled(
-            format!(" {what}  "),
-            Style::default().fg(theme::TEXT_FAINT).bg(bg),
+            "─".repeat(empty),
+            Style::default().fg(theme::mix(p.border, bg, 0.35)).bg(bg),
         ),
     ]
 }
@@ -107,6 +142,7 @@ pub fn progress_spans(
     t: f64,
     bg: Color,
 ) -> Vec<Span<'static>> {
+    let p = theme::palette();
     let width = width as usize;
     if width == 0 {
         return Vec::new();
@@ -128,12 +164,12 @@ pub fn progress_spans(
                     let partial = PARTIALS[(fraction * 8.0).floor() as usize % 8];
                     spans.push(Span::styled(
                         partial,
-                        Style::default().fg(theme::brighten(color, 0.25)).bg(bg),
+                        Style::default().fg(theme::brighten(color, 0.22)).bg(bg),
                     ));
                 } else {
                     spans.push(Span::styled(
                         "░",
-                        Style::default().fg(theme::dim(theme::BORDER, 0.35)).bg(bg),
+                        Style::default().fg(theme::mix(p.border, bg, 0.45)).bg(bg),
                     ));
                 }
             }
@@ -144,11 +180,11 @@ pub fn progress_spans(
                 let distance = (index as f64 - head).abs();
                 let color = if distance < 3.0 {
                     let intensity = 1.0 - distance / 3.0;
-                    theme::mix(theme::BORDER, to, 0.35 + intensity * 0.65)
+                    theme::mix(p.border, to, 0.35 + intensity * 0.65)
                 } else if (index as f64 - head) < -3.0 && (index as f64 - head) > -10.0 {
-                    theme::mix(theme::BORDER, from, 0.2)
+                    theme::mix(p.border, from, 0.22)
                 } else {
-                    theme::dim(theme::BORDER, 0.45)
+                    theme::mix(p.border, bg, 0.5)
                 };
                 spans.push(Span::styled(
                     if distance < 3.0 { "█" } else { "░" },
@@ -169,6 +205,7 @@ pub fn input_line(
     bg: Color,
     placeholder: &str,
 ) -> Line<'static> {
+    let p = theme::palette();
     let available = width.saturating_sub(1).max(1) as usize;
     let chars: Vec<char> = input.value().chars().collect();
     if chars.is_empty() {
@@ -177,12 +214,12 @@ pub fn input_line(
             let visible = (t * 2.0).fract() < 0.58;
             spans.push(Span::styled(
                 if visible { "▌" } else { " " },
-                Style::default().fg(theme::GREEN).bg(bg),
+                Style::default().fg(p.green).bg(bg),
             ));
         }
         spans.push(Span::styled(
             placeholder.to_string(),
-            Style::default().fg(theme::TEXT_FAINT).bg(bg),
+            Style::default().fg(p.text_faint).bg(bg),
         ));
         return Line::from(spans);
     }
@@ -192,10 +229,7 @@ pub fn input_line(
     let end = (start + available).min(chars.len());
     let mut spans = Vec::new();
     if start > 0 {
-        spans.push(Span::styled(
-            "‹",
-            Style::default().fg(theme::TEXT_FAINT).bg(bg),
-        ));
+        spans.push(Span::styled("‹", Style::default().fg(p.text_faint).bg(bg)));
     }
     for (offset, ch) in chars[start..end].iter().enumerate() {
         let position = start + offset;
@@ -204,18 +238,18 @@ pub fn input_line(
             if visible {
                 spans.push(Span::styled(
                     ch.to_string(),
-                    Style::default().fg(theme::BG).bg(theme::GREEN),
+                    Style::default().fg(p.bg).bg(p.green),
                 ));
             } else {
                 spans.push(Span::styled(
                     ch.to_string(),
-                    Style::default().fg(theme::TEXT).bg(bg),
+                    Style::default().fg(p.text).bg(bg),
                 ));
             }
         } else {
             spans.push(Span::styled(
                 ch.to_string(),
-                Style::default().fg(theme::TEXT).bg(bg),
+                Style::default().fg(p.text).bg(bg),
             ));
         }
     }
@@ -223,14 +257,11 @@ pub fn input_line(
         let visible = (t * 2.0).fract() < 0.58;
         spans.push(Span::styled(
             if visible { "▌" } else { " " },
-            Style::default().fg(theme::GREEN).bg(bg),
+            Style::default().fg(p.green).bg(bg),
         ));
     }
     if end < chars.len() {
-        spans.push(Span::styled(
-            "›",
-            Style::default().fg(theme::TEXT_FAINT).bg(bg),
-        ));
+        spans.push(Span::styled("›", Style::default().fg(p.text_faint).bg(bg)));
     }
     Line::from(spans)
 }
@@ -256,8 +287,9 @@ pub fn empty_state(
     title: &str,
     lines: &[&str],
     accent: Color,
-    t: f64,
+    _t: f64,
 ) {
+    let p = theme::palette();
     let body = area.inner(ratatui::layout::Margin {
         horizontal: 2,
         vertical: 1,
@@ -269,28 +301,28 @@ pub fn empty_state(
         Line::from(vec![Span::styled(
             icon.to_string(),
             Style::default()
-                .fg(theme::mix(accent, theme::TEXT, theme::pulse(t, 1.5) * 0.2))
-                .bg(theme::SURFACE)
+                .fg(theme::mix(accent, p.text, 0.15))
+                .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         )]),
         Line::from(""),
         Line::from(vec![Span::styled(
             title.to_string(),
             Style::default()
-                .fg(theme::TEXT)
-                .bg(theme::SURFACE)
+                .fg(p.text)
+                .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         )]),
     ];
     for line in lines {
         content.push(Line::from(vec![Span::styled(
             line.to_string(),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+            Style::default().fg(p.text_dim).bg(p.surface),
         )]));
     }
     let paragraph = Paragraph::new(content)
         .alignment(Alignment::Center)
-        .style(Style::default().bg(theme::SURFACE));
+        .style(Style::default().bg(p.surface));
     frame.render_widget(paragraph, body);
 }
 

@@ -212,6 +212,7 @@ pub fn run(launcher: MinecraftLauncher, bootstrap: Bootstrap) -> Result<(), Stri
     let (tx, rx) = jobs::channel();
     let sink_tx = tx.clone();
     install_progress_sink(sink_tx);
+    install_batch_sink(tx.clone());
     install_notice_sink(tx.clone());
 
     let main_thread = std::thread::current().id();
@@ -240,6 +241,7 @@ pub fn run(launcher: MinecraftLauncher, bootstrap: Bootstrap) -> Result<(), Stri
         Err(error) => {
             crate::log::set_quiet(false);
             progress::clear_sink();
+            progress::clear_batch_sink();
             progress::clear_notice_sink();
             progress::reset_cancel();
             restore_panic_hook(&previous_hook);
@@ -258,6 +260,7 @@ pub fn run(launcher: MinecraftLauncher, bootstrap: Bootstrap) -> Result<(), Stri
     session.restore();
     crate::log::set_quiet(false);
     progress::clear_sink();
+    progress::clear_batch_sink();
     progress::clear_notice_sink();
     progress::reset_cancel();
     restore_panic_hook(&previous_hook);
@@ -286,6 +289,15 @@ fn install_progress_sink(tx: jobs::EventSender) {
                 id: job_id,
                 transfer,
             });
+        }
+    }));
+}
+
+fn install_batch_sink(tx: jobs::EventSender) {
+    progress::set_batch_sink(Box::new(move |batch| {
+        let job_id = progress::current_job();
+        if job_id != 0 {
+            let _ = tx.send(BackendEvent::Batch { id: job_id, batch });
         }
     }));
 }
@@ -361,12 +373,14 @@ fn event_loop(
 
         if let Some(task) = suspended.take() {
             progress::clear_sink();
+            progress::clear_batch_sink();
             session.suspend()?;
             crate::log::set_quiet(false);
             let result = app.perform_suspended(task);
             crate::log::set_quiet(true);
             session.resume()?;
             install_progress_sink(tx.clone());
+            install_batch_sink(tx.clone());
             app.after_suspended(task, result);
             app.tick();
         }

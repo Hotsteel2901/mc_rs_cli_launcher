@@ -1,6 +1,6 @@
 //! Optional, transport-neutral download progress reporting.
 //!
-//! The CLI renders progress with `indicatif`.  The TUI installs a sink here so
+//! The CLI renders progress with `indicatif`.  The TUI installs sinks here so
 //! the same download code can feed the animated frontend without printing over
 //! the alternate screen.  Child processes opt in through
 //! `MC_LAUNCHER_TUI_PROGRESS` and emit one JSON object per line on stderr.
@@ -19,6 +19,21 @@ pub struct TransferEvent {
     pub done: bool,
 }
 
+/// Aggregated progress for a multi-file batch download (libraries, assets,
+/// modpack files, Java runtime).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchEvent {
+    pub label: String,
+    pub done_files: usize,
+    pub total_files: usize,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub active_workers: usize,
+    pub source: String,
+    pub chunked: bool,
+    pub retries: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeLevel {
     Warn,
@@ -26,9 +41,11 @@ pub enum NoticeLevel {
 }
 
 type Sink = Arc<dyn Fn(TransferEvent) + Send + Sync + 'static>;
+type BatchSink = Arc<dyn Fn(BatchEvent) + Send + Sync + 'static>;
 type NoticeSink = Arc<dyn Fn(NoticeLevel, String) + Send + Sync + 'static>;
 
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+static BATCH_SINK: Mutex<Option<BatchSink>> = Mutex::new(None);
 static NOTICE_SINK: Mutex<Option<NoticeSink>> = Mutex::new(None);
 static SINK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -57,6 +74,20 @@ pub fn clear_sink() {
     if let Ok(mut slot) = SINK.lock() {
         *slot = None;
         SINK_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Install (or replace) the in-process batch progress sink.
+pub fn set_batch_sink(sink: Box<dyn Fn(BatchEvent) + Send + Sync + 'static>) {
+    if let Ok(mut slot) = BATCH_SINK.lock() {
+        *slot = Some(Arc::from(sink));
+    }
+}
+
+/// Remove the in-process batch sink.
+pub fn clear_batch_sink() {
+    if let Ok(mut slot) = BATCH_SINK.lock() {
+        *slot = None;
     }
 }
 
@@ -141,6 +172,33 @@ pub fn transfer(id: &str, label: &str, bytes: u64, total: Option<u64>, done: boo
     }
 }
 
+/// Publish an aggregated batch progress update.
+pub fn batch(event: BatchEvent) {
+    let sink = BATCH_SINK.lock().ok().and_then(|slot| slot.clone());
+    if let Some(sink) = sink {
+        sink(event);
+        return;
+    }
+
+    if env_enabled() {
+        let payload = serde_json::json!({
+            "kind": "batch",
+            "label": event.label,
+            "done_files": event.done_files,
+            "total_files": event.total_files,
+            "done_bytes": event.done_bytes,
+            "total_bytes": event.total_bytes,
+            "active_workers": event.active_workers,
+            "source": event.source,
+            "chunked": event.chunked,
+            "retries": event.retries,
+        });
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "@@MC_TUI@@{payload}");
+        let _ = stderr.flush();
+    }
+}
+
 /// Report a warning/error that happened in backend code.
 pub fn notice(level: NoticeLevel, message: &str) {
     let sink = NOTICE_SINK.lock().ok().and_then(|slot| slot.clone());
@@ -185,6 +243,42 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1);
         clear_sink();
         transfer("id", "Asset", 20, Some(20), true);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn batch_sink_receives_events_and_can_be_removed() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        set_batch_sink(Box::new(move |event| {
+            if let Ok(mut guard) = seen_clone.lock() {
+                guard.push(event);
+            }
+        }));
+        batch(BatchEvent {
+            label: "Assets".into(),
+            done_files: 5,
+            total_files: 10,
+            done_bytes: 500,
+            total_bytes: 1000,
+            active_workers: 4,
+            source: "Official".into(),
+            chunked: false,
+            retries: 0,
+        });
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        clear_batch_sink();
+        batch(BatchEvent {
+            label: "Assets".into(),
+            done_files: 10,
+            total_files: 10,
+            done_bytes: 1000,
+            total_bytes: 1000,
+            active_workers: 0,
+            source: "Official".into(),
+            chunked: false,
+            retries: 0,
+        });
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }

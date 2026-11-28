@@ -236,7 +236,7 @@ pub fn install_shader(
 /// The mod that provides Iris on this loader (Oculus on Forge).
 pub fn shader_loader_mod(loader: &str) -> Option<(&'static str, &'static str)> {
     match loader {
-        "fabric" | "neoforge" => Some(("iris", "Iris")),
+        "fabric" | "quilt" | "neoforge" => Some(("iris", "Iris")),
         "forge" => Some(("oculus", "Oculus")),
         _ => None,
     }

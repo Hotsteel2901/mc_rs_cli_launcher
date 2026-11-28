@@ -107,6 +107,18 @@ pub fn doctor(game_dir: &Path) -> Report {
             crate::util::os_version()
         ),
     );
+    if let Some(mem_mb) = crate::util::system_memory_mb() {
+        let rec = crate::util::recommended_ram_mb();
+        report.push(
+            "Memory",
+            Status::Ok,
+            format!(
+                "{:.1} GiB physical (recommended -Xmx: {} MiB)",
+                mem_mb as f64 / 1024.0,
+                rec
+            ),
+        );
+    }
 
     report.push("Game directory", Status::Ok, game_dir.display().to_string());
     match writable(game_dir) {
@@ -265,18 +277,35 @@ pub fn doctor(game_dir: &Path) -> Report {
         );
     }
 
+    let engine_note = {
+        let mut parts = Vec::new();
+        if crate::http::chunked_download_enabled() {
+            parts.push("chunked Range".to_string());
+        } else {
+            parts.push("single-stream".to_string());
+        }
+        let cap = crate::http::max_speed();
+        if cap > 0 {
+            parts.push(format!("cap {} B/s", cap));
+        }
+        parts.join(", ")
+    };
     match crate::http::source_mode() {
-        crate::http::SourceMode::Official => {
-            report.push("Download source", Status::Ok, "official (forced)")
-        }
-        crate::http::SourceMode::BmclApi => {
-            report.push("Download source", Status::Ok, "BMCLAPI (forced)")
-        }
+        crate::http::SourceMode::Official => report.push(
+            "Download source",
+            Status::Ok,
+            format!("official (forced · {engine_note})"),
+        ),
+        crate::http::SourceMode::BmclApi => report.push(
+            "Download source",
+            Status::Ok,
+            format!("BMCLAPI (forced · {engine_note})"),
+        ),
         crate::http::SourceMode::Auto => report.push(
             "Download source",
             Status::Ok,
             format!(
-                "auto (proxy: {})",
+                "auto ({engine_note} · proxy: {})",
                 std::env::var("HTTPS_PROXY")
                     .ok()
                     .filter(|value| !value.trim().is_empty())

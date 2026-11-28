@@ -51,6 +51,7 @@ fn read_mod_id(path: &Path) -> Option<String> {
     let mut archive = zip::ZipArchive::new(file).ok()?;
     for name in [
         "fabric.mod.json",
+        "quilt.mod.json",
         "META-INF/neoforge.mods.toml",
         "META-INF/mods.toml",
     ] {
@@ -65,10 +66,11 @@ fn read_mod_id(path: &Path) -> Option<String> {
             continue;
         }
         if name.ends_with(".json") {
-            return serde_json::from_str::<serde_json::Value>(&text)
-                .ok()?
-                .get("id")?
-                .as_str()
+            let parsed = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+            return parsed
+                .get("id")
+                .or_else(|| parsed.get("quilt_loader").and_then(|q| q.get("id")))
+                .and_then(|value| value.as_str())
                 .map(|value| value.to_ascii_lowercase());
         }
         for line in text.lines() {
@@ -228,7 +230,7 @@ impl ModManager {
     pub fn format_loader_support(
         support: &std::collections::BTreeMap<String, (String, String)>,
     ) -> String {
-        let loaders = ["fabric", "forge", "neoforge"];
+        let loaders = ["fabric", "quilt", "forge", "neoforge"];
         let parts: Vec<String> = loaders
             .iter()
             .map(|l| {
@@ -253,7 +255,7 @@ impl ModManager {
                 found.push(preferred);
             }
         }
-        for loader in &["fabric", "neoforge", "forge"] {
+        for loader in &["fabric", "quilt", "neoforge", "forge"] {
             if found.iter().any(|entry| entry == loader) {
                 continue;
             }
@@ -276,7 +278,7 @@ impl ModManager {
         if detected.len() == 1 {
             return Some(detected[0].clone());
         }
-        let order = ["fabric", "neoforge", "forge"];
+        let order = ["fabric", "quilt", "neoforge", "forge"];
         for loader in &order {
             if detected.contains(&loader.to_string()) {
                 crate::info!(
@@ -324,7 +326,7 @@ impl ModManager {
             // newest one wins, so a vanilla instance silently got a Forge jar.
             return Err(format!(
                 "No mod loader is installed for {mc_version}. Install one first \
-                 (install-fabric / install-forge / install-neoforge) or pass --loader."
+                 (install-fabric / install-quilt / install-forge / install-neoforge) or pass --loader."
             ));
         };
         crate::info!("Using loader: {}", loader_name);

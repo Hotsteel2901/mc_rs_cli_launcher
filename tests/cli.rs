@@ -753,3 +753,224 @@ fn removing_a_base_version_keeps_shared_loader_profiles() {
     assert!(profile.is_file(), "shared loader profile must survive");
     assert!(String::from_utf8_lossy(&removed.stdout).contains("still use it"));
 }
+
+#[cfg(unix)]
+#[test]
+fn instance_config_overrides_apply_to_dry_run_and_reset_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("game");
+    make_instance(&game, "1.21.4");
+    assert!(run(&game, &["offline", "ConfigTester"]).status.success());
+
+    let java = dir.path().join("fake-java");
+    std::fs::write(
+        &java,
+        "#!/bin/sh\nif [ \"$1\" = '-version' ]; then echo 'openjdk version \"21.0.2\"' >&2; exit 0; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Write per-instance overrides via `config`.
+    let set = run(
+        &game,
+        &[
+            "config",
+            "-v",
+            "1.21.4",
+            "--ram",
+            "3G",
+            "--gc",
+            "zgc",
+            "--fullscreen",
+            "--server",
+            "play.example.org:25565",
+            "--notes",
+            "Optimization pack",
+            "--json",
+        ],
+    );
+    assert!(
+        set.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let cfg: serde_json::Value = serde_json::from_slice(&set.stdout).unwrap();
+    assert_eq!(cfg["has_overrides"], true);
+    assert_eq!(cfg["ram_mb"], 3072);
+    assert_eq!(cfg["gc"], "zgc");
+    assert_eq!(cfg["fullscreen"], true);
+    assert_eq!(cfg["server"], "play.example.org:25565");
+    assert_eq!(cfg["notes"], "Optimization pack");
+
+    // `list-installed --json` surfaces per-instance override & telemetry fields.
+    let listed = run(&game, &["list-installed", "--json"]);
+    assert!(listed.status.success());
+    let listed_json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed_json["instances"][0]["has_overrides"], true);
+    assert_eq!(listed_json["instances"][0]["launch_count"], 0);
+    assert_eq!(listed_json["instances"][0]["play_time_secs"], 0);
+
+    // `play --dry-run` inherits per-instance overrides automatically.
+    let dry = run(
+        &game,
+        &[
+            "play",
+            "-v",
+            "1.21.4",
+            "--java",
+            java.to_str().unwrap(),
+            "--dry-run",
+        ],
+    );
+    assert!(
+        dry.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let out = String::from_utf8_lossy(&dry.stdout);
+    assert!(out.contains("-Xmx3072M"), "missing inherited RAM: {out}");
+    assert!(out.contains("-XX:+UseZGC"), "missing inherited GC: {out}");
+    assert!(
+        out.contains("--fullscreen"),
+        "missing inherited fullscreen: {out}"
+    );
+    assert!(
+        out.contains("play.example.org"),
+        "missing inherited server: {out}"
+    );
+
+    // Explicit CLI flags override instance.json.
+    let cli_override = run(
+        &game,
+        &[
+            "play",
+            "-v",
+            "1.21.4",
+            "--java",
+            java.to_str().unwrap(),
+            "--ram",
+            "1G",
+            "--dry-run",
+        ],
+    );
+    assert!(cli_override.status.success());
+    let out2 = String::from_utf8_lossy(&cli_override.stdout);
+    assert!(
+        out2.contains("-Xmx1024M"),
+        "explicit CLI RAM should win: {out2}"
+    );
+
+    // `config --reset` clears overrides cleanly.
+    let reset = run(&game, &["config", "-v", "1.21.4", "--reset", "--json"]);
+    assert!(reset.status.success());
+    let cfg_after: serde_json::Value = serde_json::from_slice(&reset.stdout).unwrap();
+    assert_eq!(cfg_after["has_overrides"], false);
+    assert_eq!(cfg_after["ram_mb"], serde_json::Value::Null);
+}
+
+#[test]
+fn ping_command_queries_local_slp_server_and_outputs_json() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn write_varint(buf: &mut Vec<u8>, mut value: i32) {
+        let mut v = value as u32;
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        let _ = &mut value;
+    }
+
+    fn read_varint<R: Read>(r: &mut R) -> i32 {
+        let mut num = 0;
+        let mut res = 0i32;
+        loop {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b).unwrap();
+            res |= ((b[0] & 0x7f) as i32) << (7 * num);
+            num += 1;
+            if (b[0] & 0x80) == 0 {
+                return res;
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // Handshake packet
+        let len = read_varint(&mut stream) as usize;
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).unwrap();
+        // Status request packet
+        let len2 = read_varint(&mut stream) as usize;
+        let mut buf2 = vec![0u8; len2];
+        stream.read_exact(&mut buf2).unwrap();
+
+        // Status response JSON
+        let payload = r#"{"version":{"name":"1.21.4 Paper","protocol":769},"players":{"max":100,"online":12},"description":{"text":"§aCLI Test Server"}}"#;
+        let mut body = Vec::new();
+        write_varint(&mut body, 0);
+        write_varint(&mut body, payload.len() as i32);
+        body.extend_from_slice(payload.as_bytes());
+        let mut frame = Vec::new();
+        write_varint(&mut frame, body.len() as i32);
+        frame.extend_from_slice(&body);
+        stream.write_all(&frame).unwrap();
+
+        // Ping request -> echo pong
+        let len3 = read_varint(&mut stream) as usize;
+        let mut ping_pkt = vec![0u8; len3];
+        stream.read_exact(&mut ping_pkt).unwrap();
+        let mut pong = Vec::new();
+        write_varint(&mut pong, ping_pkt.len() as i32);
+        pong.extend_from_slice(&ping_pkt);
+        stream.write_all(&pong).unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let result = run(
+        &dir.path().join("no-game"),
+        &["ping", &format!("127.0.0.1:{port}"), "--json"],
+    );
+    handle.join().unwrap();
+    assert!(
+        result.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(value["host"], "127.0.0.1");
+    assert_eq!(value["port"], port);
+    assert_eq!(value["version_name"], "1.21.4 Paper");
+    assert_eq!(value["protocol"], 769);
+    assert_eq!(value["players_online"], 12);
+    assert_eq!(value["players_max"], 100);
+    assert_eq!(value["motd"], "CLI Test Server");
+    assert!(!dir.path().join("no-game").exists());
+}
+
+#[test]
+fn wizard_refuses_non_tty_without_creating_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("wizard-game");
+    let result = run(&game, &["wizard"]);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.to_ascii_lowercase().contains("interactive")
+            || stderr.to_ascii_lowercase().contains("terminal"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(!game.exists());
+}

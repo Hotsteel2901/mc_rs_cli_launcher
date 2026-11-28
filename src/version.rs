@@ -31,6 +31,7 @@ struct LibraryFile {
     url: String,
     path: PathBuf,
     hash: Option<String>,
+    size: Option<u64>,
     native: bool,
 }
 
@@ -169,11 +170,12 @@ impl VersionManager {
         util::validate_component(id)?;
         let path = self.versions_dir.join(id).join(format!("{id}.jar"));
         let client = &data["downloads"]["client"];
-        http::download_file(
+        http::download_file_sized(
             client["url"].as_str().ok_or("Missing client URL")?,
             &path,
             id,
             client["sha1"].as_str(),
+            client["size"].as_u64(),
             3,
             true,
         )
@@ -277,6 +279,7 @@ impl VersionManager {
                     url,
                     path,
                     hash: info["sha1"].as_str().map(String::from),
+                    size: info["size"].as_u64(),
                     native,
                 });
                 Ok(())
@@ -330,23 +333,36 @@ impl VersionManager {
         max_workers: usize,
     ) -> AppResult<Vec<PathBuf>> {
         let (downloads, jars) = self.plan_libraries(data)?;
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(max_workers.clamp(1, 64))
-            .build()
-            .map_err(|e| AppError::Generic(e.to_string()))?;
-        pool.install(|| {
-            downloads.par_iter().try_for_each(|file| {
-                http::download_file(
-                    &file.url,
-                    &file.path,
-                    "Library",
-                    file.hash.as_deref(),
-                    3,
-                    false,
-                )
+        let items: Vec<http::BatchItem> = downloads
+            .iter()
+            .map(|file| {
+                let label = file
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Library".into());
+                http::BatchItem {
+                    url: file.url.clone(),
+                    fallback_urls: Vec::new(),
+                    dest: file.path.clone(),
+                    label,
+                    sha1: file.hash.clone(),
+                    expected_size: file.size,
+                }
             })
-        })
-        .map_err(AppError::Http)?;
+            .collect();
+        let options = http::BatchOptions::new("Libraries", max_workers);
+        let report = http::download_batch(items, options).map_err(AppError::Http)?;
+        if report.downloaded > 0 {
+            crate::info!(
+                "Libraries: {} downloaded ({} cached, {} total, {:.1} MiB, {} retries)",
+                report.downloaded,
+                report.cached,
+                report.total,
+                report.bytes as f64 / 1_048_576.0,
+                report.retries
+            );
+        }
         for file in downloads.iter().filter(|d| d.native) {
             self.extract_natives(&file.path, natives_dir)?;
         }
@@ -421,7 +437,7 @@ impl VersionManager {
         let objects = index_data["objects"]
             .as_object()
             .ok_or("Asset index has no objects map")?;
-        let mut downloads = std::collections::BTreeMap::new();
+        let mut downloads = std::collections::BTreeMap::<&str, (PathBuf, u64)>::new();
         let mut samples: Vec<(u64, String)> = Vec::new();
         for object in objects.values() {
             let hash = object["hash"].as_str().ok_or("Missing asset hash")?;
@@ -434,7 +450,7 @@ impl VersionManager {
                 samples.push((size, hash.to_string()));
             }
             let dest = self.assets_dir.join("objects").join(&hash[..2]).join(hash);
-            downloads.insert(hash, dest);
+            downloads.insert(hash, (dest, size));
         }
         if samples.is_empty() {
             samples.extend(downloads.keys().take(2).map(|hash| (0, hash.to_string())));
@@ -443,73 +459,49 @@ impl VersionManager {
         // store; when they do, the objects alone do not prove the stage is done.
         let virtual_assets = index_data["virtual"].as_bool().unwrap_or(false);
         let resources = index_data["map_to_resources"].as_bool().unwrap_or(false);
-        // Everything already verified means there is nothing to download, so
-        // skip the mirror probe and the worker pool entirely. This is the
-        // common case on the second and later launches.
-        if !virtual_assets
-            && !resources
-            && downloads
-                .iter()
-                .all(|(hash, dest)| crate::verify::is_verified(dest, hash))
-        {
+        // Fast check: how many objects are not yet in the verification cache?
+        let unverified_count = downloads
+            .iter()
+            .filter(|(hash, (dest, _))| !crate::verify::is_verified(dest, hash))
+            .count();
+        if !virtual_assets && !resources && unverified_count == 0 {
             return Ok(id.into());
         }
 
-        let sample_hashes: Vec<String> = samples.into_iter().map(|(_, hash)| hash).collect();
-        // In Auto mode measure both origins once per batch instead of always
-        // assuming the mirror is faster; the winner gets the whole asset stage.
-        let prefer_mirror = match http::source_mode() {
-            http::SourceMode::Official => false,
-            http::SourceMode::BmclApi => true,
-            http::SourceMode::Auto => http::prefer_mirror_for_assets(&sample_hashes),
-        };
-        let asset_workers = http::asset_worker_count(max_workers, prefer_mirror);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(asset_workers)
-            .build()
-            .map_err(|e| AppError::Generic(e.to_string()))?;
-        let failed: Vec<(&str, PathBuf, String)> = pool.install(|| {
-            downloads
-                .par_iter()
-                .filter_map(|(hash, dest)| {
-                    let url = format!(
+        if unverified_count > 0 {
+            let sample_hashes: Vec<String> = samples.into_iter().map(|(_, hash)| hash).collect();
+            // Only pay the mirror speed probe when there is a meaningful batch
+            // to download (> 4 unverified files).
+            let prefer_mirror = match http::source_mode() {
+                http::SourceMode::Official => false,
+                http::SourceMode::BmclApi => true,
+                http::SourceMode::Auto if unverified_count > 4 => {
+                    http::prefer_mirror_for_assets(&sample_hashes)
+                }
+                http::SourceMode::Auto => false,
+            };
+            let asset_workers = http::asset_worker_count(max_workers, prefer_mirror);
+            let items: Vec<http::BatchItem> = downloads
+                .iter()
+                .map(|(hash, (dest, size))| http::BatchItem {
+                    url: format!(
                         "https://resources.download.minecraft.net/{}/{}",
                         &hash[..2],
                         hash
-                    );
-                    http::download_asset(&url, dest, "Asset", Some(hash), 3, prefer_mirror)
-                        .err()
-                        .map(|error| (*hash, dest.clone(), error))
+                    ),
+                    fallback_urls: Vec::new(),
+                    dest: dest.clone(),
+                    label: "Asset".into(),
+                    sha1: Some((*hash).to_string()),
+                    expected_size: (*size > 0).then_some(*size),
                 })
-                .collect()
-        });
+                .collect();
+            let mut options = http::BatchOptions::new("Assets", asset_workers);
+            options.prefer_mirror = prefer_mirror;
+            http::download_batch(items, options).map_err(AppError::Http)?;
+        }
         if progress::is_cancelled() {
             return Err("Download cancelled".into());
-        }
-        if !failed.is_empty() {
-            // Retry only the stragglers: transient TLS resets are the usual
-            // cause when many connections are opened at once, and a serial pass
-            // is much cheaper than restarting the whole batch.
-            let mut hard = Vec::new();
-            for (hash, dest, first) in &failed {
-                let url = format!(
-                    "https://resources.download.minecraft.net/{}/{}",
-                    &hash[..2],
-                    hash
-                );
-                if let Err(second) =
-                    http::download_asset(&url, dest, "Asset", Some(hash), 4, prefer_mirror)
-                {
-                    hard.push(format!("{hash}: {first}; retry: {second}"));
-                }
-            }
-            if !hard.is_empty() {
-                return Err(AppError::Generic(format!(
-                    "{} asset file(s) could not be downloaded; first error: {}",
-                    hard.len(),
-                    hard[0]
-                )));
-            }
         }
         if virtual_assets || resources {
             let version_id = data["id"].as_str().ok_or("Missing version ID")?;
@@ -533,7 +525,7 @@ impl VersionManager {
                     .par_iter()
                     .try_for_each(|(name, object)| -> AppResult<()> {
                         let hash = object["hash"].as_str().ok_or("Missing asset hash")?;
-                        let source = downloads.get(hash).ok_or("Missing downloaded asset")?;
+                        let (source, _) = downloads.get(hash).ok_or("Missing downloaded asset")?;
                         for root in &roots {
                             let dest = util::safe_join(root, name)?;
                             if !http::cached_file_valid(&dest, Some(hash)) {

@@ -1,5 +1,5 @@
-//! Individual screens: dashboard, versions, mods, accounts, settings, logs,
-//! about and the Modrinth search overlay.
+//! Individual TUI screens: UX-mode-adaptive dashboard, versions, mods, content,
+//! accounts, settings, activity logs, about, tools & maintenance, and Modrinth discover.
 
 use std::path::Path;
 use std::time::Duration;
@@ -12,12 +12,17 @@ use ratatui::Frame;
 
 use crate::content::{game_mode_label, ShaderSupport};
 use crate::discover::DiscoverKind;
-use crate::tui::app::{App, ContentKind, MouseAction, Screen, SearchFocus};
+use crate::tui::app::{
+    App, ContentKind, MouseAction, QuickAction, Screen, SearchFocus, TOOLS_COUNT,
+};
+use crate::tui::config::UxMode;
 use crate::tui::i18n::Lang;
 use crate::tui::theme;
 use crate::tui::ui::log_line;
 use crate::tui::ui::register_mouse;
-use crate::tui::ui::widgets::{badge, empty_state, input_line, mini_panel, panel, soft_badge};
+use crate::tui::ui::widgets::{
+    badge, empty_state, input_line, meter_spans, mini_panel, panel, soft_badge, solid_badge,
+};
 
 pub fn render_screen(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     match app.screen {
@@ -29,24 +34,49 @@ pub fn render_screen(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         Screen::Settings => settings(frame, app, area, t),
         Screen::Logs => logs(frame, app, area, t),
         Screen::About => about(frame, app, area, t),
+        Screen::Tools => tools(frame, app, area, t),
     }
 }
 
 // ── dashboard ─────────────────────────────────────────────────────
 
 fn dashboard(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let mode = app.ux_mode();
     let hero_height = if area.height >= 26 {
-        10
-    } else if area.height >= 21 {
+        9
+    } else if area.height >= 20 {
         8
     } else {
         7
     };
-    let show_stats = area.height >= 18;
-    let stats_height = if area.height >= 24 { 5 } else { 3 };
+    let show_middle = area.height >= 18;
+    let middle_height = match mode {
+        UxMode::Guided => {
+            if area.height >= 25 {
+                7
+            } else {
+                5
+            }
+        }
+        UxMode::Standard => {
+            if area.height >= 24 {
+                5
+            } else {
+                3
+            }
+        }
+        UxMode::Expert => {
+            if area.height >= 26 {
+                8
+            } else {
+                5
+            }
+        }
+    };
+
     let mut constraints = vec![Constraint::Length(hero_height), Constraint::Length(1)];
-    if show_stats {
-        constraints.push(Constraint::Length(stats_height));
+    if show_middle {
+        constraints.push(Constraint::Length(middle_height));
         constraints.push(Constraint::Length(1));
     }
     constraints.push(Constraint::Min(4));
@@ -54,24 +84,49 @@ fn dashboard(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .direction(Direction::Vertical)
         .constraints(constraints)
         .split(area);
+
     let mut index = 0;
     hero(frame, app, rows[index], t);
     index += 2;
-    if show_stats {
-        stats(frame, app, rows[index], t);
+    if show_middle {
+        match mode {
+            UxMode::Guided => guided_checklist(frame, app, rows[index], t),
+            UxMode::Standard => stats(frame, app, rows[index], t),
+            UxMode::Expert => expert_middle(frame, app, rows[index], t),
+        }
         index += 2;
     }
-    activity(frame, app, rows[index], t);
+
+    let bottom = rows[index];
+    if bottom.width >= 94 && bottom.height >= 6 {
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(65),
+                Constraint::Length(1),
+                Constraint::Percentage(34),
+            ])
+            .split(bottom);
+        activity(frame, app, split[0], t);
+        quick_actions(frame, app, split[2], t);
+    } else {
+        activity(frame, app, bottom, t);
+    }
 }
 
 fn hero(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let block = panel(
-        lang.pick("INSTANCE", "实例"),
-        theme::GREEN,
+        format!(
+            "{} · {}",
+            lang.pick("LAUNCH DECK", "启动台"),
+            app.ux_mode().label(lang)
+        ),
+        p.green,
         true,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -81,7 +136,7 @@ fn hero(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(58),
+            Constraint::Percentage(60),
             Constraint::Length(1),
             Constraint::Min(20),
         ])
@@ -89,33 +144,27 @@ fn hero(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let left = columns[0];
     let right = columns[2];
 
-    let mut lines = vec![Line::from(theme::gradient_text_bg(
-        "M I N E C R A F T",
-        theme::GREEN,
-        theme::CYAN,
-        theme::SURFACE,
-        t * 0.8,
-        true,
-    ))];
-    if left.height >= 7 {
-        lines.push(Line::from(theme::gradient_text_bg(
-            "C L I   ·   L A U N C H E R",
-            theme::CYAN,
-            theme::PURPLE,
-            theme::SURFACE,
-            t * 0.55 + 1.0,
-            false,
-        )));
-        lines.push(Line::from(""));
-    }
+    let mut lines = Vec::new();
     if app.versions.is_empty() {
-        lines.push(Line::from(vec![Span::styled(
-            lang.pick("No instance yet.", "还没有游戏实例。"),
-            Style::default()
-                .fg(theme::TEXT)
-                .bg(theme::SURFACE)
-                .add_modifier(Modifier::BOLD),
-        )]));
+        lines.push(Line::from(vec![
+            Span::styled("◈ ", Style::default().fg(p.gold).bg(p.surface)),
+            Span::styled(
+                lang.pick("No instance yet.", "还没有游戏实例。"),
+                Style::default()
+                    .fg(p.text)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        if left.height >= 5 {
+            lines.push(Line::from(vec![Span::styled(
+                lang.pick(
+                    "Press n to pick a Minecraft version, or I in Versions to import a .mrpack.",
+                    "按 n 选择并下载 Minecraft 版本，或在版本页按 I 导入 .mrpack 整合包。",
+                ),
+                Style::default().fg(p.text_dim).bg(p.surface),
+            )]));
+        }
     } else {
         let version = app
             .settings
@@ -125,123 +174,156 @@ fn hero(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         let loader = app
             .active_loader()
             .unwrap_or_else(|| lang.pick("Vanilla", "原版").into());
-        let mods = app
-            .current_version()
-            .map(|row| row.mods_enabled)
-            .unwrap_or(0);
-        lines.push(Line::from(vec![
-            Span::styled("◆ ", Style::default().fg(theme::GREEN).bg(theme::SURFACE)),
+        let current = app.current_version();
+        let mods = current.map(|row| row.mods_enabled).unwrap_or(0);
+        let mut title_spans = vec![
             Span::styled(
-                version,
+                "▶ ",
                 Style::default()
-                    .fg(theme::TEXT)
-                    .bg(theme::SURFACE)
+                    .fg(p.green)
+                    .bg(p.surface)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!(
-                    "  ·  {loader}  ·  {mods} {}",
-                    if lang == Lang::Chinese {
-                        "个模组"
-                    } else if mods == 1 {
-                        "mod"
-                    } else {
-                        "mods"
-                    }
-                ),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                format!("Minecraft {version}"),
+                Style::default()
+                    .fg(p.text)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
             ),
-        ]));
+            Span::styled("  ", Style::default().bg(p.surface)),
+            badge(loader.clone(), p.purple, p.surface),
+        ];
+        if current.is_some_and(|row| row.has_overrides) {
+            title_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+            title_spans.push(badge(lang.pick("CUSTOM", "独立配置"), p.gold, p.surface));
+        }
+        lines.push(Line::from(title_spans));
+
+        let mut meta_parts = vec![format!(
+            "{mods} {}",
+            if lang == Lang::Chinese {
+                "个已启用模组"
+            } else if mods == 1 {
+                "active mod"
+            } else {
+                "active mods"
+            }
+        )];
+        if let Some(row) = current {
+            if row.launch_count > 0 {
+                meta_parts.push(if lang == Lang::Chinese {
+                    format!(
+                        "游玩 {} · {} 次启动",
+                        theme::format_playtime(row.play_time_secs, true),
+                        row.launch_count
+                    )
+                } else {
+                    format!(
+                        "{} played · {} launch(es)",
+                        theme::format_playtime(row.play_time_secs, false),
+                        row.launch_count
+                    )
+                });
+            }
+            if let Some(java) = row.java_major {
+                meta_parts.push(format!("Java {java}"));
+            }
+        }
+        lines.push(Line::from(vec![Span::styled(
+            format!("  {}", meta_parts.join("  ·  ")),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        )]));
     }
+
+    if left.height >= 6 {
+        lines.push(Line::from(""));
+    }
+
     if let Some(account) = app.current_account() {
         let expiry = app.account_expiry_label(account);
         lines.push(Line::from(vec![
-            Span::styled(
-                "◉ ",
-                Style::default()
-                    .fg(theme::mix(
-                        theme::GREEN,
-                        theme::TEXT,
-                        theme::pulse(t, 2.0) * 0.25,
-                    ))
-                    .bg(theme::SURFACE),
-            ),
+            Span::styled("◉ ", Style::default().fg(p.green).bg(p.surface)),
             Span::styled(
                 account.username.clone(),
-                Style::default().fg(theme::TEXT).bg(theme::SURFACE),
+                Style::default()
+                    .fg(p.text)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default().bg(p.surface)),
+            soft_badge(
+                account_kind_label(lang, &account.kind),
+                if account.kind == "msa" {
+                    p.cyan
+                } else {
+                    p.green
+                },
+                p.surface_alt,
             ),
             Span::styled(
-                format!(
-                    "  ·  {}{}",
-                    account_kind_label(lang, &account.kind),
-                    if expiry.is_empty() {
-                        String::new()
-                    } else {
-                        format!("  ·  {expiry}")
-                    }
-                ),
-                Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+                if expiry.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ·  {expiry}")
+                },
+                Style::default().fg(p.text_faint).bg(p.surface),
             ),
         ]));
     } else {
         lines.push(Line::from(vec![
-            Span::styled("◌ ", Style::default().fg(theme::RED).bg(theme::SURFACE)),
+            Span::styled("◌ ", Style::default().fg(p.red).bg(p.surface)),
             Span::styled(
                 lang.pick("No account · press a to add one", "没有账号 · 按 a 添加"),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                Style::default().fg(p.text_dim).bg(p.surface),
             ),
         ]));
     }
-    if app.versions.is_empty() && app.accounts.is_empty() && left.height as usize > lines.len() + 1
-    {
-        lines.push(Line::from(""));
+
+    if left.height as usize > lines.len() + 1 {
         lines.push(Line::from(vec![
-            Span::styled("1 ", Style::default().fg(theme::GOLD).bg(theme::SURFACE)),
+            Span::styled("  ", Style::default().bg(p.surface)),
             Span::styled(
-                lang.pick("account  ", "账号  "),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
-            ),
-            Span::styled("2 ", Style::default().fg(theme::GOLD).bg(theme::SURFACE)),
-            Span::styled(
-                lang.pick("version  ", "版本  "),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
-            ),
-            Span::styled("3 ", Style::default().fg(theme::GOLD).bg(theme::SURFACE)),
-            Span::styled(
-                lang.pick("play", "启动"),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                theme::truncate_chars(
+                    &app.game_dir.display().to_string(),
+                    left.width.saturating_sub(4) as usize,
+                ),
+                Style::default().fg(p.text_faint).bg(p.surface),
             ),
         ]));
     }
+
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: true })
-            .style(Style::default().bg(theme::SURFACE)),
+            .style(Style::default().bg(p.surface)),
         left,
     );
 
-    let action = if app.versions.is_empty() {
+    // Right CTA card + concise runtime specs
+    let (cta_icon, cta_title, cta_hint, cta_color) = if app.versions.is_empty() {
         (
             "↓",
-            lang.pick("DOWNLOAD", "下载"),
-            lang.pick("press n", "按 n"),
-            theme::GOLD,
+            lang.pick("DOWNLOAD", "下载版本"),
+            lang.pick("press n or click", "按 n 或点击"),
+            p.gold,
         )
     } else if app.current_account().is_none() {
         (
             "◉",
             lang.pick("ADD ACCOUNT", "添加账号"),
-            lang.pick("press a", "按 a"),
-            theme::CYAN,
+            lang.pick("press a or click", "按 a 或点击"),
+            p.cyan,
         )
     } else {
         (
             "▶",
-            lang.pick("PLAY", "启动"),
-            lang.pick("press enter", "按回车"),
-            theme::GREEN,
+            lang.pick("LAUNCH GAME", "启动游戏"),
+            lang.pick("enter / click", "回车 / 点击"),
+            p.green,
         )
     };
+    let cta_bg = theme::mix(p.surface, cta_color, 0.16);
     let action_area = Rect {
         x: right.x,
         y: right.y,
@@ -251,104 +333,316 @@ fn hero(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let action_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::mix(
-            action.3,
-            theme::TEXT,
-            0.1 + theme::pulse(t, 2.2) * 0.25,
-        )))
-        .style(Style::default().bg(theme::mix(theme::SURFACE, action.3, 0.1)));
+        .border_style(Style::default().fg(cta_color).bg(cta_bg))
+        .style(Style::default().bg(cta_bg));
     let action_inner = action_block.inner(action_area);
     frame.render_widget(action_block, action_area);
     register_mouse(action_area, MouseAction::DashboardPrimary);
     let button_lines = vec![
         Line::from(vec![
             Span::styled(
-                format!("{}  ", action.0),
+                format!("{cta_icon} "),
                 Style::default()
-                    .fg(theme::mix(
-                        action.3,
-                        theme::TEXT,
-                        theme::pulse(t, 2.5) * 0.3,
-                    ))
-                    .bg(theme::mix(theme::SURFACE, action.3, 0.1))
+                    .fg(cta_color)
+                    .bg(cta_bg)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                action.1,
+                cta_title,
                 Style::default()
-                    .fg(theme::TEXT)
-                    .bg(theme::mix(theme::SURFACE, action.3, 0.1))
+                    .fg(p.text)
+                    .bg(cta_bg)
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![Span::styled(
-            action.2,
-            Style::default()
-                .fg(theme::TEXT_FAINT)
-                .bg(theme::mix(theme::SURFACE, action.3, 0.1)),
+            cta_hint,
+            Style::default().fg(p.text_dim).bg(cta_bg),
         )]),
     ];
     frame.render_widget(
         Paragraph::new(button_lines)
             .alignment(Alignment::Center)
-            .style(Style::default().bg(theme::mix(theme::SURFACE, action.3, 0.1))),
+            .style(Style::default().bg(cta_bg)),
         action_inner,
     );
+
     if right.height > 4 {
         let detail_area = Rect {
             x: right.x,
-            y: right.y + 5,
+            y: right.y + 4,
             width: right.width,
-            height: right.height.saturating_sub(5),
+            height: right.height.saturating_sub(4),
         };
-        let loader = app
-            .active_loader()
-            .unwrap_or_else(|| lang.pick("Vanilla", "原版").into());
+        let src_label = match app.settings.source.as_str() {
+            "official" => lang.pick("Official", "官方"),
+            "bmcl" => "BMCLAPI",
+            _ => lang.pick("Auto", "自动"),
+        };
         let details = vec![
             Line::from(vec![
                 Span::styled(
-                    lang.pick("RAM  ", "内存  "),
-                    Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+                    lang.pick("RAM   ", "内存  "),
+                    Style::default().fg(p.text_faint).bg(p.surface),
                 ),
                 Span::styled(
                     app.settings.ram_label(),
-                    Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                    Style::default()
+                        .fg(p.gold)
+                        .bg(p.surface)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  ·  {}t", app.settings.threads),
+                    Style::default().fg(p.text_faint).bg(p.surface),
                 ),
             ]),
             Line::from(vec![
                 Span::styled(
-                    lang.pick("LOAD ", "加载器 "),
-                    Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+                    lang.pick("SRC   ", "镜像  "),
+                    Style::default().fg(p.text_faint).bg(p.surface),
                 ),
+                Span::styled(src_label, Style::default().fg(p.cyan).bg(p.surface)),
                 Span::styled(
-                    loader,
-                    Style::default().fg(theme::PURPLE).bg(theme::SURFACE),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    lang.pick("PATH ", "路径 "),
-                    Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
-                ),
-                Span::styled(
-                    theme::truncate_chars(
-                        &app.game_dir.display().to_string(),
-                        right.width as usize - 6,
-                    ),
-                    Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+                    if app.settings.chunked_download {
+                        lang.pick(" · chunked", " · 分片")
+                    } else {
+                        ""
+                    },
+                    Style::default().fg(p.text_faint).bg(p.surface),
                 ),
             ]),
         ];
         frame.render_widget(
-            Paragraph::new(details)
-                .wrap(Wrap { trim: true })
-                .style(Style::default().bg(theme::SURFACE)),
+            Paragraph::new(details).style(Style::default().bg(p.surface)),
             detail_area,
         );
     }
 }
 
+fn guided_checklist(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
+    let lang = app.lang();
+    let block = panel(
+        lang.pick(
+            "QUICK START CHECKLIST · GUIDED MODE",
+            "新手引导清单 · 引导模式",
+        ),
+        p.gold,
+        false,
+        t,
+        p.surface,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 2 {
+        return;
+    }
+
+    let has_account = app.current_account().is_some();
+    let has_version = !app.versions.is_empty();
+    let has_loader = app.active_loader().is_some();
+    let ready = has_account && has_version;
+
+    let steps = [
+        (
+            has_account,
+            "a",
+            lang.pick("1. Add an account", "1. 添加账号"),
+            if has_account {
+                app.current_account()
+                    .map(|a| a.username.clone())
+                    .unwrap_or_default()
+            } else {
+                lang.pick(
+                    "Microsoft login or offline profile",
+                    "微软正版登录或离线档案",
+                )
+                .into()
+            },
+            QuickAction::Accounts,
+        ),
+        (
+            has_version,
+            "n",
+            lang.pick("2. Download Minecraft", "2. 下载 Minecraft"),
+            if has_version {
+                app.settings.active_version.clone().unwrap_or_default()
+            } else {
+                lang.pick("Pick any release or snapshot", "选择正式版或快照版本")
+                    .into()
+            },
+            QuickAction::Download,
+        ),
+        (
+            has_loader,
+            "i",
+            lang.pick("3. Mod loader (optional)", "3. 安装加载器（可选）"),
+            app.active_loader().unwrap_or_else(|| {
+                lang.pick(
+                    "Fabric / Quilt / NeoForge / Forge",
+                    "Fabric / Quilt / NeoForge / Forge",
+                )
+                .into()
+            }),
+            QuickAction::Loader,
+        ),
+        (
+            ready,
+            "enter",
+            lang.pick("4. Launch & play!", "4. 启动游戏！"),
+            if ready {
+                lang.pick("All set — press Enter to start", "已就绪 — 按回车立即启动")
+                    .into()
+            } else {
+                lang.pick("Complete steps 1 & 2 first", "请先完成第 1、2 步")
+                    .into()
+            },
+            QuickAction::Doctor,
+        ),
+    ];
+
+    for (row_idx, (done, key, title, detail, action)) in steps.iter().enumerate() {
+        if row_idx as u16 >= inner.height {
+            break;
+        }
+        let y = inner.y + row_idx as u16;
+        let row_rect = Rect {
+            x: inner.x,
+            y,
+            width: inner.width,
+            height: 1,
+        };
+        let icon = if *done { "✓" } else { "○" };
+        let color = if *done { p.green } else { p.gold };
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {icon} "),
+                Style::default()
+                    .fg(color)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                theme::pad_width(title, 26),
+                Style::default()
+                    .fg(if *done { p.text_dim } else { p.text })
+                    .bg(p.surface)
+                    .add_modifier(if *done {
+                        Modifier::empty()
+                    } else {
+                        Modifier::BOLD
+                    }),
+            ),
+            Span::styled(
+                format!(" [{key}] "),
+                Style::default()
+                    .fg(p.text)
+                    .bg(p.surface_hi)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    " {}",
+                    theme::truncate_chars(detail, inner.width.saturating_sub(38) as usize)
+                ),
+                Style::default().fg(p.text_faint).bg(p.surface),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(p.surface)),
+            row_rect,
+        );
+        if row_idx < 3 {
+            register_mouse(row_rect, MouseAction::QuickAction(*action));
+        } else {
+            register_mouse(row_rect, MouseAction::DashboardPrimary);
+        }
+    }
+}
+
+fn expert_middle(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
+    if area.height >= 7 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(5), Constraint::Length(3)])
+            .split(area);
+        stats(frame, app, rows[0], t);
+        expert_cli_bar(frame, app, rows[1], p);
+    } else {
+        stats(frame, app, area, t);
+    }
+}
+
+fn expert_cli_bar(frame: &mut Frame, app: &App, area: Rect, p: &theme::Palette) {
+    let lang = app.lang();
+    let version = app
+        .settings
+        .active_version
+        .clone()
+        .unwrap_or_else(|| "<version>".into());
+    let mut cmd = format!(
+        "hot-rs-launcher play -v {version} --ram {} --threads {}",
+        app.settings.ram_label().replace(' ', ""),
+        app.settings.threads
+    );
+    if let Some(loader) = app.active_loader_id() {
+        cmd.push_str(&format!(" --{loader}"));
+    }
+    if app.settings.gc != "auto" {
+        cmd.push_str(&format!(" --gc {}", app.settings.gc));
+    }
+    if app.settings.fullscreen {
+        cmd.push_str(" --fullscreen");
+    }
+    if app.settings.max_speed_bps > 0 {
+        cmd.push_str(&format!(" --max-speed {}", app.settings.max_speed_bps));
+    }
+    if !app.settings.chunked_download {
+        cmd.push_str(" --no-chunked");
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.border).bg(p.surface))
+        .title(Span::styled(
+            format!(
+                " {} ",
+                lang.pick("LIVE CLI EQUIVALENT", "实时等效 CLI 命令")
+            ),
+            Style::default()
+                .fg(p.purple)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::default().bg(p.surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height > 0 {
+        let line = Line::from(vec![
+            Span::styled(
+                " $ ",
+                Style::default()
+                    .fg(p.green)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                theme::truncate_chars(&cmd, inner.width.saturating_sub(4) as usize),
+                Style::default().fg(p.lime).bg(p.surface),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(p.surface)),
+            inner,
+        );
+    }
+}
+
 fn stats(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -369,7 +663,7 @@ fn stats(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         .map(|row| format!("{}", row.mods_enabled))
         .unwrap_or_else(|| "0".into());
     let mods_hint = if !app.mod_updates.is_empty() {
-        if app.lang() == crate::tui::i18n::Lang::Chinese {
+        if lang == Lang::Chinese {
             format!("{} 个可更新 · 按 u 查看", app.mod_updates.len())
         } else {
             format!("{} update(s) · press u", app.mod_updates.len())
@@ -391,7 +685,7 @@ fn stats(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         lang.pick("not found", "未找到").into()
     };
     let java_hint = if app.java_probing {
-        "scanning system…".to_string()
+        lang.pick("scanning system…", "正在扫描…").to_string()
     } else {
         app.java_path
             .as_deref()
@@ -400,15 +694,25 @@ fn stats(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
             })
-            .unwrap_or_else(|| "install Java 17+".into())
+            .unwrap_or_else(|| lang.pick("install via Tools (9)", "可在工具页安装").into())
     };
+    let mem_hint = match app.host_memory_mb {
+        Some(host) => format!(
+            "{:.0} GB {} · {}t",
+            host as f64 / 1024.0,
+            lang.pick("host", "物理"),
+            app.settings.threads
+        ),
+        None => format!("{} {}", app.settings.threads, lang.pick("threads", "线程")),
+    };
+
     stat_card(
         frame,
         chunks[0],
         lang.pick("VERSIONS", "版本"),
         &format!("{}", app.versions.len()),
         &latest,
-        theme::CYAN,
+        p.cyan,
         t,
     );
     register_mouse(chunks[0], MouseAction::StatVersions);
@@ -418,7 +722,7 @@ fn stats(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         lang.pick("MODS ACTIVE", "已启用模组"),
         &mods_value,
         &mods_hint,
-        theme::PURPLE,
+        p.purple,
         t,
     );
     register_mouse(chunks[1], MouseAction::StatMods);
@@ -427,8 +731,8 @@ fn stats(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         chunks[2],
         lang.pick("MEMORY", "内存"),
         &app.settings.ram_label(),
-        &format!("{} {}", app.settings.threads, lang.pick("threads", "线程")),
-        theme::GOLD,
+        &mem_hint,
+        p.gold,
         t,
     );
     register_mouse(chunks[2], MouseAction::StatSettings);
@@ -438,7 +742,7 @@ fn stats(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         lang.pick("JAVA", "JAVA"),
         &java_value,
         &java_hint,
-        theme::BLUE,
+        p.blue,
         t,
     );
     register_mouse(chunks[3], MouseAction::StatSettings);
@@ -453,6 +757,7 @@ fn stat_card(
     color: Color,
     t: f64,
 ) {
+    let p = theme::palette();
     let block = mini_panel(label, color, t);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -460,32 +765,123 @@ fn stat_card(
         Line::from(vec![Span::styled(
             value.to_string(),
             Style::default()
-                .fg(theme::mix(color, theme::TEXT, 0.15))
-                .bg(theme::SURFACE)
+                .fg(theme::mix(color, p.text, 0.15))
+                .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         )]),
         Line::from(vec![Span::styled(
             theme::truncate_chars(hint_text, inner.width as usize),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            Style::default().fg(p.text_faint).bg(p.surface),
         )]),
     ];
     frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(theme::SURFACE)),
+        Paragraph::new(lines).style(Style::default().bg(p.surface)),
         inner,
     );
 }
 
-fn activity(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+fn quick_actions(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
+    let lang = app.lang();
     let block = panel(
-        if app.lang() == crate::tui::i18n::Lang::Chinese {
+        lang.pick("QUICK ACTIONS", "快捷操作"),
+        p.cyan,
+        false,
+        t,
+        p.surface,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 12 {
+        return;
+    }
+
+    let items: [(&str, &str, Color, QuickAction); 6] = [
+        (
+            "n",
+            lang.pick("Download MC", "下载版本"),
+            p.green,
+            QuickAction::Download,
+        ),
+        (
+            "i",
+            lang.pick("Mod Loader", "安装加载器"),
+            p.purple,
+            QuickAction::Loader,
+        ),
+        (
+            "s",
+            lang.pick("Modrinth", "探索 Modrinth"),
+            p.cyan,
+            QuickAction::SearchMods,
+        ),
+        (
+            "t",
+            lang.pick("Mirror Speedtest", "镜像测速"),
+            p.gold,
+            QuickAction::Speedtest,
+        ),
+        (
+            "d",
+            lang.pick("Env Doctor", "环境诊断"),
+            p.blue,
+            QuickAction::Doctor,
+        ),
+        (
+            "6",
+            lang.pick("Preferences", "偏好设置"),
+            p.text_dim,
+            QuickAction::Settings,
+        ),
+    ];
+
+    for (idx, (key, title, color, action)) in items.iter().enumerate() {
+        if idx as u16 >= inner.height {
+            break;
+        }
+        let row = Rect {
+            x: inner.x,
+            y: inner.y + idx as u16,
+            width: inner.width,
+            height: 1,
+        };
+        let line = Line::from(vec![
+            Span::styled(" ", Style::default().bg(p.surface)),
+            Span::styled(
+                format!(" {key} "),
+                Style::default()
+                    .fg(p.bg)
+                    .bg(*color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    " {}",
+                    theme::truncate_chars(title, inner.width.saturating_sub(6) as usize)
+                ),
+                Style::default().fg(p.text_dim).bg(p.surface),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(p.surface)),
+            row,
+        );
+        register_mouse(row, MouseAction::QuickAction(*action));
+    }
+}
+
+fn activity(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
+    let block = panel(
+        if app.lang() == Lang::Chinese {
             "最近活动 · l 查看完整日志"
         } else {
             "RECENT ACTIVITY  ·  l for the full log"
         },
-        theme::PINK,
+        p.pink,
         false,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -503,7 +899,7 @@ fn activity(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 "Actions and background jobs appear here.",
                 "操作和后台任务会显示在这里。",
             )],
-            theme::PINK,
+            p.pink,
             t,
         );
         return;
@@ -515,7 +911,7 @@ fn activity(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         .map(|log| log_line(log, inner.width))
         .collect();
     frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(theme::SURFACE)),
+        Paragraph::new(lines).style(Style::default().bg(p.surface)),
         inner,
     );
 }
@@ -536,16 +932,17 @@ fn versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
 }
 
 fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let p = theme::palette();
     let block = panel(
         format!(
             "{} · {}",
             app.lang().pick("INSTALLED", "已安装"),
             app.versions.len()
         ),
-        theme::CYAN,
+        p.cyan,
         true,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -557,15 +954,15 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
             app.lang().pick("No versions installed", "尚未安装版本"),
             &[
                 app.lang().pick(
-                    "Press n to browse Minecraft versions.",
-                    "按 n 浏览 Minecraft 版本。",
+                    "Press n to browse Minecraft versions, or I to import .mrpack.",
+                    "按 n 浏览 Minecraft 版本，或按 I 导入 .mrpack 整合包。",
                 ),
                 app.lang().pick(
-                    "Downloads are checked and cached.",
-                    "下载会校验摘要并使用缓存。",
+                    "Downloads verify SHA-1 inline and cache automatically.",
+                    "下载自动流式校验 SHA-1 并智能缓存。",
                 ),
             ],
-            theme::CYAN,
+            p.cyan,
             t,
         );
         return;
@@ -581,8 +978,19 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 .as_deref()
                 .is_some_and(|value| value == row.id);
             let selection = index == app.version_sel;
+            let row_bg = if selection {
+                theme::mix(p.surface, p.cyan, 0.16)
+            } else {
+                p.surface
+            };
             let width = inner.width as usize;
-            let marker = if active { "●" } else { "○" };
+            let marker = if active {
+                "●"
+            } else if row.has_overrides {
+                "◈"
+            } else {
+                "○"
+            };
             let loader = row
                 .loaders
                 .first()
@@ -604,15 +1012,13 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                     format!(" {marker} "),
                     Style::default()
                         .fg(if active {
-                            theme::GREEN
+                            p.green
+                        } else if row.has_overrides {
+                            p.gold
                         } else {
-                            theme::TEXT_FAINT
+                            p.text_faint
                         })
-                        .bg(if selection {
-                            theme::mix(theme::SURFACE, theme::CYAN, 0.16)
-                        } else {
-                            theme::SURFACE
-                        }),
+                        .bg(row_bg),
                 ),
                 Span::styled(
                     format!(
@@ -621,16 +1027,8 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                         width = id_width
                     ),
                     Style::default()
-                        .fg(if selection {
-                            theme::TEXT
-                        } else {
-                            theme::TEXT_DIM
-                        })
-                        .bg(if selection {
-                            theme::mix(theme::SURFACE, theme::CYAN, 0.16)
-                        } else {
-                            theme::SURFACE
-                        })
+                        .fg(if selection { p.text } else { p.text_dim })
+                        .bg(row_bg)
                         .add_modifier(if selection {
                             Modifier::BOLD
                         } else {
@@ -640,16 +1038,8 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 Span::styled(
                     right,
                     Style::default()
-                        .fg(if selection {
-                            theme::CYAN
-                        } else {
-                            theme::TEXT_FAINT
-                        })
-                        .bg(if selection {
-                            theme::mix(theme::SURFACE, theme::CYAN, 0.16)
-                        } else {
-                            theme::SURFACE
-                        }),
+                        .fg(if selection { p.cyan } else { p.text_faint })
+                        .bg(row_bg),
                 ),
             ]);
             ListItem::new(line)
@@ -657,8 +1047,8 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .collect();
     let list = List::new(items)
         .highlight_symbol("▌")
-        .highlight_style(Style::default().bg(theme::mix(theme::SURFACE, theme::CYAN, 0.16)))
-        .style(Style::default().bg(theme::SURFACE));
+        .highlight_style(Style::default().bg(theme::mix(p.surface, p.cyan, 0.16)))
+        .style(Style::default().bg(p.surface));
     let visible = inner.height as usize;
     let offset = window_offset(app.version_sel, app.versions.len(), visible);
     let mut state = ListState::default()
@@ -680,13 +1070,14 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
 }
 
 fn version_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let block = panel(
         lang.pick("VERSION DETAIL", "版本详情"),
-        theme::CYAN,
+        p.cyan,
         true,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -700,7 +1091,7 @@ fn version_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 "Installed versions and their loader state appear here.",
                 "这里显示已安装版本及其加载器状态。",
             )],
-            theme::CYAN,
+            p.cyan,
             t,
         );
         return;
@@ -714,39 +1105,40 @@ fn version_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         .as_deref()
         .is_some_and(|value| value == row.id);
     let version_dir = app.game_dir.join("versions").join(&row.id);
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                row.id.clone(),
-                Style::default()
-                    .fg(theme::mix(theme::CYAN, theme::TEXT, 0.15))
-                    .bg(theme::SURFACE)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ", Style::default().bg(theme::SURFACE)),
-            soft_badge(
-                match row.kind.as_str() {
-                    "release" => lang.pick("release", "正式版"),
-                    "snapshot" => lang.pick("snapshot", "快照"),
-                    other => other,
-                }
-                .to_string(),
-                match row.kind.as_str() {
-                    "release" => theme::GREEN,
-                    "snapshot" => theme::GOLD,
-                    _ => theme::PURPLE,
-                },
-                theme::SURFACE,
-            ),
-            Span::styled(" ", Style::default().bg(theme::SURFACE)),
-            if is_active {
-                badge(lang.pick("ACTIVE", "当前"), theme::GREEN, theme::SURFACE)
-            } else {
-                Span::styled("", Style::default().bg(theme::SURFACE))
+    let mut header_spans = vec![
+        Span::styled(
+            row.id.clone(),
+            Style::default()
+                .fg(theme::mix(p.cyan, p.text, 0.15))
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ", Style::default().bg(p.surface)),
+        soft_badge(
+            match row.kind.as_str() {
+                "release" => lang.pick("release", "正式版"),
+                "snapshot" => lang.pick("snapshot", "快照"),
+                other => other,
+            }
+            .to_string(),
+            match row.kind.as_str() {
+                "release" => p.green,
+                "snapshot" => p.gold,
+                _ => p.purple,
             },
-        ]),
-        Line::from(""),
+            p.surface_alt,
+        ),
     ];
+    if is_active {
+        header_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+        header_spans.push(badge(lang.pick("ACTIVE", "当前"), p.green, p.surface));
+    }
+    if row.has_overrides {
+        header_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+        header_spans.push(badge(lang.pick("CUSTOM", "独立配置"), p.gold, p.surface));
+    }
+
+    let mut lines = vec![Line::from(header_spans), Line::from("")];
     lines.push(kv(
         lang.pick("Loader", "加载器"),
         if row.loaders.is_empty() {
@@ -754,7 +1146,7 @@ fn version_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         } else {
             row.loaders.join(" + ")
         },
-        theme::PURPLE,
+        p.purple,
     ));
     lines.push(kv(
         lang.pick("Mods", "模组"),
@@ -765,44 +1157,71 @@ fn version_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             row.mods_disabled,
             lang.pick("disabled", "禁用")
         ),
-        theme::PURPLE,
+        p.purple,
     ));
     lines.push(kv(
         lang.pick("Java", "Java"),
         row.java_major
             .map(|major| format!("Java {major}"))
             .unwrap_or_else(|| lang.pick("unknown", "未知").into()),
-        theme::GREEN,
+        p.green,
     ));
     lines.push(kv(
-        lang.pick("Client jar", "客户端 JAR"),
-        if row.jar_size == 0 {
-            lang.pick("missing", "缺失").into()
+        lang.pick("Playtime", "游玩时长"),
+        if lang == Lang::Chinese {
+            format!(
+                "{} · {} 次启动",
+                theme::format_playtime(row.play_time_secs, true),
+                row.launch_count
+            )
         } else {
-            theme::format_bytes(row.jar_size)
+            format!(
+                "{} · {} launch(es)",
+                theme::format_playtime(row.play_time_secs, false),
+                row.launch_count
+            )
         },
-        if row.jar_size == 0 {
-            theme::RED
-        } else {
-            theme::TEXT_DIM
-        },
+        p.cyan,
     ));
+    if let Some(summary) = row.override_summary.as_deref() {
+        lines.push(kv(
+            lang.pick("Overrides", "独立覆盖"),
+            summary.to_string(),
+            p.gold,
+        ));
+    }
+    if let Some(notes) = row.notes.as_deref() {
+        lines.push(kv(
+            lang.pick("Notes", "备注"),
+            theme::truncate_chars(notes, inner.width.saturating_sub(16) as usize),
+            p.text_dim,
+        ));
+    }
     lines.push(kv(
-        lang.pick("On disk", "占用空间"),
-        theme::format_bytes(row.total_size),
-        theme::TEXT_DIM,
+        lang.pick("Size", "占用空间"),
+        format!(
+            "{} ({} {})",
+            theme::format_bytes(row.total_size),
+            lang.pick("jar", "核心"),
+            if row.jar_size == 0 {
+                lang.pick("missing", "缺失").into()
+            } else {
+                theme::format_bytes(row.jar_size)
+            }
+        ),
+        if row.jar_size == 0 { p.red } else { p.text_dim },
     ));
     if row.base != row.id {
         lines.push(kv(
             lang.pick("Based on", "基于版本"),
             row.base.clone(),
-            theme::CYAN,
+            p.cyan,
         ));
     }
     lines.push(kv(
         lang.pick("Modified", "修改时间"),
         age_label(lang, row.age),
-        theme::TEXT_DIM,
+        p.text_dim,
     ));
     lines.push(kv(
         lang.pick("Directory", "目录"),
@@ -810,109 +1229,61 @@ fn version_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             &version_dir.display().to_string(),
             inner.width.saturating_sub(15) as usize,
         ),
-        theme::TEXT_FAINT,
+        p.text_faint,
     ));
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled("◈ ", Style::default().fg(theme::GREEN).bg(theme::SURFACE)),
+        solid_badge("enter", p.green),
         Span::styled(
-            if is_active {
-                lang.pick("This is the active instance.", "这是当前活跃实例。")
-            } else {
-                lang.pick(
-                    "Press v to make this the active instance.",
-                    "按 v 将其设为活跃实例。",
-                )
-            },
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+            lang.pick(" play  ", " 启动  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
         ),
-    ]));
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
+        solid_badge("K", p.gold),
         Span::styled(
-            " [enter] ",
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::GREEN)
-                .add_modifier(Modifier::BOLD),
+            lang.pick(" config  ", " 实例配置  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
         ),
+        solid_badge("i", p.cyan),
         Span::styled(
-            lang.pick(" play this version", " 启动此版本"),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+            lang.pick(" loader", " 加载器"),
+            Style::default().fg(p.text_dim).bg(p.surface),
         ),
     ]));
     lines.push(Line::from(vec![
+        solid_badge("I", p.purple),
         Span::styled(
-            " [i]     ",
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::CYAN)
-                .add_modifier(Modifier::BOLD),
+            lang.pick(" import .mrpack  ", " 导入整合包  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
         ),
+        solid_badge("e", p.purple),
         Span::styled(
-            lang.pick(" install a loader", " 选择 / 安装加载器"),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+            lang.pick(" export  ", " 导出  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
         ),
-    ]));
-    lines.push(Line::from(vec![
+        solid_badge("B", p.blue),
         Span::styled(
-            " [n]     ",
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::GOLD)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            lang.pick(" download another version", " 下载其他版本"),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+            lang.pick(" backup", " 备份"),
+            Style::default().fg(p.text_dim).bg(p.surface),
         ),
     ]));
     lines.push(Line::from(vec![
+        solid_badge("R/c", p.blue),
         Span::styled(
-            " [e]     ",
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::PURPLE)
-                .add_modifier(Modifier::BOLD),
+            lang.pick(" rename/copy  ", " 重命名/复制  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
         ),
+        solid_badge("d", p.red),
         Span::styled(
-            lang.pick(" export as .mrpack", " 导出为 .mrpack"),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled(
-            " [R] [c] ",
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::BLUE)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            lang.pick(" rename / copy instance", " 重命名 / 复制实例"),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled(
-            " [d]     ",
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::RED)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            lang.pick(" delete instance", " 删除实例"),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+            lang.pick(" delete", " 删除"),
+            Style::default().fg(p.text_dim).bg(p.surface),
         ),
     ]));
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: true })
-            .style(Style::default().bg(theme::SURFACE)),
+            .style(Style::default().bg(p.surface)),
         inner,
     );
-    let _ = t;
 }
 
 // ── mods ──────────────────────────────────────────────────────────
@@ -931,6 +1302,7 @@ fn mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
 }
 
 fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let version = app
         .settings
@@ -940,7 +1312,7 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     let enabled = app.mods.iter().filter(|row| row.enabled).count();
     let disabled = app.mods.len() - enabled;
     let checking = if app.updates_loading {
-        if lang == crate::tui::i18n::Lang::Chinese {
+        if lang == Lang::Chinese {
             " · 检查更新…"
         } else {
             " · checking updates…"
@@ -955,10 +1327,10 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
             lang.pick("on", "启用"),
             lang.pick("off", "禁用")
         ),
-        theme::PURPLE,
+        p.purple,
         true,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -972,7 +1344,7 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 "Download a version, then install mods.",
                 "先下载一个版本，再安装模组。",
             )],
-            theme::PURPLE,
+            p.purple,
             t,
         );
         return;
@@ -990,7 +1362,7 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                     "模组会安装到此版本的 mods 目录。",
                 ),
             ],
-            theme::PURPLE,
+            p.purple,
             t,
         );
         return;
@@ -1002,16 +1374,12 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .map(|(index, row)| {
             let selection = index == app.mod_sel;
             let bg = if selection {
-                theme::mix(theme::SURFACE, theme::PURPLE, 0.16)
+                theme::mix(p.surface, p.purple, 0.16)
             } else {
-                theme::SURFACE
+                p.surface
             };
             let status = if row.enabled { "●" } else { "○" };
-            let color = if row.enabled {
-                theme::GREEN
-            } else {
-                theme::TEXT_FAINT
-            };
+            let color = if row.enabled { p.green } else { p.text_faint };
             let max = inner.width.saturating_sub(16) as usize;
             let line = Line::from(vec![
                 Span::styled(format!(" {status} "), Style::default().fg(color).bg(bg)),
@@ -1022,11 +1390,7 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                         max = max
                     ),
                     Style::default()
-                        .fg(if row.enabled {
-                            theme::TEXT
-                        } else {
-                            theme::TEXT_DIM
-                        })
+                        .fg(if row.enabled { p.text } else { p.text_dim })
                         .bg(bg)
                         .add_modifier(if selection {
                             Modifier::BOLD
@@ -1037,22 +1401,14 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 Span::styled(
                     if row.update.is_some() { "↑ " } else { "  " },
                     Style::default()
-                        .fg(if row.update.is_some() {
-                            theme::GOLD
-                        } else {
-                            bg
-                        })
+                        .fg(if row.update.is_some() { p.gold } else { bg })
                         .bg(bg)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!("{:>7}", short_bytes(row.size)),
                     Style::default()
-                        .fg(if selection {
-                            theme::PURPLE
-                        } else {
-                            theme::TEXT_FAINT
-                        })
+                        .fg(if selection { p.purple } else { p.text_faint })
                         .bg(bg),
                 ),
             ]);
@@ -1061,8 +1417,8 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .collect();
     let list = List::new(items)
         .highlight_symbol("▌")
-        .highlight_style(Style::default().bg(theme::mix(theme::SURFACE, theme::PURPLE, 0.16)))
-        .style(Style::default().bg(theme::SURFACE));
+        .highlight_style(Style::default().bg(theme::mix(p.surface, p.purple, 0.16)))
+        .style(Style::default().bg(p.surface));
     let visible = inner.height as usize;
     let offset = window_offset(app.mod_sel, app.mods.len(), visible);
     let mut state = ListState::default()
@@ -1084,13 +1440,14 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
 }
 
 fn mod_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let block = panel(
         lang.pick("MOD DETAIL", "模组详情"),
-        theme::PURPLE,
+        p.purple,
         true,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1104,7 +1461,7 @@ fn mod_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 lang.pick("Space toggles a mod.", "空格启用 / 禁用模组。"),
                 lang.pick("x removes it from this version.", "x 从当前版本中卸载。"),
             ],
-            theme::PURPLE,
+            p.purple,
             t,
         );
         return;
@@ -1121,28 +1478,28 @@ fn mod_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 inner.width.saturating_sub(2) as usize,
             ),
             Style::default()
-                .fg(theme::mix(theme::PURPLE, theme::TEXT, 0.15))
-                .bg(theme::SURFACE)
+                .fg(theme::mix(p.purple, p.text, 0.15))
+                .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         )]),
         Line::from(""),
         Line::from(vec![
             if row.enabled {
-                badge(lang.pick("ENABLED", "已启用"), theme::GREEN, theme::SURFACE)
+                badge(lang.pick("ENABLED", "已启用"), p.green, p.surface)
             } else {
-                badge(lang.pick("DISABLED", "已禁用"), theme::GOLD, theme::SURFACE)
+                badge(lang.pick("DISABLED", "已禁用"), p.gold, p.surface)
             },
-            Span::styled("  ", Style::default().bg(theme::SURFACE)),
+            Span::styled("  ", Style::default().bg(p.surface)),
             Span::styled(
                 theme::format_bytes(row.size),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                Style::default().fg(p.text_dim).bg(p.surface),
             ),
         ]),
         Line::from(""),
         kv(
             lang.pick("File", "文件"),
             theme::one_line(&row.file, 200),
-            theme::TEXT_DIM,
+            p.text_dim,
         ),
         kv(
             lang.pick("Folder", "目录"),
@@ -1154,70 +1511,42 @@ fn mod_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     )
                 })
                 .unwrap_or_default(),
-            theme::TEXT_FAINT,
+            p.text_faint,
         ),
         Line::from(""),
         Line::from(vec![
-            Span::styled("◈ ", Style::default().fg(theme::PURPLE).bg(theme::SURFACE)),
+            Span::styled("◈ ", Style::default().fg(p.purple).bg(p.surface)),
             Span::styled(
                 lang.pick(
                     "Disabled mods are renamed with a .disabled suffix.",
                     "禁用模组会重命名并加上 .disabled 后缀。",
                 ),
-                Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+                Style::default().fg(p.text_faint).bg(p.surface),
             ),
         ]),
         Line::from(""),
         Line::from(vec![
+            solid_badge("space", p.purple),
             Span::styled(
-                " [space] ",
-                Style::default()
-                    .fg(theme::BG)
-                    .bg(theme::PURPLE)
-                    .add_modifier(Modifier::BOLD),
+                lang.pick(" toggle  ", " 启用/禁用  "),
+                Style::default().fg(p.text_dim).bg(p.surface),
             ),
-            Span::styled(
-                lang.pick(" toggle", " 启用 / 禁用"),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                " [x]     ",
-                Style::default()
-                    .fg(theme::BG)
-                    .bg(theme::RED)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            solid_badge("x", p.red),
             Span::styled(
                 lang.pick(" uninstall", " 卸载"),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                Style::default().fg(p.text_dim).bg(p.surface),
             ),
         ]),
         Line::from(vec![
+            solid_badge("s", p.green),
             Span::styled(
-                " [s]     ",
-                Style::default()
-                    .fg(theme::BG)
-                    .bg(theme::GREEN)
-                    .add_modifier(Modifier::BOLD),
+                lang.pick(" Modrinth  ", " 浏览 Modrinth  "),
+                Style::default().fg(p.text_dim).bg(p.surface),
             ),
+            solid_badge("u/U", p.gold),
             Span::styled(
-                lang.pick(" search Modrinth", " 搜索 Modrinth"),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                " [u] [U] ",
-                Style::default()
-                    .fg(theme::BG)
-                    .bg(theme::GOLD)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                lang.pick(" check / apply updates", " 检查 / 应用更新"),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                lang.pick(" check/apply updates", " 检查/应用更新"),
+                Style::default().fg(p.text_dim).bg(p.surface),
             ),
         ]),
     ];
@@ -1226,25 +1555,25 @@ fn mod_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         lines.push(kv(
             lang.pick("Update", "更新"),
             format!("→ {latest}"),
-            theme::GOLD,
+            p.gold,
         ));
     }
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: true })
-            .style(Style::default().bg(theme::SURFACE)),
+            .style(Style::default().bg(p.surface)),
         inner,
     );
 }
 
-// ── content (saves / resource packs) ─────────────────────────────
+// ── content (saves / resource packs / shaders) ───────────────────
 
 fn content(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(4)])
         .split(area);
-    render_content_tabs(frame, app, rows[0], t);
+    render_content_tabs(frame, app, rows[0]);
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -1257,7 +1586,8 @@ fn content(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     content_detail(frame, app, columns[2], t);
 }
 
-fn render_content_tabs(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+fn render_content_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
+    let p = theme::palette();
     let lang = app.lang();
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
@@ -1269,11 +1599,11 @@ fn render_content_tabs(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .split(area);
     for (index, kind) in ContentKind::ALL.iter().enumerate() {
         let active = *kind == app.content_kind;
-        let color = theme::ORANGE;
+        let color = p.orange;
         let bg = if active {
-            theme::mix(theme::SURFACE, color, 0.18 + theme::pulse(t, 1.6) * 0.05)
+            theme::mix(p.surface, color, 0.2)
         } else {
-            theme::SURFACE
+            p.surface
         };
         let count = match kind {
             ContentKind::Saves => app.saves.len(),
@@ -1284,11 +1614,11 @@ fn render_content_tabs(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         let label = format!(" {marker} {} · {count} ", kind.title(lang));
         let style = if active {
             Style::default()
-                .fg(theme::mix(color, theme::TEXT, 0.25))
+                .fg(theme::mix(color, p.text, 0.25))
                 .bg(bg)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme::TEXT_FAINT).bg(bg)
+            Style::default().fg(p.text_faint).bg(bg)
         };
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(label, style)]))
@@ -1300,6 +1630,7 @@ fn render_content_tabs(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
 }
 
 fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let version = app
         .settings
@@ -1334,7 +1665,7 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
             )
         }
     };
-    let block = panel(title, theme::ORANGE, true, t, theme::SURFACE);
+    let block = panel(title, p.orange, true, t, p.surface);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if app.settings.active_version.is_none() {
@@ -1347,7 +1678,7 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 "Select an installed instance first.",
                 "请先选择一个已安装实例。",
             )],
-            theme::ORANGE,
+            p.orange,
             t,
         );
         return;
@@ -1370,7 +1701,7 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                             "备份会保存在 backups/saves。",
                         ),
                     ],
-                    theme::ORANGE,
+                    p.orange,
                     t,
                 );
                 return;
@@ -1382,16 +1713,12 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 .map(|(index, row)| {
                     let selection = index == app.save_sel;
                     let bg = if selection {
-                        theme::mix(theme::SURFACE, theme::ORANGE, 0.16)
+                        theme::mix(p.surface, p.orange, 0.16)
                     } else {
-                        theme::SURFACE
+                        p.surface
                     };
                     let icon = if row.has_icon { "◆" } else { "◇" };
-                    let icon_color = if row.hardcore {
-                        theme::RED
-                    } else {
-                        theme::ORANGE
-                    };
+                    let icon_color = if row.hardcore { p.red } else { p.orange };
                     let right = format!("{:>9}", short_bytes(row.size));
                     let width = inner.width.saturating_sub(14) as usize;
                     let line = Line::from(vec![
@@ -1403,11 +1730,7 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                                 width = width
                             ),
                             Style::default()
-                                .fg(if selection {
-                                    theme::TEXT
-                                } else {
-                                    theme::TEXT_DIM
-                                })
+                                .fg(if selection { p.text } else { p.text_dim })
                                 .bg(bg)
                                 .add_modifier(if selection {
                                     Modifier::BOLD
@@ -1418,26 +1741,14 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                         Span::styled(
                             right,
                             Style::default()
-                                .fg(if selection {
-                                    theme::ORANGE
-                                } else {
-                                    theme::TEXT_FAINT
-                                })
+                                .fg(if selection { p.orange } else { p.text_faint })
                                 .bg(bg),
                         ),
                     ]);
                     ListItem::new(line)
                 })
                 .collect();
-            render_content_rows(
-                frame,
-                app,
-                inner,
-                items,
-                app.saves.len(),
-                app.save_sel,
-                theme::ORANGE,
-            );
+            render_content_rows(frame, inner, items, app.saves.len(), app.save_sel, p.orange);
         }
         ContentKind::ResourcePacks => {
             if app.resourcepacks.is_empty() {
@@ -1448,15 +1759,15 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                     lang.pick("No resource packs", "没有资源包"),
                     &[
                         lang.pick(
-                            "Press i to import a .zip or folder.",
-                            "按 i 导入 .zip 或文件夹。",
+                            "Press d to browse Modrinth, or i to import a .zip or folder.",
+                            "按 d 浏览 Modrinth，或按 i 导入 .zip 或文件夹。",
                         ),
                         lang.pick(
                             "Enabled packs are stored in options.txt.",
                             "启用的资源包会写入 options.txt。",
                         ),
                     ],
-                    theme::ORANGE,
+                    p.orange,
                     t,
                 );
                 return;
@@ -1468,16 +1779,16 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 .map(|(index, row)| {
                     let selection = index == app.pack_sel;
                     let bg = if selection {
-                        theme::mix(theme::SURFACE, theme::ORANGE, 0.16)
+                        theme::mix(p.surface, p.orange, 0.16)
                     } else {
-                        theme::SURFACE
+                        p.surface
                     };
                     let (status, color) = if !row.valid {
-                        ("✕", theme::RED)
+                        ("✕", p.red)
                     } else if row.enabled {
-                        ("●", theme::GREEN)
+                        ("●", p.green)
                     } else {
-                        ("○", theme::TEXT_FAINT)
+                        ("○", p.text_faint)
                     };
                     let right = format!("{:>9}", short_bytes(row.size));
                     let width = inner.width.saturating_sub(14) as usize;
@@ -1490,11 +1801,7 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                                 width = width
                             ),
                             Style::default()
-                                .fg(if selection {
-                                    theme::TEXT
-                                } else {
-                                    theme::TEXT_DIM
-                                })
+                                .fg(if selection { p.text } else { p.text_dim })
                                 .bg(bg)
                                 .add_modifier(if selection {
                                     Modifier::BOLD
@@ -1505,11 +1812,7 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                         Span::styled(
                             right,
                             Style::default()
-                                .fg(if selection {
-                                    theme::ORANGE
-                                } else {
-                                    theme::TEXT_FAINT
-                                })
+                                .fg(if selection { p.orange } else { p.text_faint })
                                 .bg(bg),
                         ),
                     ]);
@@ -1518,12 +1821,11 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 .collect();
             render_content_rows(
                 frame,
-                app,
                 inner,
                 items,
                 app.resourcepacks.len(),
                 app.pack_sel,
-                theme::ORANGE,
+                p.orange,
             );
         }
         ContentKind::Shaders => {
@@ -1543,7 +1845,7 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                             "启用状态会写入 options.txt 的 shaderPack。",
                         ),
                     ],
-                    theme::ORANGE,
+                    p.orange,
                     t,
                 );
                 return;
@@ -1555,14 +1857,14 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 .map(|(index, row)| {
                     let selection = index == app.shader_sel;
                     let bg = if selection {
-                        theme::mix(theme::SURFACE, theme::ORANGE, 0.16)
+                        theme::mix(p.surface, p.orange, 0.16)
                     } else {
-                        theme::SURFACE
+                        p.surface
                     };
                     let (status, color) = if row.enabled {
-                        ("●", theme::GREEN)
+                        ("●", p.green)
                     } else {
-                        ("○", theme::TEXT_FAINT)
+                        ("○", p.text_faint)
                     };
                     let label = row.title.as_deref().unwrap_or(&row.file);
                     let right = format!("{:>9}", short_bytes(row.size));
@@ -1576,11 +1878,7 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                                 width = width
                             ),
                             Style::default()
-                                .fg(if selection {
-                                    theme::TEXT
-                                } else {
-                                    theme::TEXT_DIM
-                                })
+                                .fg(if selection { p.text } else { p.text_dim })
                                 .bg(bg)
                                 .add_modifier(if selection {
                                     Modifier::BOLD
@@ -1591,11 +1889,7 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                         Span::styled(
                             right,
                             Style::default()
-                                .fg(if selection {
-                                    theme::ORANGE
-                                } else {
-                                    theme::TEXT_FAINT
-                                })
+                                .fg(if selection { p.orange } else { p.text_faint })
                                 .bg(bg),
                         ),
                     ]);
@@ -1604,12 +1898,11 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 .collect();
             render_content_rows(
                 frame,
-                app,
                 inner,
                 items,
                 app.shaders.len(),
                 app.shader_sel,
-                theme::ORANGE,
+                p.orange,
             );
         }
     }
@@ -1617,17 +1910,17 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
 
 fn render_content_rows(
     frame: &mut Frame,
-    _app: &mut App,
     inner: Rect,
     items: Vec<ListItem>,
     len: usize,
     selected: usize,
     color: Color,
 ) {
+    let p = theme::palette();
     let list = List::new(items)
         .highlight_symbol("▌")
-        .highlight_style(Style::default().bg(theme::mix(theme::SURFACE, color, 0.16)))
-        .style(Style::default().bg(theme::SURFACE));
+        .highlight_style(Style::default().bg(theme::mix(p.surface, color, 0.16)))
+        .style(Style::default().bg(p.surface));
     let visible = inner.height as usize;
     let offset = window_offset(selected, len, visible);
     let mut state = ListState::default()
@@ -1649,13 +1942,14 @@ fn render_content_rows(
 }
 
 fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let block = panel(
         lang.pick("CONTENT DETAIL", "内容详情"),
-        theme::ORANGE,
+        p.orange,
         true,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1671,7 +1965,7 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                         "Back up or delete the selected world here.",
                         "在这里备份或删除所选存档。",
                     )],
-                    theme::ORANGE,
+                    p.orange,
                     t,
                 );
                 return;
@@ -1704,38 +1998,38 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     Span::styled(
                         theme::truncate_chars(&save.name, inner.width.saturating_sub(2) as usize),
                         Style::default()
-                            .fg(theme::mix(theme::ORANGE, theme::TEXT, 0.2))
-                            .bg(theme::SURFACE)
+                            .fg(theme::mix(p.orange, p.text, 0.2))
+                            .bg(p.surface)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled("  ", Style::default().bg(theme::SURFACE)),
+                    Span::styled("  ", Style::default().bg(p.surface)),
                     if save.hardcore {
-                        badge(lang.pick("HARDCORE", "极限"), theme::RED, theme::SURFACE)
+                        badge(lang.pick("HARDCORE", "极限"), p.red, p.surface)
                     } else {
-                        Span::styled("", Style::default().bg(theme::SURFACE))
+                        Span::styled("", Style::default().bg(p.surface))
                     },
                 ]),
                 Line::from(""),
                 kv(
                     lang.pick("Folder", "文件夹"),
                     save.folder.clone(),
-                    theme::TEXT_DIM,
+                    p.text_dim,
                 ),
-                kv(lang.pick("Version", "版本"), version, theme::CYAN),
+                kv(lang.pick("Version", "版本"), version, p.cyan),
                 kv(
                     lang.pick("Game mode", "游戏模式"),
                     mode.to_string(),
-                    theme::PURPLE,
+                    p.purple,
                 ),
                 kv(
                     lang.pick("Size", "大小"),
                     theme::format_bytes(save.size),
-                    theme::GOLD,
+                    p.gold,
                 ),
                 kv(
                     lang.pick("Modified", "修改时间"),
                     age_label(lang, age),
-                    theme::TEXT_DIM,
+                    p.text_dim,
                 ),
                 kv(
                     lang.pick("Icon", "图标"),
@@ -1744,7 +2038,7 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     } else {
                         lang.pick("missing", "无").to_string()
                     },
-                    theme::TEXT_FAINT,
+                    p.text_faint,
                 ),
                 kv(
                     lang.pick("Path", "路径"),
@@ -1752,35 +2046,23 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                         &path.display().to_string(),
                         inner.width.saturating_sub(14) as usize,
                     ),
-                    theme::TEXT_FAINT,
+                    p.text_faint,
                 ),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled("◈ ", Style::default().fg(theme::ORANGE).bg(theme::SURFACE)),
-                    Span::styled(
-                        lang.pick(
-                            "Backups include region files, level.dat and icons.",
-                            "备份包含区域文件、level.dat 和图标。",
-                        ),
-                        Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
-                    ),
-                ]),
                 Line::from(""),
             ];
             push_content_hints(
                 &mut lines,
-                lang,
                 &[
-                    ("b", lang.pick(" backup world", " 备份存档"), theme::GREEN),
-                    ("i", lang.pick(" import world", " 导入存档"), theme::CYAN),
-                    ("x", lang.pick(" delete world", " 删除存档"), theme::RED),
-                    ("o", lang.pick(" open folder", " 打开目录"), theme::TEXT_DIM),
+                    ("b", lang.pick(" backup world", " 备份存档"), p.green),
+                    ("i", lang.pick(" import world", " 导入存档"), p.cyan),
+                    ("x", lang.pick(" delete world", " 删除存档"), p.red),
+                    ("o", lang.pick(" open folder", " 打开目录"), p.text_dim),
                 ],
             );
             frame.render_widget(
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: true })
-                    .style(Style::default().bg(theme::SURFACE)),
+                    .style(Style::default().bg(p.surface)),
                 inner,
             );
         }
@@ -1795,17 +2077,17 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                         "Toggle, import or delete packs here.",
                         "在这里启停、导入或删除资源包。",
                     )],
-                    theme::ORANGE,
+                    p.orange,
                     t,
                 );
                 return;
             };
             let state = if !pack.valid {
-                badge(lang.pick("INVALID", "无效"), theme::RED, theme::SURFACE)
+                badge(lang.pick("INVALID", "无效"), p.red, p.surface)
             } else if pack.enabled {
-                badge(lang.pick("ENABLED", "已启用"), theme::GREEN, theme::SURFACE)
+                badge(lang.pick("ENABLED", "已启用"), p.green, p.surface)
             } else {
-                badge(lang.pick("DISABLED", "已禁用"), theme::GOLD, theme::SURFACE)
+                badge(lang.pick("DISABLED", "已禁用"), p.gold, p.surface)
             };
             let format = pack
                 .pack_format
@@ -1828,15 +2110,15 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     Span::styled(
                         theme::truncate_chars(&pack.file, inner.width.saturating_sub(2) as usize),
                         Style::default()
-                            .fg(theme::mix(theme::ORANGE, theme::TEXT, 0.2))
-                            .bg(theme::SURFACE)
+                            .fg(theme::mix(p.orange, p.text, 0.2))
+                            .bg(p.surface)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled("  ", Style::default().bg(theme::SURFACE)),
+                    Span::styled("  ", Style::default().bg(p.surface)),
                     state,
                 ]),
                 Line::from(""),
-                kv(lang.pick("Format", "格式"), format, theme::CYAN),
+                kv(lang.pick("Format", "格式"), format, p.cyan),
                 kv(
                     lang.pick("Type", "类型"),
                     if pack.is_dir {
@@ -1844,12 +2126,12 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     } else {
                         "zip".to_string()
                     },
-                    theme::PURPLE,
+                    p.purple,
                 ),
                 kv(
                     lang.pick("Size", "大小"),
                     theme::format_bytes(pack.size),
-                    theme::GOLD,
+                    p.gold,
                 ),
                 kv(
                     lang.pick("Compatible", "兼容"),
@@ -1858,11 +2140,7 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     } else {
                         lang.pick("yes", "是").to_string()
                     },
-                    if pack.incompatible {
-                        theme::RED
-                    } else {
-                        theme::GREEN
-                    },
+                    if pack.incompatible { p.red } else { p.green },
                 ),
                 kv(
                     lang.pick("Path", "路径"),
@@ -1870,7 +2148,7 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                         &path.display().to_string(),
                         inner.width.saturating_sub(14) as usize,
                     ),
-                    theme::TEXT_FAINT,
+                    p.text_faint,
                 ),
                 Line::from(""),
             ];
@@ -1880,35 +2158,23 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                         &pack.description,
                         inner.width.saturating_sub(2) as usize,
                     ),
-                    Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                    Style::default().fg(p.text_dim).bg(p.surface),
                 )]));
                 lines.push(Line::from(""));
             }
-            lines.push(Line::from(vec![
-                Span::styled("◈ ", Style::default().fg(theme::ORANGE).bg(theme::SURFACE)),
-                Span::styled(
-                    lang.pick(
-                        "Enabling edits options.txt; packs load on the next launch.",
-                        "启用状态写入 options.txt，下次启动生效。",
-                    ),
-                    Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
-                ),
-            ]));
-            lines.push(Line::from(""));
             push_content_hints(
                 &mut lines,
-                lang,
                 &[
-                    ("space", lang.pick(" toggle", " 启停"), theme::GREEN),
-                    ("i", lang.pick(" import pack", " 导入资源包"), theme::CYAN),
-                    ("x", lang.pick(" delete pack", " 删除资源包"), theme::RED),
-                    ("o", lang.pick(" open folder", " 打开目录"), theme::TEXT_DIM),
+                    ("space", lang.pick(" toggle", " 启停"), p.green),
+                    ("d", lang.pick(" browse packs", " 浏览资源包"), p.cyan),
+                    ("i", lang.pick(" import pack", " 导入资源包"), p.cyan),
+                    ("x", lang.pick(" delete pack", " 删除资源包"), p.red),
                 ],
             );
             frame.render_widget(
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: true })
-                    .style(Style::default().bg(theme::SURFACE)),
+                    .style(Style::default().bg(p.surface)),
                 inner,
             );
         }
@@ -1923,15 +2189,15 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                         "Toggle, browse or delete shader packs here.",
                         "在这里启停、浏览或删除光影包。",
                     )],
-                    theme::ORANGE,
+                    p.orange,
                     t,
                 );
                 return;
             };
             let state = if shader.enabled {
-                badge(lang.pick("ENABLED", "已启用"), theme::GREEN, theme::SURFACE)
+                badge(lang.pick("ENABLED", "已启用"), p.green, p.surface)
             } else {
-                badge(lang.pick("DISABLED", "已禁用"), theme::GOLD, theme::SURFACE)
+                badge(lang.pick("DISABLED", "已禁用"), p.gold, p.surface)
             };
             let support = shader.support;
             let support_text = support
@@ -1952,20 +2218,20 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     Span::styled(
                         theme::truncate_chars(title, inner.width.saturating_sub(2) as usize),
                         Style::default()
-                            .fg(theme::mix(theme::ORANGE, theme::TEXT, 0.2))
-                            .bg(theme::SURFACE)
+                            .fg(theme::mix(p.orange, p.text, 0.2))
+                            .bg(p.surface)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled("  ", Style::default().bg(theme::SURFACE)),
+                    Span::styled("  ", Style::default().bg(p.surface)),
                     state,
                 ]),
                 Line::from(""),
                 kv(
                     lang.pick("File", "文件"),
                     theme::one_line(&shader.file, 200),
-                    theme::TEXT_DIM,
+                    p.text_dim,
                 ),
-                kv(lang.pick("Loaders", "加载器"), support_text, theme::PURPLE),
+                kv(lang.pick("Loaders", "加载器"), support_text, p.purple),
                 kv(
                     lang.pick("Type", "类型"),
                     if shader.is_dir {
@@ -1973,12 +2239,12 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     } else {
                         "zip".to_string()
                     },
-                    theme::PURPLE,
+                    p.purple,
                 ),
                 kv(
                     lang.pick("Size", "大小"),
                     theme::format_bytes(shader.size),
-                    theme::GOLD,
+                    p.gold,
                 ),
                 kv(
                     lang.pick("Path", "路径"),
@@ -1986,7 +2252,7 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                         &path.display().to_string(),
                         inner.width.saturating_sub(14) as usize,
                     ),
-                    theme::TEXT_FAINT,
+                    p.text_faint,
                 ),
                 Line::from(""),
             ];
@@ -1997,7 +2263,7 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                             "Iris is not installed; install it from Mods browse (iris).",
                             "尚未安装 Iris；可在模组浏览中搜索 iris 安装。",
                         ),
-                        Style::default().fg(theme::GOLD).bg(theme::SURFACE),
+                        Style::default().fg(p.gold).bg(p.surface),
                     )]));
                 }
                 if support.optifine && !loaders.optifine && !support.iris {
@@ -2006,56 +2272,38 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                             "OptiFine is required; install it manually from optifine.net.",
                             "需要 OptiFine；请从 optifine.net 手动安装。",
                         ),
-                        Style::default().fg(theme::GOLD).bg(theme::SURFACE),
+                        Style::default().fg(p.gold).bg(p.surface),
                     )]));
                 }
                 lines.push(Line::from(""));
             }
-            lines.push(Line::from(vec![
-                Span::styled("◈ ", Style::default().fg(theme::ORANGE).bg(theme::SURFACE)),
-                Span::styled(
-                    lang.pick(
-                        "Enabling writes shaderPack to options.txt (and optionsof.txt for OptiFine).",
-                        "启用状态写入 options.txt 的 shaderPack（OptiFine 还会写入 optionsof.txt）。",
-                    ),
-                    Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
-                ),
-            ]));
-            lines.push(Line::from(""));
             push_content_hints(
                 &mut lines,
-                lang,
                 &[
-                    ("space", lang.pick(" toggle", " 启停"), theme::GREEN),
-                    ("d", lang.pick(" browse shaders", " 浏览光影"), theme::CYAN),
-                    ("i", lang.pick(" import shader", " 导入光影"), theme::CYAN),
-                    ("x", lang.pick(" delete shader", " 删除光影"), theme::RED),
-                    ("o", lang.pick(" open folder", " 打开目录"), theme::TEXT_DIM),
+                    ("space", lang.pick(" toggle", " 启停"), p.green),
+                    ("d", lang.pick(" browse shaders", " 浏览光影"), p.cyan),
+                    ("i", lang.pick(" import shader", " 导入光影"), p.cyan),
+                    ("x", lang.pick(" delete shader", " 删除光影"), p.red),
                 ],
             );
             frame.render_widget(
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: true })
-                    .style(Style::default().bg(theme::SURFACE)),
+                    .style(Style::default().bg(p.surface)),
                 inner,
             );
         }
     }
 }
 
-fn push_content_hints(lines: &mut Vec<Line<'static>>, _lang: Lang, hints: &[(&str, &str, Color)]) {
+fn push_content_hints(lines: &mut Vec<Line<'static>>, hints: &[(&str, &str, Color)]) {
+    let p = theme::palette();
     for (key, text, color) in hints {
         lines.push(Line::from(vec![
-            Span::styled(
-                format!(" [{key}] "),
-                Style::default()
-                    .fg(theme::BG)
-                    .bg(*color)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            solid_badge(*key, *color),
             Span::styled(
                 (*text).to_string(),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                Style::default().fg(p.text_dim).bg(p.surface),
             ),
         ]));
     }
@@ -2077,13 +2325,14 @@ fn accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
 }
 
 fn list_accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let block = panel(
         format!("{} · {}", lang.pick("ACCOUNTS", "账号"), app.accounts.len()),
-        theme::GOLD,
+        p.gold,
         true,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -2097,7 +2346,7 @@ fn list_accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 lang.pick("Press a to add an offline profile.", "按 a 添加离线档案。"),
                 lang.pick("Press m for Microsoft login.", "按 m 使用 Microsoft 登录。"),
             ],
-            theme::GOLD,
+            p.gold,
             t,
         );
         return;
@@ -2109,26 +2358,22 @@ fn list_accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .map(|(index, row)| {
             let selection = index == app.account_sel;
             let bg = if selection {
-                theme::mix(theme::SURFACE, theme::GOLD, 0.14)
+                theme::mix(p.surface, p.gold, 0.15)
             } else {
-                theme::SURFACE
+                p.surface
             };
             let max = inner.width.saturating_sub(18) as usize;
             let line = Line::from(vec![
                 Span::styled(
                     if row.default { " ● " } else { " ○ " },
                     Style::default()
-                        .fg(if row.default {
-                            theme::GREEN
-                        } else {
-                            theme::TEXT_FAINT
-                        })
+                        .fg(if row.default { p.green } else { p.text_faint })
                         .bg(bg),
                 ),
                 Span::styled(
                     theme::pad_width(&theme::truncate_chars(&row.username, max), max),
                     Style::default()
-                        .fg(theme::TEXT)
+                        .fg(p.text)
                         .bg(bg)
                         .add_modifier(if selection {
                             Modifier::BOLD
@@ -2142,11 +2387,7 @@ fn list_accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                         theme::pad_width(account_kind_label(lang, &row.kind), 5)
                     ),
                     Style::default()
-                        .fg(if selection {
-                            theme::GOLD
-                        } else {
-                            theme::TEXT_FAINT
-                        })
+                        .fg(if selection { p.gold } else { p.text_faint })
                         .bg(bg),
                 ),
             ]);
@@ -2155,8 +2396,8 @@ fn list_accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .collect();
     let list = List::new(items)
         .highlight_symbol("▌")
-        .highlight_style(Style::default().bg(theme::mix(theme::SURFACE, theme::GOLD, 0.14)))
-        .style(Style::default().bg(theme::SURFACE));
+        .highlight_style(Style::default().bg(theme::mix(p.surface, p.gold, 0.15)))
+        .style(Style::default().bg(p.surface));
     let visible = inner.height as usize;
     let offset = window_offset(app.account_sel, app.accounts.len(), visible);
     let mut state = ListState::default()
@@ -2178,13 +2419,14 @@ fn list_accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
 }
 
 fn account_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let block = panel(
         lang.pick("ACCOUNT DETAIL", "账号详情"),
-        theme::GOLD,
+        p.gold,
         true,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -2198,7 +2440,7 @@ fn account_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 "Set a default, add an offline name, or sign in.",
                 "设为默认、添加离线名称或登录。",
             )],
-            theme::GOLD,
+            p.gold,
             t,
         );
         return;
@@ -2209,29 +2451,25 @@ fn account_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             Span::styled(
                 row.username.clone(),
                 Style::default()
-                    .fg(theme::mix(theme::GOLD, theme::TEXT, 0.2))
-                    .bg(theme::SURFACE)
+                    .fg(theme::mix(p.gold, p.text, 0.2))
+                    .bg(p.surface)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  ", Style::default().bg(theme::SURFACE)),
+            Span::styled("  ", Style::default().bg(p.surface)),
             badge(
                 account_kind_label(lang, &row.kind),
-                if row.kind == "msa" {
-                    theme::CYAN
-                } else {
-                    theme::GREEN
-                },
-                theme::SURFACE,
+                if row.kind == "msa" { p.cyan } else { p.green },
+                p.surface,
             ),
-            Span::styled(" ", Style::default().bg(theme::SURFACE)),
+            Span::styled(" ", Style::default().bg(p.surface)),
             if row.default {
-                badge(lang.pick("DEFAULT", "默认"), theme::GOLD, theme::SURFACE)
+                badge(lang.pick("DEFAULT", "默认"), p.gold, p.surface)
             } else {
-                Span::styled("", Style::default().bg(theme::SURFACE))
+                Span::styled("", Style::default().bg(p.surface))
             },
         ]),
         Line::from(""),
-        kv("UUID", short_uuid(&row.uuid), theme::TEXT_FAINT),
+        kv("UUID", short_uuid(&row.uuid), p.text_faint),
         kv(
             lang.pick("Session", "会话"),
             if expiry.is_empty() {
@@ -2240,27 +2478,27 @@ fn account_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 expiry
             },
             if row.expires_at.is_some_and(|value| value < now_f64()) {
-                theme::RED
+                p.red
             } else {
-                theme::GREEN
+                p.green
             },
         ),
         kv(
             lang.pick("Account slot", "账号标识"),
             theme::one_line(&row.key, 64),
-            theme::TEXT_DIM,
+            p.text_dim,
         ),
         Line::from(""),
     ];
     if row.kind == "msa" {
         lines.push(Line::from(vec![
-            Span::styled("◆ ", Style::default().fg(theme::CYAN).bg(theme::SURFACE)),
+            Span::styled("◆ ", Style::default().fg(p.cyan).bg(p.surface)),
             Span::styled(
                 lang.pick(
                     "Microsoft access and refresh tokens live in the OS keychain.",
                     "Microsoft 访问/刷新令牌保存在操作系统钥匙串中。",
                 ),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                Style::default().fg(p.text_dim).bg(p.surface),
             ),
         ]));
         lines.push(Line::from(vec![Span::styled(
@@ -2268,77 +2506,711 @@ fn account_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 "   If no keychain is available, an opt-in encrypted local store is used.",
                 "   若钥匙串不可用，将使用经确认后启用的本地加密存储。",
             ),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            Style::default().fg(p.text_faint).bg(p.surface),
         )]));
     } else {
         lines.push(Line::from(vec![
-            Span::styled("◆ ", Style::default().fg(theme::GREEN).bg(theme::SURFACE)),
+            Span::styled("◆ ", Style::default().fg(p.green).bg(p.surface)),
             Span::styled(
                 lang.pick(
                     "Offline accounts cannot join servers that require authentication.",
                     "离线账号无法加入要求正版认证的服务器。",
                 ),
-                Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                Style::default().fg(p.text_dim).bg(p.surface),
             ),
         ]));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
+        solid_badge("d", p.gold),
         Span::styled(
-            " [d] ",
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::GOLD)
-                .add_modifier(Modifier::BOLD),
+            lang.pick(" default  ", " 设为默认  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
         ),
+        solid_badge("a", p.green),
         Span::styled(
-            lang.pick(" set as default", " 设为默认"),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+            lang.pick(" offline  ", " 离线账号  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
         ),
-    ]));
-    lines.push(Line::from(vec![
+        solid_badge("m", p.cyan),
         Span::styled(
-            " [a] ",
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::GREEN)
-                .add_modifier(Modifier::BOLD),
+            lang.pick(" MS login  ", " 微软登录  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
         ),
+        solid_badge("x", p.red),
         Span::styled(
-            lang.pick(" add offline account", " 添加离线账号"),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled(
-            " [m] ",
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::CYAN)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            lang.pick(" Microsoft login", " Microsoft 登录"),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled(
-            " [x] ",
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::RED)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            lang.pick(" log out all accounts", " 登出所有账号"),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+            lang.pick(" logout", " 登出"),
+            Style::default().fg(p.text_dim).bg(p.surface),
         ),
     ]));
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: true })
-            .style(Style::default().bg(theme::SURFACE)),
+            .style(Style::default().bg(p.surface)),
+        inner,
+    );
+}
+
+// ── tools & maintenance (screen 9) ───────────────────────────────
+
+fn tools(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(38),
+            Constraint::Length(1),
+            Constraint::Percentage(61),
+        ])
+        .split(area);
+    tools_list(frame, app, columns[0], t);
+    tools_detail(frame, app, columns[2], t);
+}
+
+fn tools_list(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
+    let lang = app.lang();
+    let block = panel(
+        lang.pick("TOOLS & MAINTENANCE", "工具与维护"),
+        p.gold,
+        true,
+        t,
+        p.surface,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+
+    let entries: [(&str, &str, &str, Color); TOOLS_COUNT] = [
+        (
+            "✦",
+            lang.pick("Environment Doctor", "环境健康诊断"),
+            "d",
+            p.green,
+        ),
+        (
+            "»",
+            lang.pick("Mirror Speedtest", "下载镜像测速"),
+            "t",
+            p.cyan,
+        ),
+        (
+            "⟳",
+            lang.pick("Quick File Repair", "快速修复缺失文件"),
+            "r",
+            p.blue,
+        ),
+        (
+            "◈",
+            lang.pick("Deep SHA-1 Repair", "深度 SHA-1 校验修复"),
+            "R",
+            p.purple,
+        ),
+        (
+            "▤",
+            lang.pick("Prune Unused Cache", "扫描并清理冗余缓存"),
+            "p",
+            p.orange,
+        ),
+        (
+            "!",
+            lang.pick("Crash Report Analyzer", "崩溃日志智能诊断"),
+            "c",
+            p.red,
+        ),
+        (
+            "◆",
+            lang.pick("Install Java 21 (MC 1.20.5+)", "安装 Java 21 (1.20.5+)"),
+            "",
+            p.gold,
+        ),
+        (
+            "◇",
+            lang.pick(
+                "Install Java 17 (MC 1.18–1.20.4)",
+                "安装 Java 17 (1.18–1.20.4)",
+            ),
+            "",
+            p.gold,
+        ),
+    ];
+
+    let items: Vec<ListItem> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, (icon, label, key, color))| {
+            let selected = index == app.tools_cursor;
+            let bg = if selected {
+                theme::mix(p.surface, p.gold, 0.16)
+            } else {
+                p.surface
+            };
+            let key_len = if key.is_empty() { 0 } else { key.len() + 3 };
+            let width = inner.width.saturating_sub(6 + key_len as u16) as usize;
+            let mut spans = vec![
+                Span::styled(
+                    format!(" {icon} "),
+                    Style::default()
+                        .fg(if selected { *color } else { p.text_faint })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    theme::pad_width(&theme::truncate_chars(label, width), width),
+                    Style::default()
+                        .fg(if selected { p.text } else { p.text_dim })
+                        .bg(bg)
+                        .add_modifier(if selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+            ];
+            if !key.is_empty() {
+                spans.push(Span::styled(
+                    format!(" {key} "),
+                    Style::default().fg(p.text_dim).bg(p.surface_hi),
+                ));
+            }
+            ListItem::new(Line::from(spans)).style(Style::default().bg(bg))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .highlight_symbol("▌")
+        .highlight_style(Style::default().bg(theme::mix(p.surface, p.gold, 0.16)))
+        .style(Style::default().bg(p.surface));
+    let visible = inner.height as usize;
+    let offset = window_offset(app.tools_cursor, TOOLS_COUNT, visible);
+    let mut state = ListState::default()
+        .with_offset(offset)
+        .with_selected(Some(app.tools_cursor));
+    frame.render_stateful_widget(list, inner, &mut state);
+    let count = visible.min(TOOLS_COUNT.saturating_sub(offset));
+    for slot in 0..count {
+        register_mouse(
+            Rect {
+                x: inner.x,
+                y: inner.y + slot as u16,
+                width: inner.width,
+                height: 1,
+            },
+            MouseAction::ToolsRow(offset + slot),
+        );
+    }
+}
+
+fn tools_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
+    let lang = app.lang();
+    let title = match app.tools_cursor {
+        0 => lang.pick("DOCTOR · ENVIRONMENT DIAGNOSTICS", "环境诊断 · DOCTOR"),
+        1 => lang.pick("SPEEDTEST · MIRROR BENCHMARK", "镜像测速 · SPEEDTEST"),
+        2 => lang.pick("REPAIR · QUICK INTEGRITY CHECK", "快速修复 · QUICK REPAIR"),
+        3 => lang.pick("REPAIR · DEEP SHA-1 VERIFICATION", "深度修复 · DEEP SHA-1"),
+        4 => lang.pick("PRUNE · UNUSED CACHE SCANNER", "缓存清理 · PRUNE"),
+        5 => lang.pick("DIAGNOSE · CRASH REPORT ANALYZER", "崩溃分析 · DIAGNOSE"),
+        6 => lang.pick("RUNTIME · INSTALL JAVA 21", "运行时 · 安装 Java 21"),
+        _ => lang.pick("RUNTIME · INSTALL JAVA 17", "运行时 · 安装 Java 17"),
+    };
+    let block = panel(title, p.gold, true, t, p.surface);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 3 || inner.width < 16 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match app.tools_cursor {
+        0 => {
+            if app.doctor_loading {
+                lines.push(Line::from(vec![Span::styled(
+                    format!(
+                        " {} {}",
+                        theme::spinner(app.frame),
+                        lang.pick(
+                            "Inspecting platform, memory, Java, accounts and network…",
+                            "正在检查平台、内存、Java、账号与网络…"
+                        )
+                    ),
+                    Style::default().fg(p.gold).bg(p.surface),
+                )]));
+            } else if let Some(report) = app.doctor_report.as_ref() {
+                let fails = report.failures();
+                let warns = report.warnings();
+                lines.push(Line::from(vec![
+                    badge(
+                        if fails == 0 && warns == 0 {
+                            lang.pick("ALL CLEAR", "全部正常").to_string()
+                        } else if lang == Lang::Chinese {
+                            format!("{fails} 错误 · {warns} 警告")
+                        } else {
+                            format!("{fails} fail · {warns} warn")
+                        },
+                        if fails > 0 {
+                            p.red
+                        } else if warns > 0 {
+                            p.gold
+                        } else {
+                            p.green
+                        },
+                        p.surface,
+                    ),
+                    Span::styled(
+                        lang.pick("   press Enter or d to re-run", "   按回车或 d 重新检测"),
+                        Style::default().fg(p.text_faint).bg(p.surface),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+                for check in &report.checks {
+                    let (st_color, st_icon) = match check.status {
+                        crate::maintenance::Status::Ok => (p.green, "✓"),
+                        crate::maintenance::Status::Warn => (p.gold, "!"),
+                        crate::maintenance::Status::Fail => (p.red, "✕"),
+                        crate::maintenance::Status::Skip => (p.text_faint, "·"),
+                    };
+                    let detail_budget = inner.width.saturating_sub(24) as usize;
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!(" {st_icon} "),
+                            Style::default()
+                                .fg(st_color)
+                                .bg(p.surface)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            theme::pad_width(&check.name, 19),
+                            Style::default().fg(p.text).bg(p.surface),
+                        ),
+                        Span::styled(
+                            theme::truncate_chars(&check.detail, detail_budget),
+                            Style::default().fg(p.text_dim).bg(p.surface),
+                        ),
+                    ]));
+                    if let Some(hint) = check.hint.as_deref() {
+                        lines.push(Line::from(vec![Span::styled(
+                            format!(
+                                "     → {}",
+                                theme::truncate_chars(hint, inner.width.saturating_sub(8) as usize)
+                            ),
+                            Style::default().fg(p.text_faint).bg(p.surface),
+                        )]));
+                    }
+                }
+            } else {
+                lines.push(Line::from(vec![Span::styled(
+                    lang.pick(
+                        "Inspects platform, physical RAM, game directory write access, Java runtimes, installed instances, and network reachability.",
+                        "检查系统平台、物理内存、游戏目录可写性、Java 运行时、已安装实例与网络连通性。",
+                    ),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                )]));
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    solid_badge("enter / d", p.green),
+                    Span::styled(
+                        lang.pick(" Run Environment Doctor now", " 立即运行环境诊断"),
+                        Style::default().fg(p.text).bg(p.surface),
+                    ),
+                ]));
+                register_mouse(inner, MouseAction::ToolsRun);
+            }
+        }
+        1 => {
+            if app.speedtest_loading {
+                lines.push(Line::from(vec![Span::styled(
+                    format!(
+                        " {} {}",
+                        theme::spinner(app.frame),
+                        lang.pick(
+                            "Probing Mojang Official and BMCLAPI concurrently…",
+                            "正在并发测速 Mojang 官方源与 BMCLAPI 镜像…"
+                        )
+                    ),
+                    Style::default().fg(p.cyan).bg(p.surface),
+                )]));
+            } else if !app.speedtest_results.is_empty() {
+                let rec = app.speedtest_recommended.as_deref().unwrap_or("auto");
+                lines.push(Line::from(vec![
+                    badge(
+                        if lang == Lang::Chinese {
+                            format!("推荐：{rec}")
+                        } else {
+                            format!("RECOMMENDED: {rec}")
+                        },
+                        p.green,
+                        p.surface,
+                    ),
+                    Span::styled("  ", Style::default().bg(p.surface)),
+                    solid_badge("a", p.cyan),
+                    Span::styled(
+                        lang.pick(" apply recommended  ", " 应用推荐源  "),
+                        Style::default().fg(p.text_dim).bg(p.surface),
+                    ),
+                    solid_badge("t", p.gold),
+                    Span::styled(
+                        lang.pick(" re-test", " 重新测速"),
+                        Style::default().fg(p.text_dim).bg(p.surface),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+                let max_bps = app
+                    .speedtest_results
+                    .iter()
+                    .map(|r| r.speed_bps)
+                    .fold(1.0f64, f64::max);
+                for result in &app.speedtest_results {
+                    let ok = result.error.is_none() && result.latency_ms.is_some();
+                    let color = if ok { p.cyan } else { p.red };
+                    let status = if ok {
+                        format!(
+                            "{:>4} ms  ·  {}",
+                            result.latency_ms.unwrap_or(0),
+                            theme::format_speed(result.speed_bps)
+                        )
+                    } else {
+                        result
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| lang.pick("unreachable", "不可达").into())
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!(" {} ", if ok { "●" } else { "✕" }),
+                            Style::default().fg(color).bg(p.surface),
+                        ),
+                        Span::styled(
+                            theme::pad_width(&result.name, 18),
+                            Style::default()
+                                .fg(p.text)
+                                .bg(p.surface)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(status, Style::default().fg(color).bg(p.surface)),
+                    ]));
+                    if ok {
+                        let ratio = (result.speed_bps / max_bps).clamp(0.05, 1.0);
+                        let mut bar = vec![Span::styled("    ", Style::default().bg(p.surface))];
+                        bar.extend(meter_spans(
+                            ratio,
+                            inner.width.saturating_sub(10).min(36) as usize,
+                            color,
+                            p.surface,
+                        ));
+                        lines.push(Line::from(bar));
+                    }
+                    lines.push(Line::from(""));
+                }
+                let health = crate::http::source_health_snapshot();
+                if health.official_ok + health.official_err + health.bmcl_ok + health.bmcl_err > 0 {
+                    lines.push(Line::from(vec![Span::styled(
+                        format!(
+                            " {}  Official: {} ok / {} err ({}){}  ·  BMCL: {} ok / {} err ({}){}",
+                            lang.pick("Session telemetry:", "本次会话镜像健康："),
+                            health.official_ok,
+                            health.official_err,
+                            theme::format_speed(health.official_bps),
+                            if health.official_cooling {
+                                " [cooldown]"
+                            } else {
+                                ""
+                            },
+                            health.bmcl_ok,
+                            health.bmcl_err,
+                            theme::format_speed(health.bmcl_bps),
+                            if health.bmcl_cooling {
+                                " [cooldown]"
+                            } else {
+                                ""
+                            },
+                        ),
+                        Style::default().fg(p.text_faint).bg(p.surface),
+                    )]));
+                }
+                register_mouse(
+                    Rect {
+                        x: inner.x,
+                        y: inner.y,
+                        width: inner.width,
+                        height: 2,
+                    },
+                    MouseAction::ToolsApplyMirror,
+                );
+            } else {
+                lines.push(Line::from(vec![Span::styled(
+                    lang.pick(
+                        "Concurrently benchmarks Mojang Official vs BMCLAPI mirror latency and throughput, then recommends the fastest source for your network.",
+                        "并发测试 Mojang 官方与 BMCLAPI 镜像的延迟与下载吞吐量，并给出最适合当前网络的推荐下载源。",
+                    ),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                )]));
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    solid_badge("enter / t", p.cyan),
+                    Span::styled(
+                        lang.pick(" Run Mirror Speedtest now", " 立即开始镜像测速"),
+                        Style::default().fg(p.text).bg(p.surface),
+                    ),
+                ]));
+                register_mouse(inner, MouseAction::ToolsRun);
+            }
+        }
+        2 | 3 => {
+            let deep = app.tools_cursor == 3;
+            lines.push(Line::from(vec![Span::styled(
+                if deep {
+                    lang.pick(
+                        "Re-computes SHA-1 checksums for every client jar, library, and asset object across all installed instances and atomically repairs any corrupted file.",
+                        "对所有已安装实例的客户端 JAR、库文件与资源对象重新计算 SHA-1 校验和，并自动原子替换损坏文件。",
+                    )
+                } else {
+                    lang.pick(
+                        "Checks all installed instances for missing client jars, libraries, or assets and downloads only what is missing.",
+                        "快速扫描所有已安装实例缺失的客户端、库与资源文件，仅补全缺失部分。",
+                    )
+                },
+                Style::default().fg(p.text_dim).bg(p.surface),
+            )]));
+            lines.push(Line::from(""));
+            lines.push(kv(
+                lang.pick("Instances", "已安装实例"),
+                format!("{}", app.versions.len()),
+                p.cyan,
+            ));
+            lines.push(kv(
+                lang.pick("Download mode", "下载引擎"),
+                format!(
+                    "{}t · {} · {}",
+                    app.settings.threads,
+                    app.settings.source,
+                    if app.settings.chunked_download {
+                        lang.pick("chunked Range ON", "分片并发加速开启")
+                    } else {
+                        lang.pick("standard", "标准单流")
+                    }
+                ),
+                p.green,
+            ));
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                solid_badge("enter", if deep { p.purple } else { p.blue }),
+                Span::styled(
+                    if deep {
+                        lang.pick(" Start Deep SHA-1 Repair", " 开始深度 SHA-1 修复")
+                    } else {
+                        lang.pick(" Start Quick Repair", " 开始快速修复")
+                    },
+                    Style::default().fg(p.text).bg(p.surface),
+                ),
+            ]));
+            register_mouse(inner, MouseAction::ToolsRun);
+        }
+        4 => {
+            if app.prune_loading {
+                lines.push(Line::from(vec![Span::styled(
+                    format!(
+                        " {} {}",
+                        theme::spinner(app.frame),
+                        lang.pick(
+                            "Scanning libraries/ and assets/objects/…",
+                            "正在扫描 libraries/ 和 assets/objects/…"
+                        )
+                    ),
+                    Style::default().fg(p.orange).bg(p.surface),
+                )]));
+            } else if let Some(plan) = app.prune_plan.as_ref() {
+                if !plan.unreadable.is_empty() {
+                    lines.push(Line::from(vec![
+                        badge(lang.pick("BLOCKED", "已阻止"), p.red, p.surface),
+                        Span::styled(
+                            lang.pick(
+                                " Some instance JSONs could not be parsed; pruning refused for safety.",
+                                " 存在无法解析的实例 JSON，为安全起见已拒绝清理。",
+                            ),
+                            Style::default().fg(p.red).bg(p.surface),
+                        ),
+                    ]));
+                } else if plan.is_empty() {
+                    lines.push(Line::from(vec![
+                        badge(lang.pick("CLEAN", "已干净"), p.green, p.surface),
+                        Span::styled(
+                            lang.pick(
+                                " No unused libraries or asset objects found.",
+                                " 未发现冗余的库或资源对象。",
+                            ),
+                            Style::default().fg(p.text_dim).bg(p.surface),
+                        ),
+                    ]));
+                } else {
+                    lines.push(kv(
+                        lang.pick("Unused libs", "冗余库文件"),
+                        format!("{}", plan.libraries.len()),
+                        p.orange,
+                    ));
+                    lines.push(kv(
+                        lang.pick("Unused assets", "冗余资源对象"),
+                        format!("{}", plan.assets.len()),
+                        p.orange,
+                    ));
+                    lines.push(kv(
+                        lang.pick("Reclaimable", "预计释放空间"),
+                        theme::format_bytes(plan.bytes),
+                        p.green,
+                    ));
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(vec![
+                        solid_badge("y / enter", p.red),
+                        Span::styled(
+                            lang.pick(" Confirm & prune unused cache", " 确认清理冗余缓存"),
+                            Style::default().fg(p.text).bg(p.surface),
+                        ),
+                    ]));
+                    register_mouse(inner, MouseAction::ToolsApplyPrune);
+                }
+            } else {
+                lines.push(Line::from(vec![Span::styled(
+                    lang.pick(
+                        "Finds cached libraries and asset objects no longer referenced by any installed version. Safe read-only preview before deletion.",
+                        "查找不再被任何已安装版本引用的库和资源对象。删除前先进行只读预览，安全可靠。",
+                    ),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                )]));
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    solid_badge("enter / p", p.orange),
+                    Span::styled(
+                        lang.pick(" Scan unused cache now", " 立即扫描可清理缓存"),
+                        Style::default().fg(p.text).bg(p.surface),
+                    ),
+                ]));
+                register_mouse(inner, MouseAction::ToolsRun);
+            }
+        }
+        5 => {
+            if let Some(diag) = app.last_diagnosis.as_ref() {
+                lines.push(kv(
+                    lang.pick("Source", "日志来源"),
+                    diag.source.clone(),
+                    p.cyan,
+                ));
+                lines.push(Line::from(""));
+                if diag.findings.is_empty() {
+                    lines.push(Line::from(vec![
+                        badge(
+                            lang.pick("NO KNOWN CRASH", "未匹配已知崩溃"),
+                            p.green,
+                            p.surface,
+                        ),
+                        Span::styled(
+                            lang.pick(
+                                " Check the Activity log for raw output.",
+                                " 可在活动日志中查看原始输出。",
+                            ),
+                            Style::default().fg(p.text_dim).bg(p.surface),
+                        ),
+                    ]));
+                } else {
+                    for finding in &diag.findings {
+                        let color = match finding.severity {
+                            crate::diagnose::Severity::Error => p.red,
+                            crate::diagnose::Severity::Warn => p.gold,
+                            crate::diagnose::Severity::Info => p.cyan,
+                        };
+                        lines.push(Line::from(vec![
+                            badge(finding.severity.label(), color, p.surface),
+                            Span::styled(" ", Style::default().bg(p.surface)),
+                            Span::styled(
+                                finding.title_localized(lang == Lang::Chinese).to_string(),
+                                Style::default()
+                                    .fg(p.text)
+                                    .bg(p.surface)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ]));
+                        if !finding.hint.is_empty() {
+                            lines.push(Line::from(vec![Span::styled(
+                                format!("  → {}", finding.hint_localized(lang == Lang::Chinese)),
+                                Style::default().fg(p.text_dim).bg(p.surface),
+                            )]));
+                        }
+                        lines.push(Line::from(""));
+                    }
+                }
+            } else {
+                lines.push(Line::from(vec![Span::styled(
+                    lang.pick(
+                        "Inspects the active instance's newest crash report or logs/latest.log for OutOfMemoryError, Java mismatch, Mixin conflicts, and GPU issues.",
+                        "分析当前活跃实例最新的崩溃报告或 logs/latest.log，自动识别 OOM、Java 版本不匹配、Mixin 冲突与显卡驱动问题。",
+                    ),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                )]));
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    solid_badge("enter / c", p.red),
+                    Span::styled(
+                        lang.pick(" Analyze active instance logs", " 立即分析当前实例崩溃日志"),
+                        Style::default().fg(p.text).bg(p.surface),
+                    ),
+                ]));
+                register_mouse(inner, MouseAction::ToolsRun);
+            }
+        }
+        6 | 7 => {
+            let major = if app.tools_cursor == 6 { 21 } else { 17 };
+            lines.push(Line::from(vec![Span::styled(
+                if major == 21 {
+                    lang.pick(
+                        "Downloads Mojang's official Java 21 runtime privately into <game_dir>/java/ using parallel batch downloads with SHA-1 verification. Required for Minecraft 1.20.5+.",
+                        "使用并行分批引擎与 SHA-1 校验，将 Mojang 官方 Java 21 私有下载至 <游戏目录>/java/。适用于 Minecraft 1.20.5 及以上。",
+                    )
+                } else {
+                    lang.pick(
+                        "Downloads Mojang's official Java 17 runtime privately into <game_dir>/java/. Required for Minecraft 1.18 – 1.20.4.",
+                        "将 Mojang 官方 Java 17 私有下载至 <游戏目录>/java/。适用于 Minecraft 1.18 – 1.20.4。",
+                    )
+                },
+                Style::default().fg(p.text_dim).bg(p.surface),
+            )]));
+            lines.push(Line::from(""));
+            lines.push(kv(
+                lang.pick("Current Java", "当前检测"),
+                match app.java_major {
+                    Some(m) => format!("Java {m}"),
+                    None => lang.pick("not found", "未检测到").into(),
+                },
+                p.green,
+            ));
+            lines.push(kv(
+                lang.pick("Install dir", "安装路径"),
+                theme::truncate_chars(
+                    &app.game_dir.join("java").display().to_string(),
+                    inner.width.saturating_sub(15) as usize,
+                ),
+                p.text_faint,
+            ));
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                solid_badge("enter", p.gold),
+                Span::styled(
+                    if lang == Lang::Chinese {
+                        format!(" 下载并安装 Java {major}")
+                    } else {
+                        format!(" Download & Install Java {major}")
+                    },
+                    Style::default().fg(p.text).bg(p.surface),
+                ),
+            ]));
+            register_mouse(inner, MouseAction::ToolsRun);
+        }
+        _ => {}
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .style(Style::default().bg(p.surface)),
         inner,
     );
 }
@@ -2346,26 +3218,25 @@ fn account_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 // ── about ─────────────────────────────────────────────────────────
 
 fn about_field(label: &str, value: &str, color: Color) -> Line<'static> {
+    let p = theme::palette();
     Line::from(vec![
         Span::styled(
             format!("  {:<10}", label),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            Style::default().fg(p.text_faint).bg(p.surface),
         ),
-        Span::styled(
-            value.to_string(),
-            Style::default().fg(color).bg(theme::SURFACE),
-        ),
+        Span::styled(value.to_string(), Style::default().fg(color).bg(p.surface)),
     ])
 }
 
 fn about(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let block = panel(
         format!("{} · Hot-RS-Launcher", lang.pick("ABOUT", "关于")),
-        theme::LIME,
+        p.lime,
         true,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -2376,13 +3247,13 @@ fn about(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let dim = |text: &str| {
         Span::styled(
             text.to_string(),
-            Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+            Style::default().fg(p.text_dim).bg(p.surface),
         )
     };
     let note = |text: &str| {
         Span::styled(
             text.to_string(),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            Style::default().fg(p.text_faint).bg(p.surface),
         )
     };
 
@@ -2392,49 +3263,43 @@ fn about(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             Span::styled(
                 "  ◆ ",
                 Style::default()
-                    .fg(theme::LIME)
-                    .bg(theme::SURFACE)
+                    .fg(p.lime)
+                    .bg(p.surface)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 "Hot-RS-Launcher",
                 Style::default()
-                    .fg(theme::TEXT)
-                    .bg(theme::SURFACE)
+                    .fg(p.text)
+                    .bg(p.surface)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("   v{}", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+                Style::default().fg(p.text_faint).bg(p.surface),
             ),
+            Span::styled("  ", Style::default().bg(p.surface)),
+            badge("CLI-ONLY", p.green, p.surface),
         ]),
         Line::from(vec![
             Span::raw("    "),
             dim(lang.pick(
-                "A Rust Minecraft launcher with Microsoft and offline accounts,",
-                "Rust 编写的 Minecraft 启动器：微软 / 离线账号、",
+                "A Rust CLI-ONLY Minecraft launcher: MSA & offline auth, Fabric/Quilt/Forge/NeoForge,",
+                "Rust 编写的纯终端 CLI-ONLY Minecraft 启动器：微软 / 离线账号、Fabric/Quilt/Forge/NeoForge、",
             )),
         ]),
         Line::from(vec![
             Span::raw("    "),
             dim(lang.pick(
-                "Fabric/Forge/NeoForge, Modrinth mods and an optional terminal frontend.",
-                "Fabric/Forge/NeoForge、Modrinth 模组与可选终端界面。",
+                "segmented Range download engine, Modrinth discovery, per-instance config & modern TUI.",
+                "分片并行下载引擎、Modrinth 生态、实例独立配置与现代化终端界面。",
             )),
         ]),
         Line::from(""),
-        about_field("AUTHOR", "Hotsteel2901", theme::TEXT),
-        about_field(
-            "GITHUB",
-            "github.com/Hotsteel2901/mc_rs_cli_launcher",
-            theme::CYAN,
-        ),
-        about_field(
-            "CODEBERG",
-            "codeberg.org/hotsteel/mc_rs_cli_launcher",
-            theme::PURPLE,
-        ),
-        about_field("LICENSE", "GPL-3.0-only", theme::GOLD),
+        about_field("AUTHOR", "Hotsteel2901", p.text),
+        about_field("GITHUB", "github.com/Hotsteel2901/mc_rs_cli_launcher", p.cyan),
+        about_field("CODEBERG", "codeberg.org/hotsteel/mc_rs_cli_launcher", p.purple),
+        about_field("LICENSE", "GPL-3.0-only", p.gold),
         Line::from(""),
         Line::from(vec![
             Span::raw("  "),
@@ -2462,7 +3327,7 @@ fn about(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     lines.retain(|line| line.width() <= inner.width as usize || line.spans.len() == 1);
     frame.render_widget(
         Paragraph::new(lines)
-            .style(Style::default().bg(theme::SURFACE))
+            .style(Style::default().bg(p.surface))
             .wrap(Wrap { trim: false }),
         inner,
     );
@@ -2478,9 +3343,9 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(54),
+            Constraint::Percentage(55),
             Constraint::Length(1),
-            Constraint::Percentage(45),
+            Constraint::Percentage(44),
         ])
         .split(area);
     settings_fields(frame, app, columns[0], t);
@@ -2488,13 +3353,14 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
 }
 
 fn settings_fields(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let block = panel(
         lang.pick("PREFERENCES", "偏好设置"),
-        theme::BLUE,
+        p.blue,
         true,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -2508,8 +3374,8 @@ fn settings_fields(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             "切换 TUI 界面语言，立即生效。",
         ),
         lang.pick(
-            "Java heap passed as -Xmx. 512 MB steps.",
-            "以 -Xmx 传给 Java 的堆内存，512 MB 步进。",
+            "Java heap passed as -Xmx. 512 MB steps · press a for auto-recommended RAM.",
+            "以 -Xmx 传给 Java 的堆内存，512 MB 步进 · 按 a 一键应用本机推荐内存。",
         ),
         lang.pick(
             "Game window width. Auto lets Minecraft choose.",
@@ -2520,12 +3386,12 @@ fn settings_fields(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             "游戏窗口高度。自动交给 Minecraft 决定。",
         ),
         lang.pick(
-            "Parallel download workers. Assets keep at least 16.",
-            "并行下载线程数；资源下载至少保持 16 并发。",
+            "Parallel download workers with AIMD adaptive throttling.",
+            "并行下载工作线程数（带 AIMD 自适应限流）。",
         ),
         lang.pick(
-            "Auto prefers BMCLAPI for assets; other files try official first.",
-            "自动模式下资源优先 BMCLAPI，其他文件优先官方。",
+            "Auto prefers BMCLAPI for assets and adapts via mirror health tracking.",
+            "自动模式下按镜像健康度自适应路由，异常自动熔断切换。",
         ),
         lang.pick(
             "Enter to pick a detected runtime or type a path.",
@@ -2540,14 +3406,32 @@ fn settings_fields(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             "垃圾回收器预设；ZGC 的分代模式需要 Java 21。",
         ),
         lang.pick(
-            "Turn off decorative motion for lower CPU use.",
-            "关闭装饰动效以降低 CPU 占用。",
+            "Turn off decorative motion for lower CPU/SSH bandwidth use.",
+            "关闭装饰动效以降低 CPU 与 SSH 带宽占用。",
         ),
         lang.pick(
-            "Show the short animated intro on start.",
-            "启动时显示短暂的开场动画。",
+            "Show the short animated intro on start (skipped in Expert mode).",
+            "启动时显示短暂开场动画（专家模式下自动跳过）。",
+        ),
+        app.ux_mode().description(lang),
+        lang.pick(
+            "Color theme: Emerald, Catppuccin, Tokyo Night, Nord, or Classic.",
+            "配色主题：翡翠深灰、Catppuccin、Tokyo Night、北欧冰蓝或经典暗色。",
+        ),
+        lang.pick(
+            "Start Minecraft in fullscreen mode by default.",
+            "默认以全屏模式启动 Minecraft。",
+        ),
+        lang.pick(
+            "Global download bandwidth limit shared across all workers.",
+            "全局下载限速，在所有下载并发线程间平滑共享。",
+        ),
+        lang.pick(
+            "Split large files (>= 4 MiB) into parallel HTTP Range chunks with inline SHA-1.",
+            "对大文件（>= 4 MiB）启用多线程 HTTP Range 分片并发下载并流式校验 SHA-1。",
         ),
     ];
+
     let field_rows = (inner.height as usize).saturating_sub(5).min(labels.len());
     let selected = app.settings_cursor.min(labels.len() - 1);
     let start = selected.saturating_sub(field_rows.saturating_sub(1));
@@ -2561,22 +3445,18 @@ fn settings_fields(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         };
         let active = index == selected;
         let bg = if active {
-            theme::mix(theme::SURFACE, theme::BLUE, 0.18)
+            theme::mix(p.surface, p.blue, 0.18)
         } else {
-            theme::SURFACE
+            p.surface
         };
         frame.render_widget(Block::default().style(Style::default().bg(bg)), row);
         let value = settings_value(app, index);
         let label_width = 20.min(inner.width as usize / 2);
-        let mut spans = vec![
+        let spans = vec![
             Span::styled(
                 if active { "▌ " } else { "  " },
                 Style::default()
-                    .fg(if active {
-                        theme::mix(theme::BLUE, theme::TEXT, theme::pulse(t, 2.0) * 0.25)
-                    } else {
-                        theme::SURFACE
-                    })
+                    .fg(if active { p.blue } else { p.surface })
                     .bg(bg),
             ),
             Span::styled(
@@ -2585,7 +3465,7 @@ fn settings_fields(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     label_width,
                 ),
                 Style::default()
-                    .fg(if active { theme::TEXT } else { theme::TEXT_DIM })
+                    .fg(if active { p.text } else { p.text_dim })
                     .bg(bg)
                     .add_modifier(if active {
                         Modifier::BOLD
@@ -2595,37 +3475,28 @@ fn settings_fields(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             ),
             Span::styled(
                 if active { "‹ " } else { "  " },
-                Style::default().fg(theme::TEXT_FAINT).bg(bg),
+                Style::default().fg(p.text_faint).bg(bg),
             ),
             Span::styled(
                 value,
                 Style::default()
                     .fg(if active {
-                        theme::mix(theme::BLUE, theme::TEXT, 0.25)
+                        theme::mix(p.blue, p.text, 0.25)
                     } else {
-                        theme::TEXT_DIM
+                        p.text_dim
                     })
-                    .bg(bg),
+                    .bg(bg)
+                    .add_modifier(if active {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
             ),
             Span::styled(
                 if active { " ›" } else { "" },
-                Style::default().fg(theme::TEXT_FAINT).bg(bg),
+                Style::default().fg(p.text_faint).bg(bg),
             ),
         ];
-        if active {
-            let right = lang.pick("enter edit  ·  ←→ change", "回车编辑 · ←→ 调整");
-            let used = 2 + label_width + 3 + 20;
-            if used + right.len() < inner.width as usize {
-                spans.push(Span::styled(
-                    " ".repeat(inner.width as usize - used - right.len()),
-                    Style::default().bg(bg),
-                ));
-                spans.push(Span::styled(
-                    right,
-                    Style::default().fg(theme::TEXT_FAINT).bg(bg),
-                ));
-            }
-        }
         frame.render_widget(
             Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
             row,
@@ -2653,47 +3524,56 @@ fn settings_fields(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             MouseAction::SettingsIncrease(index),
         );
     }
+
     let help_y = inner.y + field_rows as u16 + 1;
     if help_y + 2 < inner.y + inner.height {
         let help = Rect {
             x: inner.x,
             y: help_y,
             width: inner.width,
-            height: 2,
+            height: 3.min((inner.y + inner.height).saturating_sub(help_y)),
         };
         let saved = app
             .settings_saved_at
             .map(|at| {
                 if at.elapsed().as_secs() < 2 {
                     lang.pick("saved now", "刚刚保存").to_string()
-                } else if lang == crate::tui::i18n::Lang::Chinese {
+                } else if lang == Lang::Chinese {
                     format!("{} 前保存", theme::format_duration(at.elapsed()))
                 } else {
                     format!("saved {} ago", theme::format_duration(at.elapsed()))
                 }
             })
             .unwrap_or_else(|| lang.pick("auto-saved", "自动保存").to_string());
+        let cat = match selected {
+            0 | 9 | 10 | 11 | 12 => lang.pick("EXPERIENCE", "体验"),
+            4 | 5 | 14 | 15 => lang.pick("DOWNLOAD", "下载引擎"),
+            _ => lang.pick("LAUNCH", "启动参数"),
+        };
         let lines = vec![
             Line::from(vec![
-                Span::styled("◆ ", Style::default().fg(theme::BLUE).bg(theme::SURFACE)),
+                badge(cat, p.blue, p.surface),
+                Span::styled(" ", Style::default().bg(p.surface)),
                 Span::styled(
                     descriptions[selected],
-                    Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                    Style::default().fg(p.text_dim).bg(p.surface),
                 ),
             ]),
             Line::from(vec![Span::styled(
                 format!(
-                    "  {} · {saved} · {}",
-                    lang.pick("auto-saved to launcher_tui.json", "已自动保存"),
-                    lang.pick("R resets", "R 恢复默认")
+                    "  {}/{} · {saved} · {} · {}",
+                    selected + 1,
+                    labels.len(),
+                    lang.pick("a auto-RAM", "a 智能内存"),
+                    lang.pick("R reset", "R 恢复默认")
                 ),
-                Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+                Style::default().fg(p.text_faint).bg(p.surface),
             )]),
         ];
         frame.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: true })
-                .style(Style::default().bg(theme::SURFACE)),
+                .style(Style::default().bg(p.surface)),
             help,
         );
     }
@@ -2757,18 +3637,34 @@ fn settings_value(app: &App, index: usize) -> String {
             lang.pick("Off", "关")
         }
         .into(),
+        11 => app.ux_mode().label(lang).into(),
+        12 => app.theme_id().label(lang).into(),
+        13 => if app.settings.fullscreen {
+            lang.pick("On", "开")
+        } else {
+            lang.pick("Off", "关")
+        }
+        .into(),
+        14 => app.settings.max_speed_label(lang),
+        15 => if app.settings.chunked_download {
+            lang.pick("On", "开")
+        } else {
+            lang.pick("Off", "关")
+        }
+        .into(),
         _ => String::new(),
     }
 }
 
 fn settings_preview(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let block = panel(
         lang.pick("PROFILE PREVIEW", "配置预览"),
-        theme::BLUE,
+        p.blue,
         false,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -2782,9 +3678,13 @@ fn settings_preview(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         .unwrap_or_else(|| "vanilla".into())
         .to_lowercase();
     let (width, height) = app.settings.window();
-    let window = match (width, height) {
-        (Some(width), Some(height)) => format!("{width}×{height}"),
-        _ => lang.pick("game default", "游戏默认").into(),
+    let window = if app.settings.fullscreen {
+        lang.pick("Fullscreen", "全屏").into()
+    } else {
+        match (width, height) {
+            (Some(width), Some(height)) => format!("{width}×{height}"),
+            _ => lang.pick("game default", "游戏默认").into(),
+        }
     };
     let java = if app.settings.java.trim().is_empty() {
         app.java_path
@@ -2816,84 +3716,106 @@ fn settings_preview(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     if app.settings.gc != "auto" {
         command.push_str(&format!(" --gc {}", app.settings.gc));
     }
+    if app.settings.fullscreen {
+        command.push_str(" --fullscreen");
+    }
+    if app.settings.max_speed_bps > 0 {
+        command.push_str(&format!(" --max-speed {}", app.settings.max_speed_bps));
+    }
+    if !app.settings.chunked_download {
+        command.push_str(" --no-chunked");
+    }
     if !app.settings.jvm_args.trim().is_empty() {
         command.push_str(&format!(" --jvm-args '{}'", app.settings.jvm_args));
     }
-    let lines = vec![
-        Line::from(vec![Span::styled(
-            lang.pick("Launch profile", "启动配置"),
-            Style::default()
-                .fg(theme::TEXT)
-                .bg(theme::SURFACE)
-                .add_modifier(Modifier::BOLD),
-        )]),
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                lang.pick("Launch profile", "启动配置"),
+                Style::default()
+                    .fg(p.text)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default().bg(p.surface)),
+            badge(app.theme_id().label(lang), p.cyan, p.surface),
+        ]),
         Line::from(""),
         kv(
             lang.pick("Memory", "内存"),
             app.settings.ram_label(),
-            theme::GOLD,
+            p.gold,
         ),
-        kv(lang.pick("Window", "窗口"), window, theme::CYAN),
+    ];
+
+    if let Some(host_mb) = app.host_memory_mb {
+        let ratio = (app.settings.ram_mb as f64 / host_mb.max(1) as f64).clamp(0.0, 1.0);
+        let bar_color = if ratio > 0.75 { p.red } else { p.green };
+        let rec = crate::util::recommended_ram_for_host(Some(host_mb));
+        let mut bar_spans = vec![Span::styled("  ", Style::default().bg(p.surface))];
+        bar_spans.extend(meter_spans(ratio, 14, bar_color, p.surface));
+        bar_spans.push(Span::styled(
+            format!(
+                " {:.0}% ({:.0}G · rec {}M)",
+                ratio * 100.0,
+                host_mb as f64 / 1024.0,
+                rec
+            ),
+            Style::default().fg(p.text_faint).bg(p.surface),
+        ));
+        lines.push(Line::from(bar_spans));
+    }
+
+    lines.extend([
+        kv(lang.pick("Window", "窗口"), window, p.cyan),
         kv(
             lang.pick("Download", "下载"),
             format!(
-                "{} {} · {source}",
+                "{}t · {source} · {}",
                 app.settings.threads,
-                lang.pick("threads", "线程")
+                app.settings.max_speed_label(lang)
             ),
-            theme::BLUE,
+            p.blue,
         ),
         kv(
             "Java",
             theme::truncate_chars(&java, inner.width.saturating_sub(14) as usize),
-            theme::GREEN,
+            p.green,
         ),
         kv(
             lang.pick("GC", "GC"),
             app.settings.gc.to_uppercase(),
-            theme::PURPLE,
+            p.purple,
         ),
         kv(
-            lang.pick("JVM args", "JVM 参数"),
-            if app.settings.jvm_args.trim().is_empty() {
-                lang.pick("none", "无").into()
-            } else {
-                theme::truncate_chars(
-                    &app.settings.jvm_args,
-                    inner.width.saturating_sub(14) as usize,
-                )
-            },
-            theme::TEXT_DIM,
+            lang.pick("UX Mode", "体验模式"),
+            app.ux_mode().label(lang).into(),
+            p.gold,
         ),
         Line::from(""),
         Line::from(vec![Span::styled(
             lang.pick("Equivalent CLI", "等效命令"),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            Style::default().fg(p.text_faint).bg(p.surface),
         )]),
         Line::from(vec![Span::styled(
             command,
-            Style::default().fg(theme::LIME).bg(theme::SURFACE),
+            Style::default().fg(p.lime).bg(p.surface),
         )]),
         Line::from(""),
         Line::from(vec![Span::styled(
             lang.pick(
-                "The TUI only wraps the same CLI core;",
-                "TUI 只是包装同一份 CLI 核心；",
+                "CLI-ONLY principle: every TUI setting maps 1:1 to CLI flags.",
+                "CLI-ONLY 原则：TUI 的每一项配置均与 CLI 参数完全对应。",
             ),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            Style::default().fg(p.text_faint).bg(p.surface),
         )]),
-        Line::from(vec![Span::styled(
-            lang.pick(
-                "every action stays scriptable and terminal-first.",
-                "所有操作仍然可脚本化、终端优先。",
-            ),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
-        )]),
-    ];
+    ]);
+
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: true })
-            .style(Style::default().bg(theme::SURFACE)),
+            .style(Style::default().bg(p.surface)),
         inner,
     );
 }
@@ -2901,6 +3823,7 @@ fn settings_preview(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 // ── logs ──────────────────────────────────────────────────────────
 
 fn logs(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let block = panel(
         format!(
@@ -2913,10 +3836,10 @@ fn logs(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 lang.pick("PAUSED", "暂停")
             }
         ),
-        theme::PINK,
+        p.pink,
         true,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -2933,7 +3856,7 @@ fn logs(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 "Launches, downloads and UI actions appear here.",
                 "启动、下载和界面操作会显示在这里。",
             )],
-            theme::PINK,
+            p.pink,
             t,
         );
         return;
@@ -2946,7 +3869,7 @@ fn logs(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         .map(|log| log_line(log, inner.width))
         .collect();
     frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(theme::SURFACE)),
+        Paragraph::new(lines).style(Style::default().bg(p.surface)),
         inner,
     );
     if !app.log_follow && inner.width > 3 {
@@ -2959,7 +3882,7 @@ fn logs(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
                 "↕",
-                Style::default().fg(theme::PINK).bg(theme::SURFACE),
+                Style::default().fg(p.pink).bg(p.surface),
             )]))
             .alignment(Alignment::Right),
             indicator,
@@ -2970,6 +3893,7 @@ fn logs(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 // ── search overlay ────────────────────────────────────────────────
 
 pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let p = theme::palette();
     let lang = app.lang();
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -2981,9 +3905,9 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .split(area);
     let input_focused = app.search.focus == SearchFocus::Input;
     let accent = match app.search.kind {
-        DiscoverKind::Mods => theme::PURPLE,
-        DiscoverKind::ResourcePacks => theme::ORANGE,
-        DiscoverKind::Shaders => theme::CYAN,
+        DiscoverKind::Mods => p.purple,
+        DiscoverKind::ResourcePacks => p.orange,
+        DiscoverKind::Shaders => p.cyan,
     };
     let mode = if app.search.browse {
         lang.pick("BROWSE", "浏览")
@@ -2995,7 +3919,7 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         accent,
         input_focused,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let input_inner = input_block.inner(rows[0]);
     frame.render_widget(input_block, rows[0]);
@@ -3004,12 +3928,8 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         let mut spans = vec![Span::styled(
             " ⌕  ",
             Style::default()
-                .fg(theme::mix(
-                    theme::CYAN,
-                    theme::TEXT,
-                    theme::pulse(t, 2.0) * 0.2,
-                ))
-                .bg(theme::SURFACE)
+                .fg(p.cyan)
+                .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         )];
         spans.extend(
@@ -3018,7 +3938,7 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 input_inner.width.saturating_sub(4),
                 input_focused,
                 t,
-                theme::SURFACE,
+                p.surface,
                 lang.pick(
                     "browse popular · type to search · enter",
                     "浏览热门 · 输入搜索 · 回车",
@@ -3033,7 +3953,7 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                     theme::spinner(app.frame),
                     lang.pick("searching", "搜索中")
                 ),
-                Style::default().fg(theme::GOLD).bg(theme::SURFACE),
+                Style::default().fg(p.gold).bg(p.surface),
             ));
         } else if !app.search.results.is_empty() {
             spans.push(Span::styled(
@@ -3042,11 +3962,11 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                     app.search.results.len(),
                     lang.pick("results", "个结果")
                 ),
-                Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+                Style::default().fg(p.text_faint).bg(p.surface),
             ));
         }
         frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::SURFACE)),
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(p.surface)),
             input_inner,
         );
     }
@@ -3083,9 +4003,9 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![Span::styled(
             theme::truncate_chars(&info, area.width as usize),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            Style::default().fg(p.text_faint).bg(p.surface),
         )]))
-        .style(Style::default().bg(theme::SURFACE)),
+        .style(Style::default().bg(p.surface)),
         rows[1],
     );
 
@@ -3098,7 +4018,7 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         accent,
         !input_focused,
         t,
-        theme::SURFACE,
+        p.surface,
     );
     let results_inner = results.inner(rows[2]);
     frame.render_widget(results, rows[2]);
@@ -3111,14 +4031,14 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 Line::from(vec![Span::styled(
                     lang.pick("✕  Search failed", "✕  搜索失败"),
                     Style::default()
-                        .fg(theme::RED)
-                        .bg(theme::SURFACE)
+                        .fg(p.red)
+                        .bg(p.surface)
                         .add_modifier(Modifier::BOLD),
                 )]),
                 Line::from(""),
                 Line::from(vec![Span::styled(
                     theme::truncate_chars(error, results_inner.width as usize),
-                    Style::default().fg(theme::TEXT_DIM).bg(theme::SURFACE),
+                    Style::default().fg(p.text_dim).bg(p.surface),
                 )]),
                 Line::from(""),
                 Line::from(vec![Span::styled(
@@ -3126,11 +4046,11 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                         "Press enter to retry, or esc to close.",
                         "按回车重试，或按 Esc 关闭。",
                     ),
-                    Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+                    Style::default().fg(p.text_faint).bg(p.surface),
                 )]),
             ])
             .wrap(Wrap { trim: true })
-            .style(Style::default().bg(theme::SURFACE)),
+            .style(Style::default().bg(p.surface)),
             results_inner,
         );
         return;
@@ -3143,23 +4063,19 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
             lines.push(Line::from(vec![
                 Span::styled(
                     format!(" {} ", theme::spinner(app.frame + index as u64 * 3)),
-                    Style::default().fg(theme::CYAN).bg(theme::SURFACE),
+                    Style::default().fg(p.cyan).bg(p.surface),
                 ),
                 Span::styled(
                     "░".repeat(width.saturating_sub(6)),
                     Style::default()
-                        .fg(theme::mix(
-                            theme::SURFACE,
-                            theme::CYAN,
-                            0.15 + shimmer * 0.3,
-                        ))
-                        .bg(theme::SURFACE),
+                        .fg(theme::mix(p.surface, p.cyan, 0.14 + shimmer * 0.25))
+                        .bg(p.surface),
                 ),
             ]));
             lines.push(Line::from(""));
         }
         frame.render_widget(
-            Paragraph::new(lines).style(Style::default().bg(theme::SURFACE)),
+            Paragraph::new(lines).style(Style::default().bg(p.surface)),
             results_inner,
         );
         return;
@@ -3193,9 +4109,9 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .map(|(index, hit)| {
             let selection = index == app.search.selected;
             let bg = if selection {
-                theme::mix(theme::SURFACE, accent, 0.13)
+                theme::mix(p.surface, accent, 0.14)
             } else {
-                theme::SURFACE
+                p.surface
             };
             let installed = if hit.installed {
                 match hit.installed_version.as_deref() {
@@ -3268,13 +4184,13 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                     Span::styled(
                         " ◆ ",
                         Style::default()
-                            .fg(if selection { accent } else { theme::TEXT_FAINT })
+                            .fg(if selection { accent } else { p.text_faint })
                             .bg(bg),
                     ),
                     Span::styled(
                         title,
                         Style::default()
-                            .fg(theme::TEXT)
+                            .fg(p.text)
                             .bg(bg)
                             .add_modifier(Modifier::BOLD),
                     ),
@@ -3286,12 +4202,12 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                             &description,
                             results_inner.width.saturating_sub(5) as usize,
                         ),
-                        Style::default().fg(theme::TEXT_DIM).bg(bg),
+                        Style::default().fg(p.text_dim).bg(bg),
                     ),
                 ]),
                 Line::from(vec![
                     Span::styled("   ", Style::default().bg(bg)),
-                    Span::styled(meta, Style::default().fg(theme::TEXT_FAINT).bg(bg)),
+                    Span::styled(meta, Style::default().fg(p.text_faint).bg(bg)),
                 ]),
                 Line::from(""),
             ])
@@ -3299,8 +4215,8 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .collect();
     let list = List::new(items)
         .highlight_symbol("▌")
-        .highlight_style(Style::default().bg(theme::mix(theme::SURFACE, accent, 0.13)))
-        .style(Style::default().bg(theme::SURFACE));
+        .highlight_style(Style::default().bg(theme::mix(p.surface, accent, 0.14)))
+        .style(Style::default().bg(p.surface));
     let item_height = 4usize;
     let visible_items = (results_inner.height as usize / item_height).max(1);
     let offset = window_offset(app.search.selected, app.search.results.len(), visible_items);
@@ -3329,18 +4245,20 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
 // ── small helpers ─────────────────────────────────────────────────
 
 fn kv(label: &str, value: String, color: Color) -> Line<'static> {
+    let p = theme::palette();
     Line::from(vec![
         Span::styled(
             theme::pad_width(label, 14),
-            Style::default().fg(theme::TEXT_FAINT).bg(theme::SURFACE),
+            Style::default().fg(p.text_faint).bg(p.surface),
         ),
-        Span::styled(value, Style::default().fg(color).bg(theme::SURFACE)),
+        Span::styled(value, Style::default().fg(color).bg(p.surface)),
     ])
 }
 
 fn shorten_loader(value: &str) -> String {
     match value {
         "Fabric" => "Fab".into(),
+        "Quilt" => "Qlt".into(),
         "NeoForge" => "Neo".into(),
         "Forge" => "For".into(),
         other => theme::truncate_chars(other, 4),
