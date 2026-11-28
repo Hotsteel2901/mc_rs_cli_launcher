@@ -852,7 +852,7 @@ pub fn start_import_modpack(
     let name = archive
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "modpack.mrpack".into());
+        .unwrap_or_else(|| "modpack.zip".into());
     let title = format!("Import modpack {name}");
     let _ = tx.send(BackendEvent::JobStarted {
         id,
@@ -860,12 +860,13 @@ pub fn start_import_modpack(
     });
     let failure_tx = tx.clone();
     let spawned = std::thread::Builder::new()
-        .name("mc-tui-import-mrpack".into())
+        .name("mc-tui-import-modpack".into())
         .spawn(move || {
             let mut args = Vec::new();
             cli_base_args(&game_dir, &settings, &mut args);
             args.push("import-modpack".into());
             args.push(archive.to_string_lossy().to_string());
+            args.push("--install-loader".into());
             let result = run_child(&tx, id, &title, args);
             let _ = tx.send(BackendEvent::Finished { id, result });
         });
@@ -873,6 +874,61 @@ pub fn start_import_modpack(
         let _ = failure_tx.send(BackendEvent::Finished {
             id,
             result: Err(format!("Cannot start modpack importer: {error}")),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_drop_import(
+    tx: EventSender,
+    id: u64,
+    game_dir: std::path::PathBuf,
+    settings: Settings,
+    paths: Vec<std::path::PathBuf>,
+    target_instance: Option<String>,
+    install_loader: bool,
+    enable_packs: bool,
+) {
+    let title = if paths.len() == 1 {
+        let name = paths[0]
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "asset".into());
+        format!("Import {name}")
+    } else {
+        format!("Import {} asset(s)", paths.len())
+    };
+    let _ = tx.send(BackendEvent::JobStarted {
+        id,
+        title: title.clone(),
+    });
+    let failure_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-tui-drop-import".into())
+        .spawn(move || {
+            let mut args = Vec::new();
+            cli_base_args(&game_dir, &settings, &mut args);
+            if let Some(instance) = target_instance.filter(|s| !s.is_empty()) {
+                args.push("--version".into());
+                args.push(instance);
+            }
+            if install_loader {
+                args.push("--install-loader".into());
+            }
+            if enable_packs {
+                args.push("--enable".into());
+            }
+            args.push("import".into());
+            for path in paths {
+                args.push(path.to_string_lossy().to_string());
+            }
+            let result = run_child(&tx, id, &title, args);
+            let _ = tx.send(BackendEvent::Finished { id, result });
+        });
+    if let Err(error) = spawned {
+        let _ = failure_tx.send(BackendEvent::Finished {
+            id,
+            result: Err(format!("Cannot start asset importer: {error}")),
         });
     }
 }

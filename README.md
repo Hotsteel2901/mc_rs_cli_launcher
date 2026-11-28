@@ -62,7 +62,10 @@ hot-rs-launcher list-java --dir ./minecraft
 hot-rs-launcher install-java --java-major 21 --dir ./minecraft
 hot-rs-launcher rename-version -v 1.21.4 --name my-pack --dir ./minecraft
 hot-rs-launcher export-modpack -v my-pack -o my-pack.mrpack --dir ./minecraft
-hot-rs-launcher import-modpack my-pack.mrpack --dir ./minecraft
+# 整合包导入（.mrpack 与传统 .zip）及拖放资产自动识别
+hot-rs-launcher import-modpack ./BMC4-FORGE-1.20.1-v63-HF.zip --install-loader --dir ./minecraft
+hot-rs-launcher import ./pack.zip ./sodium.jar ./shader.zip -v 1.20.1 --enable --dir ./minecraft
+hot-rs-launcher import ./BMC4-FORGE-1.20.1-v63-HF.zip --dry-run --json --dir ./minecraft
 
 # 存档与资源包
 hot-rs-launcher list-saves -v 1.21.4 --dir ./minecraft
@@ -103,7 +106,8 @@ hot-rs-launcher tui --mode expert --theme tokyo       # 专家模式 / Tokyo Nig
 - **全局命令面板（`Ctrl+P` 或 `:`）**：在任意界面模糊搜索并执行启动、下载、切主题/模式/语言、镜像测速、环境诊断、修复、缓存清理、Java 安装等 30+ 项操作。
 - **全新工具与维护中心（`9` 直达）**：内置环境自检（`Doctor`）、官方/BMCLAPI 镜像测速对比与一键应用（`Speedtest`）、快速/深度 SHA-1 修复（`Repair`）、冗余缓存只读预览与确认清理（`Prune`）、崩溃日志分析（`Diagnose`）及 Java 21/17 一键安装。
 - **升级下载遥测面板**：实时展示阶段步进器、跨阶段平滑进度条、字节进度/文件计数、实时速度与 ETA、活跃并发数、镜像来源与 `CHUNKED` 分片标签、重试次数及实时吞吐 Sparkline。
-- **实例与生态管理**：版本页支持 `K` 编辑实例独立配置（RAM/自动进服/全屏/备注）、`I` 导入 `.mrpack`、`B` 备份实例，展示游玩时长与启动次数，完整支持 **Quilt**；设置页按 `a` 可按物理内存一键应用推荐 `-Xmx`。
+- **实例与生态管理**：版本页支持 `K` 编辑实例独立配置（RAM/自动进服/全屏/备注）、`I` 导入 `.mrpack` 或传统 `.zip` 整合包、`B` 备份实例，展示游玩时长与启动次数，完整支持 **Quilt**；设置页按 `a` 可按物理内存一键应用推荐 `-Xmx`。
+- **全局终端拖放导入资产（CLI-ONLY）**：直接从桌面文件管理器将单个或多个文件（传统 `.zip` 整合包、`.mrpack`、`.jar` 模组、世界存档、资源包、光影包、数据包、实例备份）拖放到 TUI 终端窗口，即可通过 Bracketed Paste 自动解析路径（兼容单/双引号、反斜杠转义与 UTF-8 `file://` URI）、自动识别资产类型与元数据，弹出拖放导入确认框一键导入（整合包可自动安装加载器，资源包/光影包可自动启用）。
 - **安全与边界不变**：非 TTY 或 `TERM=dumb` 立即报错不挂起；退出/错误/panic 始终恢复终端；空闲 2 秒后冻结动画省流；完整按键表、主题与架构说明见 **[docs/TUI.md](docs/TUI.md)**。
 
 TUI 是可选的便利层：所有自动化、脚本与服务器场景都可以继续只使用下面的 CLI 命令。
@@ -210,17 +214,31 @@ hot-rs-launcher config -v 1.21.4 --reset                         # 清除所有�
 - 每个实例的独立覆盖（内存、Java、GC、JVM 参数、窗口尺寸、全屏、直连服务器、备注）与游玩统计（启动次数、累计游玩时长、最后游玩时间）保存在 `versions/<id>/instance.json`。
 - 运行 `play` 或从 TUI 启动时，显式传入的命令行参数优先级最高，其次继承实例覆盖，最后回退全局默认值；游戏正常或异常退出后自动累计游玩时长。
 
-## 整合包（Modrinth .mrpack）
+## 整合包（.mrpack 与传统 .zip）及拖放导入资产
 
 ```sh
+# 导出与导入 Modrinth .mrpack 及传统 .zip 整合包（CurseForge / MCBBS / MultiMC / Prism / HMCL / 懒人包）
 hot-rs-launcher export-modpack -v my-pack -o my-pack.mrpack
-hot-rs-launcher import-modpack my-pack.mrpack
 hot-rs-launcher import-modpack my-pack.mrpack --name my-pack --install-loader
+hot-rs-launcher import-modpack ./BMC4-FORGE-1.20.1-v63-HF.zip --install-loader
+hot-rs-launcher import-modpack ./pack.zip --cf-api-key "$CURSEFORGE_API_KEY" --manual-dir ~/Downloads
+
+# 统一智能导入命令（在任意终端输入 `hot-rs-launcher import ` 后直接拖入文件回车即可）
+hot-rs-launcher import ./pack.zip ./sodium.jar ./BSL.zip -v 1.20.1 --enable --install-loader
+hot-rs-launcher import ./BMC4-FORGE-1.20.1-v63-HF.zip --dry-run --json
 ```
 
-- 导出时用 SHA-1 查询 Modrinth：能识别的模组写成 `downloads` 条目，其余（本地模组、禁用模组）放进 `overrides/mods/`，因此离线也能导出一个可用的包。
-- 导入会创建独立实例，下载 `files` 中的模组（校验 SHA-1），安全解压 `overrides/` 与 `client-overrides/`，并记录 Minecraft 版本和加载器。基础版本元数据缺失时会自动获取，但不会留下一个空的“已安装版本”。
-- `--install-loader` 会在导入后安装包声明的加载器；不指定时只打印对应命令，Forge / NeoForge 安装器仍需要可用的 Java。
+- **支持的整合包格式**：
+  - **Modrinth**（`.mrpack` / `modrinth.index.json`）
+  - **CurseForge**（传统 `.zip`，`manifest.json` + `overrides/` + 可选 `modlist.html`）：支持官方 CurseForge API（`--cf-api-key` / `MC_LAUNCHER_CF_API_KEY` / `CURSEFORGE_API_KEY`）、默认/国内镜像 MCIM 批量元数据与 CDN 加速（`mod.mcimirror.top`，`--official` 下不走镜像）以及 `api.curse.tools` / `api.cfwidget.com` 逐项回退；按 `classId` 与 `modlist.html` 自动分流至 `mods/`、`resourcepacks/`、`shaderpacks/` 与数据包目录（检测到 Paxi 时自动放入 `config/paxi/datapacks/`，OpenLoader 放入 `config/openloader/data/`，否则 `datapacks/`）；自动将 `recommendedRam`（按本机物理内存安全上限钳制）写入 `instance.json`。支持 `--manual-dir` 优先复用本地已下载的模组文件；遇到极少数作者禁止第三方下载的文件时，会在实例目录生成 `MISSING_FILES.txt` 列出精确下载链接而不丢弃已下载的数百个模组。
+  - **MCBBS**（`mcbbs.packmeta`，支持 `addons`、`launchInfo`、`overrides/` 与可选 CurseForge `files`）
+  - **MultiMC / Prism Launcher**（`mmc-pack.json` + `instance.cfg` + `.minecraft/`）
+  - **HMCL**（`modpack.json` + `minecraft/` 或 `overrides/`）与**传统客户端懒人包 `.zip`**（自动识别内嵌 `versions/<id>/<id>.json` 与加载器，安全解压 `mods/`、`config/`、`resourcepacks/`、`shaderpacks/`、`saves/` 等）。
+- **统一拖放导入资产（CLI `import` & TUI 全局拖放）**：
+  - 自动解析文件管理器拖入终端的单/双引号、反斜杠转义、空格路径与 UTF-8 `file://` URI（支持一次拖入多个文件）。
+  - 自动分类并安全导入：**整合包**（新建独立实例）、**模组 `.jar`**（校验 ZIP/SHA-1 后原子写入 `mods/`）、**世界存档**（`saves/`）、**资源包**（`resourcepacks/`）、**光影包**（`shaderpacks/`）、**数据包**（`config/paxi/datapacks/` 或 `datapacks/`）以及**实例备份**（自动恢复）。
+  - `--dry-run` 仅检测并打印识别结果而不修改磁盘；`--install-loader` 在导入整合包后自动安装声明的加载器；`--enable` 自动启用导入的资源包/光影包。
+- **导出 `.mrpack`**：导出时用 SHA-1 查询 Modrinth：能识别的模组写成 `downloads` 条目，其余（本地模组、禁用模组）放进 `overrides/mods/`，因此离线也能导出一个可用的包。
 
 ## 模组更新与崩溃诊断
 

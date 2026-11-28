@@ -1,5 +1,28 @@
 # 验证记录
 
+## 2026-11-28 · 传统 `.zip` 整合包导入与终端拖放导入资产（本地 Linux）
+
+本轮继续严格保持 **CLI-ONLY** 与零新增外部 crate，新增传统 `.zip` 整合包全格式支持与 CLI/TUI 终端拖放导入资产能力，并以真实大型整合包 `/home/hhg/下载/BMC4-FORGE-1.20.1-v63-HF.zip`（93 MB、5544 条目、433 个 CurseForge 依赖）完成检测与伪终端拖放验证。
+
+| 验证项目 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --locked --all-targets -- -D warnings` | 通过（零警告） |
+| 单元测试 | 167 / 167（另 1 个 `#[ignore]` 手动预览） |
+| CLI 集成测试 | 21 / 21 |
+| `cargo build --locked --release` | 通过（零新增外部依赖） |
+| 真实整合包 CLI 冒烟 | `import /home/hhg/下载/BMC4-FORGE-1.20.1-v63-HF.zip --dry-run` 与 `file:///home/hhg/%E4%B8%8B%E8%BD%BD/BMC4-FORGE-1.20.1-v63-HF.zip --dry-run --json` 精确识别为 `CurseForge`、`BMC4`、`MC 1.20.1`、`forge 47.4.20`、`433` 个远程文件、`5542` 个覆写文件、推荐内存 `10112 MiB` |
+| 真实整合包 PTY 拖放冒烟（120×36） | 向运行中的 Release TUI 直接发送真实 Bracketed Paste 序列（单引号路径与 UTF-8 `file://` URI）：中英文模式下均立即弹出「拖放导入资产 / `DROP IMPORT`」确认框、正确显示 `CURSEFORGE` 徽章与 433 文件详情、验证 `[l]` 切换自动安装加载器 `ON -> OFF`、退出码 0 且备用屏与 Bracketed Paste 完整恢复 |
+
+本轮新增与验证覆盖：
+
+- **传统 `.zip` 整合包引擎（`src/modpack.rs`）**：支持 Modrinth `.mrpack`、CurseForge `.zip`（`manifest.json` + `modlist.html` + `overrides/`）、MCBBS `.zip`（`mcbbs.packmeta`）、MultiMC/Prism `.zip`（`mmc-pack.json` / `instance.cfg`）、HMCL `.zip`（`modpack.json`）与传统客户端懒人包 `.zip`（自动剥离单层顶层目录并保持 `ZipLimits` 安全边界）。本地 TCP Mock 服务器覆盖 CurseForge 批量解析、`mods/` + `resourcepacks/` + `config/paxi/datapacks/` 分流、SHA-1 校验、`recommendedRam` 写入、`--manual-dir` 复用以及部分受限文件生成 `MISSING_FILES.txt` 而不回滚已下载文件。
+- **终端拖放路径解析与统一资产导入（`src/asset_import.rs` / `src/main.rs` / `src/tui/`）**：覆盖单/双引号、反斜杠转义、UTF-8 `%XX` `file://` URI、多文件同时拖放与路径输入框自动去引号；自动分类整合包、模组 `.jar`、世界存档、资源包、光影包、数据包与实例备份；CLI 新增 `import <PATH>... [--dry-run] [--enable] [--install-loader] [--cf-api-key] [--manual-dir] [--json]`，TUI 新增全局拖放预览弹窗 `Modal::DropImport`。
+
+未覆盖：未实际下载 BMC4 全部 433 个外网 CurseForge 模组并运行 Forge 47.4.20 图形客户端启动；MCIM 批量元数据接口已在只读探针中验证可解析 BMC4 433/433 条目。
+
+---
+
 ## 2026-11-28 · Hot-RS-Launcher 2.9.0（本地 Linux）
 
 本轮坚持 **CLI-ONLY** 原则且不引入任何新外部 crate，完成下载引擎极致优化、HMCL/Prism 风格能力补全、三种用户体验模式（`guided` / `standard` / `expert`）以及现代化 TUI 重新设计。

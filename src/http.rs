@@ -248,8 +248,10 @@ pub fn source_label_for_url(url: &str) -> &'static str {
     };
     match parsed.host_str().unwrap_or("") {
         "bmclapi2.bangbang93.com" => "BMCLAPI",
+        "mod.mcimirror.top" => "MCIM",
         host if host.contains("mojang.com") || host.contains("minecraft.net") => "Official",
         host if host.contains("modrinth.com") => "Modrinth",
+        host if host.contains("forgecdn.net") || host.contains("curseforge.com") => "CurseForge",
         host if host.contains("fabricmc.net") => "Fabric",
         host if host.contains("quiltmc.org") => "Quilt",
         host if host.contains("neoforged.net") => "NeoForge",
@@ -1739,9 +1741,28 @@ impl Drop for GatePermit<'_> {
 /// 5. Real-time CLI (`indicatif`) and TUI (`progress::batch`) telemetry
 /// 6. Dedicated low-concurrency straggler retry pass before failing
 pub fn download_batch(items: Vec<BatchItem>, options: BatchOptions) -> Result<BatchReport, String> {
+    let (report, _) = download_batch_inner(items, options, false)?;
+    Ok(report)
+}
+
+/// Best-effort batch download that still returns all succeeded files alongside
+/// any permanently failed items (useful for CurseForge modpacks where a handful
+/// of third-party files may be distribution-blocked by their author).
+pub fn download_batch_partial(
+    items: Vec<BatchItem>,
+    options: BatchOptions,
+) -> Result<(BatchReport, Vec<(BatchItem, String)>), String> {
+    download_batch_inner(items, options, true)
+}
+
+fn download_batch_inner(
+    items: Vec<BatchItem>,
+    options: BatchOptions,
+    allow_partial: bool,
+) -> Result<(BatchReport, Vec<(BatchItem, String)>), String> {
     let total = items.len();
     if total == 0 {
-        return Ok(BatchReport::default());
+        return Ok((BatchReport::default(), Vec::new()));
     }
 
     // Step 1: Parallel pre-filter using the verification cache and SHA-1 fallback.
@@ -1751,13 +1772,16 @@ pub fn download_batch(items: Vec<BatchItem>, options: BatchOptions) -> Result<Ba
         .collect();
     let cached = total - missing.len();
     if missing.is_empty() {
-        return Ok(BatchReport {
-            total,
-            cached,
-            downloaded: 0,
-            bytes: 0,
-            retries: 0,
-        });
+        return Ok((
+            BatchReport {
+                total,
+                cached,
+                downloaded: 0,
+                bytes: 0,
+                retries: 0,
+            },
+            Vec::new(),
+        ));
     }
 
     // Step 2: LPT scheduling — start the largest files first.
@@ -1953,6 +1977,7 @@ pub fn download_batch(items: Vec<BatchItem>, options: BatchOptions) -> Result<Ba
 
     // Step 4: Gentle straggler retry pass (flips mirror preference in Auto mode).
     let failed = stragglers.into_inner().unwrap_or_default();
+    let mut hard_failures: Vec<(BatchItem, String)> = Vec::new();
     if !failed.is_empty() {
         let mut hard_errors = Vec::new();
         let flipped_mirror = if get_source_mode() == SourceMode::Auto {
@@ -1983,11 +2008,13 @@ pub fn download_batch(items: Vec<BatchItem>, options: BatchOptions) -> Result<Ba
                     emit_progress(false);
                 }
                 Err(second_err) => {
-                    hard_errors.push(format!("{}: {first_err}; retry: {second_err}", item.label));
+                    let msg = format!("{}: {first_err}; retry: {second_err}", item.label);
+                    hard_errors.push(msg.clone());
+                    hard_failures.push((item, msg));
                 }
             }
         }
-        if !hard_errors.is_empty() {
+        if !hard_errors.is_empty() && !allow_partial {
             bar.finish_and_clear();
             return Err(format!(
                 "{} file(s) failed in {}; first error: {}",
@@ -2002,13 +2029,16 @@ pub fn download_batch(items: Vec<BatchItem>, options: BatchOptions) -> Result<Ba
     bar.finish_and_clear();
     crate::verify::flush();
 
-    Ok(BatchReport {
-        total,
-        cached,
-        downloaded: done_files.load(Ordering::Relaxed),
-        bytes: done_bytes.load(Ordering::Relaxed),
-        retries: retry_count.load(Ordering::Relaxed),
-    })
+    Ok((
+        BatchReport {
+            total,
+            cached,
+            downloaded: done_files.load(Ordering::Relaxed),
+            bytes: done_bytes.load(Ordering::Relaxed),
+            retries: retry_count.load(Ordering::Relaxed),
+        },
+        hard_failures,
+    ))
 }
 
 #[cfg(test)]

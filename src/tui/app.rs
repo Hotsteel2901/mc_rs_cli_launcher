@@ -228,6 +228,7 @@ pub enum InputAction {
     CopyVersion,
     ExportModpack,
     ImportModpack,
+    ImportAsset,
     ImportSave,
     ImportResourcePack,
     ImportShader,
@@ -335,6 +336,10 @@ pub enum MouseAction {
     ConfirmYes,
     ConfirmNo,
     CloseModal,
+    DropImportRow(usize),
+    DropImportToggleLoader,
+    DropImportToggleEnable,
+    DropImportConfirm,
     JobCancel,
 }
 
@@ -519,13 +524,30 @@ pub fn palette_commands(lang: Lang) -> Vec<CommandItem> {
         CommandItem {
             id: "import-modpack",
             category: tr("INSTANCE", "实例"),
-            title: tr("Import .mrpack modpack", "导入 .mrpack 整合包"),
+            title: tr(
+                "Import modpack (.mrpack / .zip)",
+                "导入整合包（.mrpack / 传统 .zip）",
+            ),
             hint: tr(
-                "Create an isolated instance from a local .mrpack",
-                "从本地 .mrpack 创建独立实例",
+                "Modrinth, CurseForge, MCBBS, MultiMC/Prism, HMCL or bundled .zip",
+                "支持 Modrinth / CurseForge / MCBBS / MultiMC / HMCL 与传统客户端 .zip",
             ),
             shortcut: "I",
-            keywords: "import modpack mrpack pack",
+            keywords: "import modpack mrpack zip curseforge mcbbs multimc prism hmcl pack",
+        },
+        CommandItem {
+            id: "import-asset",
+            category: tr("CONTENT", "内容"),
+            title: tr(
+                "Import local asset (or drag & drop)",
+                "导入本地资产（或直接拖放到终端）",
+            ),
+            hint: tr(
+                "Auto-detect modpack, .jar mod, world save, resource/shader/data pack",
+                "自动识别整合包、模组 JAR、世界存档、资源包、光影包、数据包与备份",
+            ),
+            shortcut: "",
+            keywords: "import drop drag file jar zip pack shader save world datapack",
         },
         CommandItem {
             id: "backup-instance",
@@ -838,6 +860,32 @@ impl CommandPaletteState {
     }
 }
 
+pub struct DropImportState {
+    pub assets: Vec<crate::asset_import::DetectedAsset>,
+    pub selected: usize,
+    pub target_instance: Option<String>,
+    pub install_loader: bool,
+    pub enable_packs: bool,
+}
+
+impl DropImportState {
+    pub fn has_modpack(&self) -> bool {
+        self.assets.iter().any(|a| a.kind.is_modpack())
+    }
+
+    pub fn has_enableable_pack(&self) -> bool {
+        self.assets.iter().any(|a| a.kind.supports_enable())
+    }
+
+    pub fn needs_instance(&self) -> bool {
+        self.assets.iter().any(|a| a.kind.needs_instance())
+    }
+
+    pub fn supported_count(&self) -> usize {
+        self.assets.iter().filter(|a| a.kind.is_supported()).count()
+    }
+}
+
 pub enum Modal {
     Help {
         scroll: usize,
@@ -860,6 +908,7 @@ pub enum Modal {
         selected: usize,
     },
     CommandPalette(CommandPaletteState),
+    DropImport(DropImportState),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2372,10 +2421,31 @@ impl App {
 
     pub fn handle_paste(&mut self, text: &str) {
         self.note_activity();
+        if self.splash_active() {
+            self.skip_splash();
+        }
         let lang = self.lang();
         if let Some(modal) = self.modal.as_mut() {
             match modal {
-                Modal::Input { input, .. } => input.insert_str(text),
+                Modal::Input { input, action, .. } => {
+                    let is_path_input = matches!(
+                        action,
+                        InputAction::ImportModpack
+                            | InputAction::ImportAsset
+                            | InputAction::ImportSave
+                            | InputAction::ImportResourcePack
+                            | InputAction::ImportShader
+                            | InputAction::JavaPath
+                            | InputAction::ExportModpack
+                    );
+                    if is_path_input {
+                        if let Some(clean) = crate::asset_import::unwrap_single_dropped_path(text) {
+                            input.insert_str(&clean);
+                            return;
+                        }
+                    }
+                    input.insert_str(text);
+                }
                 Modal::Picker(picker) => {
                     picker.input.insert_str(text);
                     picker.refilter();
@@ -2390,7 +2460,48 @@ impl App {
         }
         if self.search.open && self.search.focus == SearchFocus::Input {
             self.search.input.insert_str(text);
+            return;
         }
+
+        // Global terminal drag-and-drop: dragging file(s) from a file manager
+        // onto the terminal arrives via bracketed paste. Detect existing paths
+        // and open the smart Drop Import preview modal.
+        let parsed = crate::asset_import::parse_dropped_paths(text);
+        let existing: Vec<std::path::PathBuf> = parsed.into_iter().filter(|p| p.exists()).collect();
+        if !existing.is_empty() {
+            self.open_drop_import(existing);
+        }
+    }
+
+    pub fn open_drop_import(&mut self, paths: Vec<std::path::PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let assets: Vec<crate::asset_import::DetectedAsset> = paths
+            .iter()
+            .map(|p| crate::asset_import::inspect_asset(p))
+            .collect();
+        let has_loader_modpack = assets.iter().any(|a| {
+            matches!(
+                &a.kind,
+                crate::asset_import::AssetKind::Modpack(s) if s.loader.is_some()
+            )
+        });
+        let target_instance = self.settings.active_version.clone().or_else(|| {
+            if self.versions.len() == 1 {
+                Some(self.versions[0].id.clone())
+            } else {
+                None
+            }
+        });
+        self.search.open = false;
+        self.modal = Some(Modal::DropImport(DropImportState {
+            assets,
+            selected: 0,
+            target_instance,
+            install_loader: has_loader_modpack,
+            enable_packs: true,
+        }));
     }
 
     pub fn open_command_palette(&mut self) {
@@ -2764,6 +2875,28 @@ impl App {
             MouseAction::ConfirmNo | MouseAction::CloseModal => {
                 self.modal = None;
             }
+            MouseAction::DropImportRow(index) => {
+                if let Some(Modal::DropImport(state)) = self.modal.as_mut() {
+                    if index < state.assets.len() {
+                        state.selected = index;
+                    }
+                }
+            }
+            MouseAction::DropImportToggleLoader => {
+                if let Some(Modal::DropImport(state)) = self.modal.as_mut() {
+                    state.install_loader = !state.install_loader;
+                }
+            }
+            MouseAction::DropImportToggleEnable => {
+                if let Some(Modal::DropImport(state)) = self.modal.as_mut() {
+                    state.enable_packs = !state.enable_packs;
+                }
+            }
+            MouseAction::DropImportConfirm => {
+                if let Some(Modal::DropImport(state)) = self.modal.take() {
+                    self.confirm_drop_import(state);
+                }
+            }
             MouseAction::JobCancel => self.cancel_job(),
         }
         AppCommand::None
@@ -2788,6 +2921,15 @@ impl App {
                     }
                 }
                 Modal::CommandPalette(palette) => palette.move_selection(if up { -1 } else { 1 }),
+                Modal::DropImport(state) => {
+                    if !state.assets.is_empty() {
+                        if up {
+                            state.selected = state.selected.saturating_sub(1);
+                        } else {
+                            state.selected = (state.selected + 1).min(state.assets.len() - 1);
+                        }
+                    }
+                }
                 Modal::Confirm { .. } | Modal::Input { .. } => {}
             }
             return;
@@ -4043,6 +4185,7 @@ impl App {
                 self.begin_update_check();
             }
             "import-modpack" => self.open_import_modpack_input(),
+            "import-asset" => self.open_import_asset_input(),
             "backup-instance" => self.confirm_backup_instance(),
             "tool-doctor" => {
                 self.screen = Screen::Tools;
@@ -4383,11 +4526,47 @@ impl App {
                     _ => {}
                 }
             }
+            Modal::DropImport(ref mut state) => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => close = true,
+                KeyCode::Up => {
+                    state.selected = state.selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if !state.assets.is_empty() {
+                        state.selected = (state.selected + 1).min(state.assets.len() - 1);
+                    }
+                }
+                KeyCode::Char('l') | KeyCode::Char('L') => {
+                    state.install_loader = !state.install_loader;
+                }
+                KeyCode::Char('e') | KeyCode::Char('E') => {
+                    state.enable_packs = !state.enable_packs;
+                }
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    request = Some(ModalRequest::ConfirmDropImport);
+                    close = true;
+                }
+                _ => {}
+            },
         }
-        if !close {
-            self.modal = Some(modal);
-        }
+        let drop_snapshot = if matches!(request, Some(ModalRequest::ConfirmDropImport)) {
+            match modal {
+                Modal::DropImport(state) => Some(state),
+                _ => None,
+            }
+        } else {
+            if !close {
+                self.modal = Some(modal);
+            }
+            None
+        };
         match request {
+            Some(ModalRequest::ConfirmDropImport) => {
+                if let Some(state) = drop_snapshot {
+                    self.confirm_drop_import(state);
+                }
+                return AppCommand::None;
+            }
             Some(ModalRequest::Confirm(action)) => {
                 let suspend = self.apply_confirm(action);
                 return suspend;
@@ -4397,7 +4576,9 @@ impl App {
             }
             Some(ModalRequest::Input(action, value)) => match self.apply_input(action, &value) {
                 Ok(()) => {
-                    self.modal = None;
+                    if matches!(self.modal, Some(Modal::Input { .. })) {
+                        self.modal = None;
+                    }
                 }
                 Err(error) => {
                     if let Some((title, hint, action, value)) = input_snapshot {
@@ -4899,10 +5080,15 @@ impl App {
                 let raw = value.trim();
                 if raw.is_empty() {
                     return Err(lang
-                        .pick("Modpack .mrpack path is empty", "整合包 .mrpack 路径为空")
+                        .pick(
+                            "Modpack (.mrpack / .zip) path is empty",
+                            "整合包（.mrpack / .zip）路径为空",
+                        )
                         .to_string());
                 }
-                let path = crate::util::absolute_path(std::path::Path::new(raw))
+                let cleaned = crate::asset_import::unwrap_single_dropped_path(raw)
+                    .unwrap_or_else(|| raw.to_string());
+                let path = crate::util::absolute_path(std::path::Path::new(&cleaned))
                     .map_err(|error| error.to_string())?;
                 if !path.is_file() {
                     return Err(if lang == Lang::Chinese {
@@ -4912,6 +5098,36 @@ impl App {
                     });
                 }
                 self.begin_import_modpack(path);
+                Ok(())
+            }
+            InputAction::ImportAsset => {
+                let lang = self.lang();
+                let raw = value.trim();
+                if raw.is_empty() {
+                    return Err(lang
+                        .pick("File or folder path is empty", "文件或目录路径为空")
+                        .to_string());
+                }
+                let parsed = crate::asset_import::parse_dropped_paths(raw);
+                let paths: Vec<std::path::PathBuf> = if parsed.is_empty() {
+                    vec![std::path::PathBuf::from(raw)]
+                } else {
+                    parsed
+                };
+                let existing: Vec<std::path::PathBuf> = paths
+                    .into_iter()
+                    .filter_map(|p| crate::util::absolute_path(&p).ok())
+                    .filter(|p| p.exists())
+                    .collect();
+                if existing.is_empty() {
+                    return Err(lang
+                        .pick(
+                            "Path not found — check the path or drag-and-drop directly",
+                            "找不到路径 — 请检查路径或直接拖放文件到终端",
+                        )
+                        .to_string());
+                }
+                self.open_drop_import(existing);
                 Ok(())
             }
             InputAction::InstanceRam => {
@@ -5746,18 +5962,123 @@ impl App {
         let lang = self.lang();
         self.modal = Some(Modal::Input {
             title: lang
-                .pick("Import Modrinth .mrpack", "导入 Modrinth 整合包")
+                .pick(
+                    "Import Modpack (.mrpack / .zip)",
+                    "导入整合包（.mrpack / 传统 .zip）",
+                )
                 .into(),
             hint: lang
                 .pick(
-                    "Path to a local .mrpack archive (creates an isolated instance)",
-                    "本地 .mrpack 整合包路径（将创建独立实例）",
+                    "Modrinth, CurseForge, MCBBS, MultiMC/Prism, HMCL .zip — or drag file here",
+                    "支持 Modrinth / CurseForge / MCBBS / MultiMC / HMCL .zip，可直接拖放文件到终端",
                 )
                 .into(),
             input: TextInput::new("").with_max_chars(1024),
             action: InputAction::ImportModpack,
             error: None,
         });
+    }
+
+    pub fn open_import_asset_input(&mut self) {
+        let lang = self.lang();
+        self.modal = Some(Modal::Input {
+            title: lang
+                .pick("Import Local Asset", "导入本地资产")
+                .into(),
+            hint: lang
+                .pick(
+                    "Path(s) to modpack .zip/.mrpack, .jar mod, world, resource/shader pack — or drag here",
+                    "输入或拖放整合包 .zip/.mrpack、模组 .jar、存档、资源包、光影包或数据包路径",
+                )
+                .into(),
+            input: TextInput::new("").with_max_chars(2048),
+            action: InputAction::ImportAsset,
+            error: None,
+        });
+    }
+
+    fn confirm_drop_import(&mut self, state: DropImportState) {
+        let lang = self.lang();
+        let supported: Vec<std::path::PathBuf> = state
+            .assets
+            .iter()
+            .filter(|a| a.kind.is_supported())
+            .map(|a| a.path.clone())
+            .collect();
+        if supported.is_empty() {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick(
+                    "No supported Minecraft assets to import",
+                    "没有可导入的 Minecraft 资产",
+                ),
+            );
+            return;
+        }
+        if state.needs_instance() && state.target_instance.is_none() {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick(
+                    "Select or install an instance first before importing mods/packs/saves",
+                    "导入模组/资源包/存档前请先安装或选择一个活跃实例",
+                ),
+            );
+            return;
+        }
+        self.begin_drop_import(
+            supported,
+            state.target_instance,
+            state.install_loader,
+            state.enable_packs,
+        );
+    }
+
+    fn begin_drop_import(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        target_instance: Option<String>,
+        install_loader: bool,
+        enable_packs: bool,
+    ) {
+        let lang = self.lang();
+        if self.job.as_ref().is_some_and(JobView::is_running) {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("Wait for the current task to finish", "请等待当前任务完成"),
+            );
+            return;
+        }
+        let title = if paths.len() == 1 {
+            let label = paths[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "asset".into());
+            if lang == Lang::Chinese {
+                format!("导入 {label}")
+            } else {
+                format!("Import {label}")
+            }
+        } else if lang == Lang::Chinese {
+            format!("批量导入 {} 个资产", paths.len())
+        } else {
+            format!("Import {} asset(s)", paths.len())
+        };
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        self.show_job_panel = true;
+        self.job = Some(JobView::new(id, title));
+        progress::reset_cancel();
+        progress::set_job(id);
+        jobs::start_drop_import(
+            self.tx.clone(),
+            id,
+            self.game_dir.clone(),
+            self.settings.clone(),
+            paths,
+            target_instance,
+            install_loader,
+            enable_packs,
+        );
     }
 
     pub fn confirm_backup_instance(&mut self) {
@@ -7613,6 +7934,7 @@ impl App {
 #[derive(Debug)]
 enum ModalRequest {
     Confirm(ConfirmAction),
+    ConfirmDropImport,
     Input(InputAction, String),
     Pick(PickerKind, String),
     ReloadManifest,

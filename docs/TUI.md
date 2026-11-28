@@ -72,7 +72,7 @@ hot-rs-launcher tui --mode expert --theme tokyo     # 专家模式 + Tokyo Night
 | 区域 | 能力 |
 | --- | --- |
 | Dashboard | UX 模式自适应启动台（Guided 引导清单 / Standard 状态卡+快捷栏 / Expert 实时 CLI 预览）、游玩时长与 `[CUSTOM]` 覆盖标记、一键启动 |
-| Versions | 本地实例列表（支持 Fabric/Quilt/NeoForge/Forge）、详情（游玩时长、启动次数、独立覆盖、备注、磁盘占用）、`K` 实例独立配置、`I` 导入 `.mrpack`、`B` 备份、`e` 导出、`R`/`c` 重命名/复制、`d` 删除 |
+| Versions | 本地实例列表（支持 Fabric/Quilt/NeoForge/Forge）、详情（游玩时长、启动次数、独立覆盖、备注、磁盘占用）、`K` 实例独立配置、`I` 导入 `.mrpack` / 传统 `.zip` 整合包、`B` 备份、`e` 导出、`R`/`c` 重命名/复制、`d` 删除 |
 | Mods | 已安装模组列表、启停、卸载、Modrinth 浏览/搜索、安装、检查/应用更新（`↑` 标记）、`O` 一键安装推荐优化模组 |
 | Content | 存档备份/导入/删除；资源包与光影包启停/浏览下载/导入/删除；`t` 切换三类，`d` 浏览，`o` 打开目录 |
 | Accounts | 账号列表、默认账号、离线账号、Microsoft 浏览器/设备码登录、登出 |
@@ -80,7 +80,7 @@ hot-rs-launcher tui --mode expert --theme tokyo     # 专家模式 + Tokyo Night
 | Settings | 语言、内存（`a` 智能推荐）、窗口尺寸、下载线程、下载源、Java 运行时选择器、JVM 参数、GC 预设、减少动效、开场动画、**体验模式**、**配色主题**、**全屏**、**下载限速**、**分片加速** |
 | Activity | 完整活动日志、实时追踪、暂停跟随、清空 |
 | About (`8`) | 版本、CLI-ONLY 徽章、作者、GitHub（@Hotsteel2901）与 Codeberg（@hotsteel）仓库地址、GPL-3.0-only 许可证；`g` / `b` 打开仓库 |
-| 全局 | **`Ctrl+P` / `:` 命令面板**、升级下载遥测面板（分片/镜像/ETA/Sparkline）、可取消任务、Toast、帮助 |
+| 全局 | **`Ctrl+P` / `:` 命令面板**、**终端全局拖放导入资产**（自动识别整合包/模组/存档/资源包/光影/数据包/备份并弹窗确认）、升级下载遥测面板（分片/镜像/ETA/Sparkline）、可取消任务、Toast、帮助 |
 
 ## 快捷键
 
@@ -89,6 +89,7 @@ hot-rs-launcher tui --mode expert --theme tokyo     # 专家模式 + Tokyo Night
 | 按键 | 行为 |
 | --- | --- |
 | `Ctrl+P` / `:` | 打开全局命令面板（模糊搜索并执行任意动作） |
+| 拖放文件到终端 | 自动识别拖入的 `.zip`/`.mrpack` 整合包、`.jar` 模组、存档、资源包、光影包、数据包或备份，弹出「拖放导入资产」确认框（`l` 切换自动装加载器，`e` 切换自动启用，`Enter` 导入）；若当前正打开路径输入框则自动清理引号与 `file://` URI |
 | `Tab` / `Shift+Tab` | 下一个 / 上一个界面 |
 | `1` … `9` | 直接切换界面（`8` 关于，`9` 工具与维护） |
 | `↑` `↓` | 移动选择 |

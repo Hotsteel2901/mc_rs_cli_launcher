@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{AppError, AppResult};
-use crate::http;
 use crate::util;
 
 pub const LOADERS: [&str; 4] = ["fabric", "quilt", "forge", "neoforge"];
@@ -261,8 +260,11 @@ pub struct ModpackImport {
     pub base: String,
     pub loader: Option<String>,
     pub loader_version: Option<String>,
+    pub format: String,
     pub files: usize,
     pub overrides: usize,
+    pub recommended_ram_mb: Option<u32>,
+    pub missing_files: Vec<crate::modpack::MissingModpackFile>,
 }
 
 pub struct InstanceManager {
@@ -786,178 +788,29 @@ impl InstanceManager {
         })
     }
 
-    /// Import a Modrinth modpack (.mrpack) as a new instance. The base version
-    /// metadata is fetched when it is not installed yet; mod files and
-    /// overrides are written into the instance directory.
+    /// Import a Modrinth (.mrpack) or traditional (.zip) modpack as a new
+    /// isolated instance.
+    #[cfg(test)]
     pub fn import_modpack(&self, archive: &Path, name: Option<&str>) -> AppResult<ModpackImport> {
-        let file = fs::File::open(archive)?;
-        let mut zip = zip::ZipArchive::new(file).map_err(zip_error)?;
-        let mut index_name = None;
-        for i in 0..zip.len() {
-            if let Ok(entry) = zip.by_index(i) {
-                let entry_name = entry.name().to_string();
-                if entry_name.eq_ignore_ascii_case("modrinth.index.json") {
-                    index_name = Some(entry_name.clone());
-                }
-            }
-        }
-        let index_name = index_name.ok_or_else(|| {
-            AppError::Generic(
-                "This archive has no modrinth.index.json and is not a Modrinth modpack".into(),
-            )
-        })?;
-        let index: serde_json::Value = {
-            let mut entry = zip.by_name(&index_name).map_err(zip_error)?;
-            let mut text = String::new();
-            entry.read_to_string(&mut text)?;
-            serde_json::from_str(&text)?
-        };
-        if index["formatVersion"].as_u64() != Some(1) {
-            return Err(AppError::Generic(
-                "Unsupported modpack format (expected formatVersion 1)".into(),
-            ));
-        }
-        let base = index["dependencies"]["minecraft"]
-            .as_str()
-            .ok_or_else(|| {
-                AppError::Generic("Modpack does not declare a Minecraft version".into())
-            })?
-            .to_string();
-        util::validate_component(&base)?;
+        self.import_modpack_with_options(
+            archive,
+            &crate::modpack::ModpackImportOptions {
+                name: name.map(String::from),
+                ..Default::default()
+            },
+        )
+    }
 
-        let loader = [
-            ("fabric-loader", "fabric"),
-            ("quilt-loader", "quilt"),
-            ("forge", "forge"),
-            ("neoforge", "neoforge"),
-        ]
-        .iter()
-        .find(|(key, _)| index["dependencies"][*key].is_string())
-        .map(|(_, loader)| (*loader).to_string());
-        let loader_version = loader.as_deref().and_then(|loader| {
-            let key = match loader {
-                "fabric" => "fabric-loader",
-                "quilt" => "quilt-loader",
-                other => other,
-            };
-            index["dependencies"][key]
-                .as_str()
-                .map(|value| value.to_string())
-        });
-
-        let pack_name = index["name"]
-            .as_str()
-            .filter(|name| !name.trim().is_empty())
-            .or_else(|| index["versionId"].as_str())
-            .unwrap_or("modpack");
-        let id = sanitize_instance_id(name.unwrap_or(pack_name));
-        let dir = self.instance_dir(&id)?;
-        if dir.exists() {
-            return Err(AppError::Generic(format!(
-                "Instance '{id}' already exists; choose another name with --name"
-            )));
-        }
-        fs::create_dir_all(&dir)?;
-        // Any failure below removes this half-created instance instead of
-        // leaving a directory that looks installed but misses its mods.
-        let guard = PartialDir::new(&dir);
-
-        // Overrides first so launcher metadata cannot be overwritten by a pack.
-        // One bounded pass handles both override roots and rejects zip bombs.
-        let overrides =
-            util::extract_zip_entries(&mut zip, &dir, util::ZipLimits::default(), |name| {
-                ["overrides/", "client-overrides/"]
-                    .iter()
-                    .find_map(|prefix| name.strip_prefix(prefix).map(str::to_string))
-                    .filter(|relative| !relative.is_empty())
-            })?;
-        drop(zip);
-
-        let base_dir = self.versions_dir().join(&base);
-        let base_dir_existed = base_dir.exists();
-        let base_json = self.base_version_json(&base)?;
-        if !base_dir_existed {
-            // Metadata-only helper directory; the instance has its own copy and
-            // the base should not appear as a separately installed version.
-            let _ = fs::remove_dir_all(&base_dir);
-        }
-        let mut files = 0usize;
-        let mut batch_items = Vec::new();
-        for entry in index["files"].as_array().into_iter().flatten() {
-            if entry["env"]["client"].as_str() == Some("unsupported") {
-                continue;
-            }
-            let Some(relative) = entry["path"].as_str() else {
-                continue;
-            };
-            let target = util::safe_join(&dir, relative)?;
-            if target.exists() {
-                // An override already provides this file.
-                files += 1;
-                continue;
-            }
-            let urls: Vec<String> = entry["downloads"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let Some(primary_url) = urls.first().cloned() else {
-                continue;
-            };
-            let fallback_urls = urls.into_iter().skip(1).collect();
-            let label = target
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
-            batch_items.push(http::BatchItem {
-                url: primary_url,
-                fallback_urls,
-                dest: target,
-                label,
-                sha1: entry["hashes"]["sha1"].as_str().map(String::from),
-                expected_size: entry["fileSize"].as_u64(),
-            });
-            files += 1;
-        }
-        if !batch_items.is_empty() {
-            http::download_batch(batch_items, http::BatchOptions::new("Modpack files", 16))
-                .map_err(AppError::Http)?;
-        }
-
-        // Publish the instance only after every file is in place: a network
-        // failure must not leave something that `list-installed` calls ready.
-        let mut instance_json = base_json;
-        instance_json["id"] = serde_json::json!(id);
-        util::atomic_write(
-            &dir.join(format!("{id}.json")),
-            &serde_json::to_vec_pretty(&instance_json)?,
-        )?;
-        InstanceMarker {
-            base: Some(base.clone()),
-            loader: loader.clone(),
-            loader_version: loader_version.clone(),
-            name: Some(pack_name.to_string()),
-            pack: Some("modrinth".into()),
-            ..InstanceMarker::default()
-        }
-        .write(&dir)?;
-        guard.keep();
-
-        Ok(ModpackImport {
-            id,
-            base,
-            loader,
-            loader_version,
-            files,
-            overrides,
-        })
+    pub fn import_modpack_with_options(
+        &self,
+        archive: &Path,
+        options: &crate::modpack::ModpackImportOptions,
+    ) -> AppResult<ModpackImport> {
+        crate::modpack::import_modpack(&self.game_dir, archive, options)
     }
 
     /// Read the vanilla version json, downloading metadata when needed.
-    fn base_version_json(&self, mc: &str) -> AppResult<serde_json::Value> {
+    pub(crate) fn base_version_json(&self, mc: &str) -> AppResult<serde_json::Value> {
         let path = self.versions_dir().join(mc).join(format!("{mc}.json"));
         if let Ok(bytes) = fs::read(&path) {
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -1090,13 +943,13 @@ fn zip_error(error: zip::result::ZipError) -> AppError {
 }
 
 /// Deletes a directory that a failed install/modpack import left behind.
-struct PartialDir {
+pub(crate) struct PartialDir {
     path: PathBuf,
     keep: bool,
 }
 
 impl PartialDir {
-    fn new(path: &Path) -> Self {
+    pub(crate) fn new(path: &Path) -> Self {
         Self {
             path: path.to_path_buf(),
             keep: false,
@@ -1104,7 +957,7 @@ impl PartialDir {
     }
 
     /// Mark the directory as complete so it survives the drop.
-    fn keep(mut self) {
+    pub(crate) fn keep(mut self) {
         self.keep = true;
     }
 }

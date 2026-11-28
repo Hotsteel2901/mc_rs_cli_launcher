@@ -2670,4 +2670,111 @@ mod tests {
         assert!(text.contains("40/80"), "{text}");
         assert!(text.contains("ETA"), "{text}");
     }
+
+    #[test]
+    fn drag_and_drop_paste_opens_import_preview_and_renders_every_size() {
+        let (mut app, dir) = app_with_data();
+        app.splash_until = None;
+        // Build a CurseForge-style traditional .zip modpack, a mod jar and a
+        // resource pack, then "drop" all three in one bracketed paste.
+        let drops = dir.path().join("drops dir");
+        std::fs::create_dir_all(&drops).unwrap();
+        let make_zip = |path: &std::path::Path, entries: &[(&str, &[u8])]| {
+            use std::io::Write;
+            let file = std::fs::File::create(path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            for (name, bytes) in entries {
+                zip.start_file(*name, zip::write::FileOptions::default())
+                    .unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        let pack = drops.join("BMC Test Pack.zip");
+        make_zip(
+            &pack,
+            &[
+                (
+                    "manifest.json",
+                    br#"{"manifestType":"minecraftModpack","name":"BMC Test","minecraft":{"version":"1.20.1","modLoaders":[{"id":"forge-47.4.20","primary":true}],"recommendedRam":10112},"files":[{"projectID":1,"fileID":2}],"overrides":"overrides"}"#,
+                ),
+                ("overrides/config/a.toml", b"x=1"),
+            ],
+        );
+        let jar = drops.join("cool-mod.jar");
+        make_zip(
+            &jar,
+            &[("fabric.mod.json", br#"{"id":"coolmod","name":"Cool Mod"}"#)],
+        );
+        let rp = drops.join("pretty.zip");
+        make_zip(
+            &rp,
+            &[(
+                "pack.mcmeta",
+                br#"{"pack":{"pack_format":15,"description":"Pretty"}}"#,
+            )],
+        );
+
+        // GNOME/KDE terminals quote paths with spaces; macOS/Konsole escape spaces;
+        // Wayland/URI drops percent-encode spaces in file:// URIs.
+        let escaped_jar = jar.display().to_string().replace(' ', "\\ ");
+        let uri_rp = rp.display().to_string().replace(' ', "%20");
+        let pasted = format!("'{}' {} file://{}\n", pack.display(), escaped_jar, uri_rp);
+        app.handle_paste(&pasted);
+        let Some(Modal::DropImport(state)) = app.modal.as_ref() else {
+            panic!("drop did not open the import preview");
+        };
+        assert_eq!(state.assets.len(), 3);
+        assert!(state.has_modpack());
+        assert!(
+            state.install_loader,
+            "loader auto-install defaults on for modpacks"
+        );
+        assert_eq!(state.target_instance.as_deref(), Some("1.21.4"));
+
+        for (w, h) in [(120, 40), (100, 32), (80, 24), (60, 20)] {
+            let text = render_at(&mut app, w, h);
+            assert!(!text.trim().is_empty());
+        }
+        let text = render_at(&mut app, 120, 40);
+        assert!(text.contains("DROP IMPORT"), "{text}");
+        assert!(text.contains("CURSEFORGE"), "{text}");
+        assert!(text.contains("MC 1.20.1"), "{text}");
+        assert!(text.contains("forge 47.4.20"), "{text}");
+        assert!(text.contains("MOD"), "{text}");
+        assert!(text.contains("RESOURCE PACK"), "{text}");
+        assert!(text.contains("1.21.4"), "{text}");
+
+        // Keyboard toggles and navigation stay inside the modal.
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let Some(Modal::DropImport(state)) = app.modal.as_ref() else {
+            panic!("modal closed unexpectedly");
+        };
+        assert!(!state.install_loader);
+        assert_eq!(state.selected, 1);
+
+        // Chinese rendering of the same modal.
+        app.settings.language = "zh".into();
+        let zh: String = render_at(&mut app, 120, 40)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(zh.contains("拖放导入资产"), "{zh}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+
+        // Pasting non-paths outside any modal must not open anything.
+        app.handle_paste("just some text");
+        assert!(app.modal.is_none());
+
+        // A dropped quoted path inside a path input is unwrapped to a clean path.
+        app.open_import_modpack_input();
+        app.handle_paste(&format!("'{}'", pack.display()));
+        let Some(Modal::Input { input, .. }) = app.modal.as_ref() else {
+            panic!("input modal missing");
+        };
+        assert_eq!(input.value(), pack.display().to_string());
+    }
 }

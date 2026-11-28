@@ -4,6 +4,7 @@
 //! Fabric/Forge/NeoForge loaders, and Modrinth mods.
 
 mod account;
+mod asset_import;
 mod auth;
 mod content;
 mod diagnose;
@@ -19,6 +20,7 @@ mod launcher;
 pub mod log;
 mod maintenance;
 mod mod_manager;
+mod modpack;
 mod modrinth;
 mod neoforge;
 mod ping;
@@ -264,6 +266,7 @@ fn build_cli() -> Command {
              hot-rs-launcher config -v 1.21.4 --ram 6G --gc zgc\n  \
              hot-rs-launcher speedtest                   # Benchmark Mojang vs BMCLAPI\n  \
              hot-rs-launcher ping mc.hypixel.net         # Ping a Minecraft server\n  \
+             hot-rs-launcher import ./pack.zip ./mod.jar # Auto-detect & import dropped assets\n  \
              hot-rs-launcher wizard                      # Interactive CLI quick-setup\n  \
              hot-rs-launcher tui                         # Full-screen terminal UI",
         )
@@ -370,6 +373,8 @@ fn build_cli() -> Command {
             arg!(--"install-loader" "Install the loader needed by an imported modpack or shader")
                 .action(ArgAction::SetTrue),
         )
+        .arg(arg!(--"cf-api-key" <KEY> "CurseForge API key (also reads MC_LAUNCHER_CF_API_KEY / CURSEFORGE_API_KEY)"))
+        .arg(arg!(--"manual-dir" <DIR> "Folder of manually downloaded CurseForge mods to reuse during import"))
         .arg(
             arg!(--json "Print machine-readable JSON for list commands").action(ArgAction::SetTrue),
         )
@@ -444,6 +449,7 @@ fn build_cli() -> Command {
                     "config",
                     "export-modpack",
                     "import-modpack",
+                    "import",
                     "update-mods",
                     "diagnose",
                     "backup",
@@ -475,8 +481,12 @@ fn build_cli() -> Command {
                     "ui",
                 ]),
         )
-        // Positional: query
-        .arg(arg!([QUERY] "Username (offline), server address (ping), or mod search query / slug"))
+        // Positional: query & optional extra paths (for `import`)
+        .arg(arg!([QUERY] "Username (offline), server address (ping), asset path (import), or mod search query / slug"))
+        .arg(
+            arg!([EXTRA]... "Additional asset paths to import (drag-and-drop multiple files)")
+                .num_args(0..),
+        )
         .arg(arg!(--"launcher-version" "Print launcher version").action(ArgAction::Version))
         .arg(
             arg!(--about "Show project, author and repository information")
@@ -546,6 +556,10 @@ fn main() {
     let threads = *matches.get_one::<usize>("threads").unwrap();
     let mut action = matches.get_one::<String>("ACTION").unwrap().clone();
     let query = matches.get_one::<String>("QUERY").cloned();
+    let extra_queries: Vec<String> = matches
+        .get_many::<String>("EXTRA")
+        .map(|vals| vals.cloned().collect())
+        .unwrap_or_default();
     let mc_version = matches.get_one::<String>("version").cloned();
     let loader_arg = matches.get_one::<String>("loader").cloned();
     let loader_version = matches.get_one::<String>("loader-version").cloned();
@@ -593,6 +607,11 @@ fn main() {
     let keep_mods = matches.get_flag("keep-mods");
     let with_mods = matches.get_flag("with-mods");
     let install_loader = matches.get_flag("install-loader");
+    let cf_api_key = matches.get_one::<String>("cf-api-key").cloned();
+    let manual_dir = matches
+        .get_one::<String>("manual-dir")
+        .cloned()
+        .map(PathBuf::from);
     let json_output = matches.get_flag("json");
     let assume_yes = matches.get_flag("yes");
     let no_deps = matches.get_flag("no-deps");
@@ -839,18 +858,52 @@ fn main() {
             cmd_export_modpack(&game_dir, &id, loader.as_deref(), output.clone());
         }
         "import-modpack" => {
-            let archive = query.clone().unwrap_or_else(|| {
+            let raw = query.clone().unwrap_or_else(|| {
                 crate::die!(
-                    "Provide the .mrpack file to import.",
-                    "Example: hot-rs-launcher import-modpack ./pack.mrpack"
+                    "Provide the .mrpack or .zip modpack file to import.",
+                    "Example: hot-rs-launcher import-modpack ./pack.zip"
                 )
             });
+            let cleaned = asset_import::unwrap_single_dropped_path(&raw).unwrap_or(raw);
             cmd_import_modpack(
                 &game_dir,
-                std::path::Path::new(&archive),
+                std::path::Path::new(&cleaned),
                 new_name.as_deref(),
                 install_loader,
                 java_path.as_deref(),
+                cf_api_key.clone(),
+                manual_dir.clone(),
+                threads,
+                json_output,
+            );
+        }
+        "import" => {
+            let mut raw_inputs = Vec::new();
+            if let Some(first) = query.clone() {
+                raw_inputs.push(first);
+            }
+            raw_inputs.extend(extra_queries.iter().cloned());
+            if raw_inputs.is_empty() {
+                crate::die!(
+                    "Provide one or more file/folder paths to import (supports drag-and-drop).",
+                    "Example: hot-rs-launcher import ./BMC4.zip ./sodium.jar -v 1.20.1"
+                );
+            }
+            cmd_import(
+                &game_dir,
+                &raw_inputs,
+                asset_import::AssetImportOptions {
+                    instance: mc_version.clone(),
+                    name: new_name.clone(),
+                    install_loader,
+                    enable: enable_pack,
+                    java: java_path.clone(),
+                    cf_api_key: cf_api_key.clone(),
+                    manual_dir: manual_dir.clone(),
+                    threads,
+                },
+                dry_run,
+                json_output,
             );
         }
         "update-mods" => cmd_update_mods(
@@ -2813,21 +2866,95 @@ fn cmd_export_modpack(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_import_modpack(
     game_dir: &std::path::Path,
     archive: &std::path::Path,
     name: Option<&str>,
     install_loader: bool,
     java: Option<&str>,
+    cf_api_key: Option<String>,
+    manual_dir: Option<PathBuf>,
+    threads: usize,
+    json_output: bool,
 ) {
     let manager = InstanceManager::new(game_dir);
-    crate::log::header("Import Modpack");
-    crate::info!("Archive: {}", archive.display());
+    if !json_output {
+        crate::log::header("Import Modpack");
+        crate::info!("Archive: {}", archive.display());
+    }
     let report = manager
-        .import_modpack(archive, name)
+        .import_modpack_with_options(
+            archive,
+            &modpack::ModpackImportOptions {
+                name: name.map(String::from),
+                cf_api_key,
+                manual_dir,
+                threads,
+            },
+        )
         .unwrap_or_else(|e| crate::die!(format!("Import failed: {e}")));
+
+    let mut loader_installed = None;
+    let mut loader_error = None;
+    if let Some(loader) = report.loader.as_deref() {
+        let installed =
+            crate::instance::loader_profile_path(game_dir, loader, &report.id).is_some();
+        if installed {
+            if !json_output {
+                crate::info!("{} is already installed for this instance.", loader);
+            }
+        } else if install_loader {
+            if !json_output {
+                crate::info!(
+                    "Installing {} {}...",
+                    loader,
+                    report.loader_version.as_deref().unwrap_or("")
+                );
+            }
+            if let Some(res) = asset_import::install_modpack_loader(game_dir, &report, java) {
+                match res {
+                    Ok(summary) => {
+                        if !json_output {
+                            crate::success!("{} installed ({}).", loader, summary);
+                        }
+                        loader_installed = Some(summary);
+                    }
+                    Err(error) => {
+                        if !json_output {
+                            crate::error_msg!("Loader install failed: {error}");
+                        }
+                        loader_error = Some(error);
+                    }
+                }
+            }
+        }
+    }
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "id": report.id,
+                "base": report.base,
+                "format": report.format,
+                "loader": report.loader,
+                "loader_version": report.loader_version,
+                "files": report.files,
+                "overrides": report.overrides,
+                "recommended_ram_mb": report.recommended_ram_mb,
+                "loader_installed": loader_installed,
+                "loader_error": loader_error,
+                "missing_files": report.missing_files,
+            }))
+            .unwrap()
+        );
+        return;
+    }
+
     crate::success!(
-        "Imported '{}' (Minecraft {}{})",
+        "Imported {} modpack '{}' (Minecraft {}{})",
+        report.format,
         report.id,
         report.base,
         report
@@ -2838,42 +2965,36 @@ fn cmd_import_modpack(
     );
     println!("  Downloaded: {} file(s)", report.files);
     println!("  Overrides:  {} file(s)", report.overrides);
+    if let Some(ram) = report.recommended_ram_mb {
+        println!("  RAM preset: {ram} MiB (saved to instance.json)");
+    }
+    if !report.missing_files.is_empty() {
+        crate::warn_msg!(
+            "{} file(s) could not be downloaded automatically (see versions/{}/MISSING_FILES.txt):",
+            report.missing_files.len(),
+            report.id
+        );
+        for item in report.missing_files.iter().take(10) {
+            println!(
+                "  - {} -> {}/  {}",
+                item.file_name.as_deref().unwrap_or("(unknown)"),
+                item.target_dir,
+                item.url
+            );
+        }
+        if report.missing_files.len() > 10 {
+            println!("  ... and {} more", report.missing_files.len() - 10);
+        }
+        crate::info!(
+            "After downloading them manually, run: hot-rs-launcher import <file> -v {}",
+            report.id
+        );
+    }
 
     if let Some(loader) = report.loader.as_deref() {
-        let installed =
-            crate::instance::loader_profile_path(game_dir, loader, &report.id).is_some();
-        if installed {
-            crate::info!("{} is already installed for this instance.", loader);
-        } else if install_loader {
-            crate::info!(
-                "Installing {} {}...",
-                loader,
-                report.loader_version.as_deref().unwrap_or("")
-            );
-            let result = match loader {
-                "fabric" => FabricManager::new(game_dir)
-                    .install(&report.base, report.loader_version.as_deref())
-                    .map(|(jars, _)| format!("{} libraries", jars.len())),
-                "quilt" => QuiltManager::new(game_dir)
-                    .install(&report.base, report.loader_version.as_deref())
-                    .map(|(jars, _)| format!("{} libraries", jars.len())),
-                "forge" => ForgeManager::new(game_dir)
-                    .install(&report.base, report.loader_version.as_deref(), java)
-                    .map(|(id, _)| id),
-                "neoforge" => NeoForgeManager::new(game_dir)
-                    .install(&report.base, report.loader_version.as_deref(), java)
-                    .map(|(id, _)| id),
-                other => Err(crate::error::AppError::Loader(format!(
-                    "Unsupported loader {other}"
-                ))),
-            };
-            match result {
-                Ok(summary) => crate::success!("{} installed ({}).", loader, summary),
-                Err(error) => {
-                    crate::error_msg!("Loader install failed: {error}");
-                }
-            }
-        } else {
+        if !install_loader
+            && crate::instance::loader_profile_path(game_dir, loader, &report.id).is_none()
+        {
             let version_flag = report
                 .loader_version
                 .as_deref()
@@ -2888,6 +3009,124 @@ fn cmd_import_modpack(
         }
     }
     crate::info!("Launch with: hot-rs-launcher play -v {}", report.id);
+}
+
+fn cmd_import(
+    game_dir: &std::path::Path,
+    raw_inputs: &[String],
+    options: asset_import::AssetImportOptions,
+    dry_run: bool,
+    json_output: bool,
+) {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for raw in raw_inputs {
+        let parsed = asset_import::parse_dropped_paths(raw);
+        if parsed.is_empty() {
+            paths.push(PathBuf::from(raw));
+        } else {
+            for p in parsed {
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+
+    let detected: Vec<asset_import::DetectedAsset> = paths
+        .iter()
+        .map(|p| asset_import::inspect_asset(p))
+        .collect();
+
+    if dry_run {
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&detected).unwrap());
+            return;
+        }
+        crate::log::header("Inspect Dropped Assets (Dry Run)");
+        for asset in &detected {
+            println!(
+                "  [{}] {} — {}",
+                asset.kind.badge(),
+                asset.display_name,
+                asset.detail_line(false)
+            );
+            println!("      path: {}", asset.path.display());
+        }
+        return;
+    }
+
+    if !json_output {
+        crate::log::header("Import Assets");
+    }
+    let mut outcomes = Vec::new();
+    let mut errors = Vec::new();
+    let multi = detected.len() > 1;
+    for asset in &detected {
+        let mut item_opts = options.clone();
+        if multi {
+            // Do not apply a single --name to every file in a multi-file drop.
+            item_opts.name = None;
+        }
+        if !json_output {
+            crate::info!(
+                "[{}] {} ({})",
+                asset.kind.badge(),
+                asset.display_name,
+                asset.detail_line(false)
+            );
+        }
+        match asset_import::import_detected_asset(game_dir, asset, &item_opts) {
+            Ok(outcome) => {
+                if !json_output {
+                    crate::success!("{}", outcome.summary);
+                    if let Some(loader) = outcome.loader_installed.as_deref() {
+                        crate::success!("Loader installed: {loader}");
+                    }
+                    if let Some(err) = outcome.loader_error.as_deref() {
+                        crate::warn_msg!("Loader install failed: {err}");
+                    }
+                    if !outcome.missing_files.is_empty() {
+                        crate::warn_msg!(
+                            "{} file(s) need manual download (see versions/{}/MISSING_FILES.txt)",
+                            outcome.missing_files.len(),
+                            outcome.target_instance
+                        );
+                    }
+                }
+                outcomes.push(outcome);
+            }
+            Err(error) => {
+                if !json_output {
+                    crate::error_msg!("{}: {error}", asset.display_name);
+                }
+                errors.push(format!("{}: {error}", asset.display_name));
+            }
+        }
+    }
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": errors.is_empty(),
+                "imported": outcomes,
+                "errors": errors,
+            }))
+            .unwrap()
+        );
+        if !errors.is_empty() {
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if !errors.is_empty() {
+        crate::die!(format!(
+            "{} of {} asset(s) failed to import.",
+            errors.len(),
+            detected.len()
+        ));
+    }
 }
 
 fn cmd_update_mods(

@@ -10,7 +10,7 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use crate::tui::app::{
-    palette_commands, App, CommandPaletteState, Modal, MouseAction, PickerState,
+    palette_commands, App, CommandPaletteState, DropImportState, Modal, MouseAction, PickerState,
 };
 use crate::tui::i18n::Lang;
 use crate::tui::theme;
@@ -39,7 +39,325 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         Modal::Picker(picker) => picker_modal(frame, lang, picker, area, t),
         Modal::Login { selected } => login(frame, lang, *selected, area, t),
         Modal::CommandPalette(palette) => command_palette(frame, lang, palette, area, t),
+        Modal::DropImport(state) => drop_import(frame, lang, state, area, t),
     }
+}
+
+fn drop_import(frame: &mut Frame, lang: Lang, state: &DropImportState, area: Rect, t: f64) {
+    let p = theme::palette();
+    let height = (area.height.saturating_sub(4)).clamp(12, 26);
+    let rect = centered_rect(area, 88, 92, height);
+    frame.render_widget(Clear, rect);
+    let title = if lang == Lang::Chinese {
+        format!("拖放导入资产 · {} 个项目", state.assets.len())
+    } else {
+        format!("DROP IMPORT · {} asset(s)", state.assets.len())
+    };
+    let block = panel(title, p.green, true, t, p.surface);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    register_mouse(rect, MouseAction::Noop);
+    if inner.height < 6 {
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(2),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let chinese = lang == Lang::Chinese;
+    let supported = state.supported_count();
+    let summary = if chinese {
+        format!(
+            " 已识别 {supported}/{} 个可导入资产 · ↑↓ 浏览详情",
+            state.assets.len()
+        )
+    } else {
+        format!(
+            " Detected {supported}/{} supported Minecraft asset(s) · ↑↓ inspect",
+            state.assets.len()
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(
+            summary,
+            Style::default().fg(p.text_dim).bg(p.surface),
+        )]))
+        .style(Style::default().bg(p.surface)),
+        rows[0],
+    );
+
+    let row_width = rows[1].width as usize;
+    let items: Vec<ListItem> = state
+        .assets
+        .iter()
+        .enumerate()
+        .map(|(index, asset)| {
+            let selected = index == state.selected;
+            let row_bg = if selected {
+                theme::mix(p.surface, p.green, 0.14)
+            } else {
+                p.surface
+            };
+            let badge_color = match &asset.kind {
+                crate::asset_import::AssetKind::Modpack(s) => match s.format {
+                    crate::modpack::ModpackFormat::CurseForge => p.gold,
+                    crate::modpack::ModpackFormat::Modrinth => p.green,
+                    _ => p.cyan,
+                },
+                crate::asset_import::AssetKind::Mod { .. } => p.purple,
+                crate::asset_import::AssetKind::Save { .. } => p.lime,
+                crate::asset_import::AssetKind::ResourcePack { .. }
+                | crate::asset_import::AssetKind::ShaderPack
+                | crate::asset_import::AssetKind::DataPack { .. } => p.blue,
+                crate::asset_import::AssetKind::Backup { .. } => p.cyan,
+                crate::asset_import::AssetKind::Unknown { .. } => p.red,
+            };
+            let size_text = if asset.size_bytes > 0 {
+                format!(" ({})", theme::format_bytes(asset.size_bytes))
+            } else {
+                String::new()
+            };
+            let detail = format!(
+                "{} · {}",
+                asset.kind.label(chinese),
+                asset.detail_line(chinese)
+            );
+            let title_budget = row_width.saturating_sub(22).max(16);
+            let line1 = Line::from(vec![
+                Span::styled(" ", Style::default().bg(row_bg)),
+                badge(
+                    theme::pad_width(asset.kind.badge(), 10),
+                    badge_color,
+                    row_bg,
+                ),
+                Span::styled(" ", Style::default().bg(row_bg)),
+                Span::styled(
+                    theme::truncate_chars(
+                        &format!("{}{size_text}", asset.display_name),
+                        title_budget,
+                    ),
+                    Style::default()
+                        .fg(if selected { p.text } else { p.text_dim })
+                        .bg(row_bg)
+                        .add_modifier(if selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+            ]);
+            let line2 = Line::from(vec![
+                Span::styled("              ", Style::default().bg(row_bg)),
+                Span::styled(
+                    theme::truncate_chars(&detail, row_width.saturating_sub(15).max(12)),
+                    Style::default()
+                        .fg(if asset.kind.is_supported() {
+                            p.text_faint
+                        } else {
+                            p.red
+                        })
+                        .bg(row_bg),
+                ),
+            ]);
+            ListItem::new(vec![line1, line2]).style(Style::default().bg(row_bg))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .highlight_symbol("▌")
+        .highlight_style(Style::default().bg(theme::mix(p.surface, p.green, 0.14)))
+        .style(Style::default().bg(p.surface));
+    let visible = (rows[1].height as usize / 2).max(1);
+    let offset = window_offset(state.selected, state.assets.len(), visible);
+    let mut list_state = ListState::default()
+        .with_offset(offset)
+        .with_selected(Some(state.selected));
+    frame.render_stateful_widget(list, rows[1], &mut list_state);
+    let count = visible.min(state.assets.len().saturating_sub(offset));
+    for slot in 0..count {
+        register_mouse(
+            Rect {
+                x: rows[1].x,
+                y: rows[1].y + (slot * 2) as u16,
+                width: rows[1].width,
+                height: 2.min(rows[1].height.saturating_sub((slot * 2) as u16)),
+            },
+            MouseAction::DropImportRow(offset + slot),
+        );
+    }
+
+    // Options & target instance bar
+    let mut opt_lines = Vec::new();
+    let target_line = if state.needs_instance() {
+        match state.target_instance.as_deref() {
+            Some(inst) => Line::from(vec![
+                Span::styled(
+                    format!(" {} ", lang.pick("Target instance:", "目标实例：")),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                ),
+                Span::styled(
+                    inst.to_string(),
+                    Style::default()
+                        .fg(p.green)
+                        .bg(p.surface)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            None => Line::from(vec![Span::styled(
+                format!(
+                    " ! {}",
+                    lang.pick(
+                        "No active instance selected — install/select one to import mods/packs/saves",
+                        "未选择活跃实例 — 导入模组/资源包/存档前请先安装或选择实例"
+                    )
+                ),
+                Style::default().fg(p.red).bg(p.surface),
+            )]),
+        }
+    } else {
+        Line::from(vec![Span::styled(
+            format!(
+                " ◆ {}",
+                lang.pick(
+                    "Modpacks create a new isolated instance automatically",
+                    "整合包将自动创建全新独立实例（不覆盖现有实例）"
+                )
+            ),
+            Style::default().fg(p.cyan).bg(p.surface),
+        )])
+    };
+    opt_lines.push(target_line);
+
+    let mut toggle_spans = vec![Span::styled(" ", Style::default().bg(p.surface))];
+    let mut x_cursor = rows[2].x + 1;
+    let toggle_y = rows[2].y + 1;
+    if state.has_modpack() {
+        let txt = format!(
+            " [l] {}: {} ",
+            lang.pick("Auto-install loader", "自动安装加载器"),
+            if state.install_loader {
+                lang.pick("ON", "开")
+            } else {
+                lang.pick("OFF", "关")
+            }
+        );
+        let w = theme::display_width(&txt) as u16;
+        toggle_spans.push(Span::styled(
+            txt,
+            Style::default()
+                .fg(if state.install_loader {
+                    p.bg
+                } else {
+                    p.text_dim
+                })
+                .bg(if state.install_loader {
+                    p.green
+                } else {
+                    p.surface_hi
+                })
+                .add_modifier(Modifier::BOLD),
+        ));
+        register_mouse(
+            Rect {
+                x: x_cursor,
+                y: toggle_y,
+                width: w,
+                height: 1,
+            },
+            MouseAction::DropImportToggleLoader,
+        );
+        x_cursor = x_cursor.saturating_add(w + 2);
+        toggle_spans.push(Span::styled("  ", Style::default().bg(p.surface)));
+    }
+    if state.has_enableable_pack() {
+        let txt = format!(
+            " [e] {}: {} ",
+            lang.pick("Auto-enable pack", "导入后立即启用"),
+            if state.enable_packs {
+                lang.pick("ON", "开")
+            } else {
+                lang.pick("OFF", "关")
+            }
+        );
+        let w = theme::display_width(&txt) as u16;
+        toggle_spans.push(Span::styled(
+            txt,
+            Style::default()
+                .fg(if state.enable_packs { p.bg } else { p.text_dim })
+                .bg(if state.enable_packs {
+                    p.cyan
+                } else {
+                    p.surface_hi
+                })
+                .add_modifier(Modifier::BOLD),
+        ));
+        register_mouse(
+            Rect {
+                x: x_cursor,
+                y: toggle_y,
+                width: w,
+                height: 1,
+            },
+            MouseAction::DropImportToggleEnable,
+        );
+    }
+    opt_lines.push(Line::from(toggle_spans));
+    frame.render_widget(
+        Paragraph::new(opt_lines).style(Style::default().bg(p.surface)),
+        rows[2],
+    );
+
+    // Confirm / Cancel footer buttons
+    let confirm_label = format!(" {} ", lang.pick("Enter · Import Now", "回车 · 立即导入"));
+    let cancel_label = format!(" {} ", lang.pick("Esc · Cancel", "Esc · 取消"));
+    let confirm_w = theme::display_width(&confirm_label) as u16;
+    let cancel_w = theme::display_width(&cancel_label) as u16;
+    let total_w = confirm_w + 2 + cancel_w;
+    let start_x = rows[3]
+        .x
+        .saturating_add(rows[3].width.saturating_sub(total_w) / 2);
+    let can_import = supported > 0 && (!state.needs_instance() || state.target_instance.is_some());
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                confirm_label,
+                Style::default()
+                    .fg(if can_import { p.bg } else { p.text_faint })
+                    .bg(if can_import { p.green } else { p.surface_hi })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default().bg(p.surface)),
+            Span::styled(cancel_label, Style::default().fg(p.text).bg(p.surface_hi)),
+        ]))
+        .alignment(Alignment::Center)
+        .style(Style::default().bg(p.surface)),
+        rows[3],
+    );
+    register_mouse(
+        Rect {
+            x: start_x,
+            y: rows[3].y,
+            width: confirm_w,
+            height: 1,
+        },
+        MouseAction::DropImportConfirm,
+    );
+    register_mouse(
+        Rect {
+            x: start_x.saturating_add(confirm_w + 2),
+            y: rows[3].y,
+            width: cancel_w,
+            height: 1,
+        },
+        MouseAction::ConfirmNo,
+    );
 }
 
 fn command_palette(
@@ -369,6 +687,13 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             key("1 … 9"),
             desc(tr("jump to any screen directly (9 = Tools)", "直接跳转到任意界面（9 = 工具维护）")),
         ]),
+        Line::from(vec![
+            key("drag & drop"),
+            desc(tr(
+                "drop .zip/.mrpack modpacks, .jar mods, saves or packs onto terminal",
+                "直接拖放 .zip/.mrpack 整合包、.jar 模组、存档、资源包或光影包到终端窗口",
+            )),
+        ]),
         Line::from(vec![key("?"), desc(tr("this help", "显示此帮助"))]),
         Line::from(vec![key("j"), desc(tr("show or hide the download/job panel", "显示/隐藏下载与任务面板"))]),
         Line::from(vec![key("c"), desc(tr("cancel a running task", "取消正在运行的任务"))]),
@@ -406,7 +731,10 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
         ]),
         Line::from(vec![
             key("I / e"),
-            desc(tr("import / export Modrinth .mrpack modpack", "导入 / 导出 Modrinth .mrpack 整合包")),
+            desc(tr(
+                "import (.mrpack / .zip) or export (.mrpack) modpack",
+                "导入（.mrpack / 传统 .zip）或导出（.mrpack）整合包",
+            )),
         ]),
         Line::from(vec![key("B"), desc(tr("backup selected instance", "备份所选实例"))]),
         Line::from(vec![key("R / c"), desc(tr("rename / copy instance", "重命名 / 复制实例"))]),

@@ -974,3 +974,132 @@ fn wizard_refuses_non_tty_without_creating_files() {
     );
     assert!(!game.exists());
 }
+
+fn write_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+    use std::io::Write;
+    let file = std::fs::File::create(path).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    for (name, bytes) in entries {
+        zip.start_file(*name, zip::write::FileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn import_detects_and_installs_dropped_assets_and_traditional_zip_modpacks_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("game");
+    make_instance(&game, "1.20.1");
+    let drops = dir.path().join("my drops");
+    std::fs::create_dir_all(&drops).unwrap();
+
+    let jar = drops.join("cool mod.jar");
+    write_zip(
+        &jar,
+        &[(
+            "META-INF/mods.toml",
+            b"[[mods]]\nmodId=\"coolmod\"\ndisplayName=\"Cool Mod\"\n",
+        )],
+    );
+    let rp = drops.join("pretty.zip");
+    write_zip(
+        &rp,
+        &[(
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":15,"description":"Pretty"}}"#,
+        )],
+    );
+    // MultiMC/Prism traditional zip wrapped in a top-level folder (no network needed).
+    let prism = drops.join("prism.zip");
+    write_zip(
+        &prism,
+        &[
+            (
+                "Prism Pack/mmc-pack.json",
+                br#"{"components":[{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.minecraftforge","version":"47.4.20"}]}"#,
+            ),
+            ("Prism Pack/instance.cfg", b"name=Prism Pack\nMaxMemAlloc=4096\n"),
+            ("Prism Pack/.minecraft/config/a.toml", b"x=1"),
+        ],
+    );
+
+    // Dry run lists every detected type as JSON without touching the game dir.
+    let inspect = run(
+        &game,
+        &[
+            "import",
+            jar.to_str().unwrap(),
+            rp.to_str().unwrap(),
+            prism.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(
+        inspect.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let listed: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    let kinds: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["kind"]["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["mod", "resource_pack", "modpack"]);
+    assert_eq!(listed[2]["kind"]["format"], "multi_mc");
+    assert_eq!(listed[2]["kind"]["loader"], "forge");
+
+    // A pasted terminal drop string (quoted + percent-encoded file:// URI) imports everything.
+    let uri_rp = rp.display().to_string().replace(' ', "%20");
+    let pasted = format!("'{}' file://{}", jar.display(), uri_rp);
+    let result = run(
+        &game,
+        &["import", &pasted, "-v", "1.20.1", "--enable", "--json"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["imported"].as_array().unwrap().len(), 2);
+    let inst = game.join("versions/1.20.1");
+    assert!(inst.join("mods/cool mod.jar").is_file());
+    assert!(inst.join("resourcepacks/pretty.zip").is_file());
+    let options = std::fs::read_to_string(inst.join("options.txt")).unwrap();
+    assert!(options.contains("file/pretty.zip"), "{options}");
+
+    // Traditional .zip modpack through import-modpack.
+    let pack = run(
+        &game,
+        &[
+            "import-modpack",
+            prism.to_str().unwrap(),
+            "--name",
+            "prism-inst",
+            "--json",
+        ],
+    );
+    assert!(
+        pack.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pack.stderr)
+    );
+    let pack: serde_json::Value = serde_json::from_slice(&pack.stdout).unwrap();
+    assert_eq!(pack["format"], "multimc");
+    assert_eq!(pack["loader"], "forge");
+    assert_eq!(pack["loader_version"], "47.4.20");
+    assert!(game.join("versions/prism-inst/config/a.toml").is_file());
+    assert!(game.join("versions/prism-inst/prism-inst.json").is_file());
+
+    // Unknown files fail clearly with a non-zero exit code.
+    let junk = drops.join("notes.txt");
+    std::fs::write(&junk, "hello").unwrap();
+    let bad = run(&game, &["import", junk.to_str().unwrap(), "-v", "1.20.1"]);
+    assert!(!bad.status.success());
+}

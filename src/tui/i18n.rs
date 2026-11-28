@@ -83,6 +83,9 @@ pub fn localize_job_phase(lang: Lang, label: &str) -> &str {
         "Resolve Modrinth project" => "解析 Modrinth 项目",
         "Enable resource pack" => "启用资源包",
         "Enable shader pack" => "启用光影包",
+        "Resolving CurseForge files" => "解析 CurseForge 文件元数据",
+        "CurseForge modpack files" => "下载 CurseForge 整合包文件",
+        "Modpack files" => "下载整合包文件",
         _ => label,
     }
 }
