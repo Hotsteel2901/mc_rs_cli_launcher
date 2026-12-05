@@ -44,16 +44,117 @@ fn jar_matches_slug(file: &str, slug: &str) -> bool {
     rest.is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
 }
 
-/// Read the mod id from a jar's metadata, so dependency detection does not
-/// depend on guessing from filenames.
-fn read_mod_id(path: &Path) -> Option<String> {
+/// Extracted local metadata from a mod JAR's descriptor file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ModMeta {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub authors: Vec<String>,
+    pub description: Option<String>,
+    pub loader: Option<String>,
+}
+
+/// Extract numeric runs from a version string without compiling regexes.
+pub(crate) fn extract_version_numbers(value: &str) -> Vec<u32> {
+    let mut nums = Vec::new();
+    let mut current: Option<u32> = None;
+    for byte in value.bytes() {
+        if byte.is_ascii_digit() {
+            let digit = (byte - b'0') as u32;
+            current = Some(
+                current
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit),
+            );
+        } else if let Some(num) = current.take() {
+            nums.push(num);
+        }
+    }
+    if let Some(num) = current {
+        nums.push(num);
+    }
+    nums
+}
+
+fn is_plain_mc_version(value: &str) -> bool {
+    let mut parts = value.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let patch = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    !major.is_empty()
+        && major.bytes().all(|b| b.is_ascii_digit())
+        && !minor.is_empty()
+        && minor.bytes().all(|b| b.is_ascii_digit())
+        && patch.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn parse_toml_field(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix(key) else {
+            continue;
+        };
+        if !rest.starts_with([' ', '\t', '=']) {
+            continue;
+        }
+        let Some((_, raw_val)) = rest.split_once('=') else {
+            continue;
+        };
+        let val = raw_val.trim();
+        // Skip multiline triple-quoted markers handled separately or simple quoted strings.
+        if let Some(inner) = val.strip_prefix('"').and_then(|s| s.split('"').next()) {
+            let cleaned = inner.trim();
+            if !cleaned.is_empty() && !cleaned.starts_with("${") {
+                return Some(cleaned.to_string());
+            }
+        } else if let Some(inner) = val.strip_prefix('\'').and_then(|s| s.split('\'').next()) {
+            let cleaned = inner.trim();
+            if !cleaned.is_empty() && !cleaned.starts_with("${") {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_json_authors(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .map(str::trim)
+                    .or_else(|| item.get("name").and_then(|v| v.as_str()).map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            })
+            .take(5)
+            .collect(),
+        serde_json::Value::Object(map) => map.keys().take(5).cloned().collect(),
+        serde_json::Value::String(s) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        _ => Vec::new(),
+    }
+}
+
+/// Read structured mod metadata from a `.jar` or `.jar.disabled` archive.
+pub fn read_mod_meta(path: &Path) -> Option<ModMeta> {
     let file = std::fs::File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
-    for name in [
-        "fabric.mod.json",
-        "quilt.mod.json",
-        "META-INF/neoforge.mods.toml",
-        "META-INF/mods.toml",
+    for (name, loader_hint) in [
+        ("fabric.mod.json", "Fabric"),
+        ("quilt.mod.json", "Quilt"),
+        ("META-INF/neoforge.mods.toml", "NeoForge"),
+        ("META-INF/mods.toml", "Forge"),
+        ("mcmod.info", "Forge"),
     ] {
         let Ok(mut entry) = archive.by_name(name) else {
             continue;
@@ -65,24 +166,98 @@ fn read_mod_id(path: &Path) -> Option<String> {
         if std::io::Read::read_to_string(&mut entry, &mut text).is_err() {
             continue;
         }
-        if name.ends_with(".json") {
-            let parsed = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-            return parsed
-                .get("id")
-                .or_else(|| parsed.get("quilt_loader").and_then(|q| q.get("id")))
-                .and_then(|value| value.as_str())
-                .map(|value| value.to_ascii_lowercase());
+        if name == "fabric.mod.json" {
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            return Some(ModMeta {
+                id: parsed["id"].as_str().map(|s| s.to_ascii_lowercase()),
+                name: parsed["name"].as_str().map(|s| s.trim().to_string()),
+                version: parsed["version"].as_str().map(|s| s.trim().to_string()),
+                authors: parse_json_authors(&parsed["authors"]),
+                description: parsed["description"]
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                loader: Some(loader_hint.to_string()),
+            });
         }
-        for line in text.lines() {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("modId") {
-                if let Some((_, value)) = rest.split_once('=') {
-                    return Some(value.trim().trim_matches('"').to_ascii_lowercase());
-                }
+        if name == "quilt.mod.json" {
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let ql = &parsed["quilt_loader"];
+            let meta = &ql["metadata"];
+            return Some(ModMeta {
+                id: ql["id"]
+                    .as_str()
+                    .or_else(|| parsed["id"].as_str())
+                    .map(|s| s.to_ascii_lowercase()),
+                name: meta["name"].as_str().map(|s| s.trim().to_string()),
+                version: ql["version"].as_str().map(|s| s.trim().to_string()),
+                authors: parse_json_authors(&meta["contributors"]),
+                description: meta["description"]
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                loader: Some(loader_hint.to_string()),
+            });
+        }
+        if name == "mcmod.info" {
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let entry_val = parsed
+                .as_array()
+                .and_then(|arr| arr.first())
+                .or_else(|| parsed["modList"].as_array().and_then(|arr| arr.first()));
+            if let Some(m) = entry_val {
+                return Some(ModMeta {
+                    id: m["modid"].as_str().map(|s| s.to_ascii_lowercase()),
+                    name: m["name"].as_str().map(|s| s.trim().to_string()),
+                    version: m["version"].as_str().map(|s| s.trim().to_string()),
+                    authors: parse_json_authors(&m["authorList"]),
+                    description: m["description"]
+                        .as_str()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    loader: Some(loader_hint.to_string()),
+                });
             }
+            continue;
+        }
+        // TOML (Forge / NeoForge)
+        let id = parse_toml_field(&text, "modId").map(|s| s.to_ascii_lowercase());
+        let display_name = parse_toml_field(&text, "displayName");
+        let version = parse_toml_field(&text, "version");
+        let authors = parse_toml_field(&text, "authors")
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let description = parse_toml_field(&text, "description");
+        if id.is_some() || display_name.is_some() {
+            return Some(ModMeta {
+                id,
+                name: display_name,
+                version,
+                authors,
+                description,
+                loader: Some(loader_hint.to_string()),
+            });
         }
     }
     None
+}
+
+/// Read the mod id from a jar's metadata, so dependency detection does not
+/// depend on guessing from filenames.
+fn read_mod_id(path: &Path) -> Option<String> {
+    read_mod_meta(path).and_then(|meta| meta.id)
 }
 
 impl ModManager {
@@ -126,19 +301,11 @@ impl ModManager {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
 
-        // Sort by version number
+        // Sort by version number (pre-extract numeric keys instead of recompiling regexes per compare)
         vers.sort_by(|a, b| {
-            let nums_a: Vec<u32> = regex::Regex::new(r"(\d+)")
-                .unwrap()
-                .find_iter(a)
-                .filter_map(|m| m.as_str().parse().ok())
-                .collect();
-            let nums_b: Vec<u32> = regex::Regex::new(r"(\d+)")
-                .unwrap()
-                .find_iter(b)
-                .filter_map(|m| m.as_str().parse().ok())
-                .collect();
-            nums_a.cmp(&nums_b)
+            extract_version_numbers(a)
+                .cmp(&extract_version_numbers(b))
+                .then_with(|| a.cmp(b))
         });
         vers
     }
@@ -157,43 +324,25 @@ impl ModManager {
     pub fn summarize_loader_support(
         versions: &serde_json::Value,
     ) -> std::collections::BTreeMap<String, (String, String)> {
-        let mc_re = regex::Regex::new(r"^\d+\.\d+(\.\d+)?$").unwrap();
-        let num_re = regex::Regex::new(r"\d+").unwrap();
         let mut support: std::collections::BTreeMap<String, (String, String)> =
             std::collections::BTreeMap::new();
 
-        let arr = versions.as_array();
-        if arr.is_none() {
+        let Some(arr) = versions.as_array() else {
             return support;
-        }
+        };
 
-        for v in arr.unwrap() {
-            let game_versions: Vec<&str> = v["game_versions"]
+        for v in arr {
+            let top = v["game_versions"]
                 .as_array()
-                .map(|gv| {
-                    gv.iter()
-                        .filter_map(|s| s.as_str())
-                        .filter(|s| mc_re.is_match(s))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let top = game_versions
-                .iter()
-                .max_by(|a, b| {
-                    let na: Vec<u32> = num_re
-                        .find_iter(a)
-                        .filter_map(|m| m.as_str().parse().ok())
-                        .collect();
-                    let nb: Vec<u32> = num_re
-                        .find_iter(b)
-                        .filter_map(|m| m.as_str().parse().ok())
-                        .collect();
-                    na.cmp(&nb)
-                })
-                .map(|s| s.to_string());
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str())
+                .filter(|s| is_plain_mc_version(s))
+                .max_by(|a, b| extract_version_numbers(a).cmp(&extract_version_numbers(b)))
+                .map(String::from);
 
             if let Some(top_mc) = top {
+                let top_nums = extract_version_numbers(&top_mc);
                 let mod_ver = v["version_number"]
                     .as_str()
                     .unwrap_or(v["id"].as_str().unwrap_or("?"))
@@ -201,23 +350,12 @@ impl ModManager {
 
                 for loader in v["loaders"].as_array().into_iter().flatten() {
                     let l = loader.as_str().unwrap_or("").to_lowercase();
-                    let cur = support.get(&l);
-                    let insert = match cur {
-                        Some((cur_mc, _)) => {
-                            let na: Vec<u32> = num_re
-                                .find_iter(&top_mc)
-                                .filter_map(|m| m.as_str().parse().ok())
-                                .collect();
-                            let nb: Vec<u32> = num_re
-                                .find_iter(cur_mc)
-                                .filter_map(|m| m.as_str().parse().ok())
-                                .collect();
-                            na > nb
-                        }
+                    let insert = match support.get(&l) {
+                        Some((cur_mc, _)) => top_nums > extract_version_numbers(cur_mc),
                         None => true,
                     };
                     if insert {
-                        support.insert(l.clone(), (top_mc.clone(), mod_ver.clone()));
+                        support.insert(l, (top_mc.clone(), mod_ver.clone()));
                     }
                 }
             }
@@ -340,48 +478,70 @@ impl ModManager {
             ));
         }
 
-        let versions = modrinth::get_project_versions_result(
-            project_id,
-            loader.as_ref().map(|l| vec![l.clone()]).as_deref(),
-            Some(&[mc_version.to_string()]),
-        )
-        .map_err(|error| format!("Cannot list versions for {slug}: {error}"))?;
-
         let proj_title = project["title"].as_str().unwrap_or(slug);
+        let base_mc = crate::instance::instance_base(&self.game_dir, mc_version);
 
-        if versions.as_array().is_none_or(|a| a.is_empty()) {
-            let extra = format!(
-                " for MC {}{}",
-                mc_version,
-                loader
-                    .as_ref()
-                    .map(|l| format!(" ({})", l))
-                    .unwrap_or_default()
-            );
-            crate::error_msg!("No versions found for {}{}", proj_title, extra);
-
-            let support = self.loader_support(project_id).unwrap_or_default();
-            if !support.is_empty() {
-                println!("\n  Available support for '{}':", proj_title);
-                println!("    {}", Self::format_loader_support(&support));
-                println!();
-            }
-            if loader.is_none() {
-                println!("  Hint: install a loader first, or specify --loader manually");
-            }
-            return Err(format!("No versions found for {proj_title}{extra}"));
-        }
-
-        let mut versions_arr = versions.as_array().unwrap().clone();
-
+        // When an explicit version ID (or version number) is provided — e.g.
+        // picked in the CLI/TUI project detail page — resolve it directly
+        // without artificially rejecting cross-minor builds.
         let target = if let Some(vid) = version_id {
-            versions_arr
-                .iter()
-                .find(|v| v["id"].as_str() == Some(vid))
-                .cloned()
-                .ok_or_else(|| format!("Version '{vid}' not found for {proj_title}"))?
+            match modrinth::get_version_result(vid) {
+                Ok(ver)
+                    if ver["project_id"]
+                        .as_str()
+                        .is_none_or(|pid| pid == project_id) =>
+                {
+                    ver
+                }
+                _ => {
+                    let all_versions =
+                        modrinth::get_project_versions_result(project_id, None, None)
+                            .map_err(|error| format!("Cannot list versions for {slug}: {error}"))?;
+                    all_versions
+                        .as_array()
+                        .and_then(|arr| {
+                            arr.iter().find(|v| {
+                                v["id"].as_str() == Some(vid)
+                                    || v["version_number"].as_str() == Some(vid)
+                            })
+                        })
+                        .cloned()
+                        .ok_or_else(|| format!("Version '{vid}' not found for {proj_title}"))?
+                }
+            }
         } else {
-            // Sort: loader match first, then by date
+            let versions = modrinth::get_project_versions_result(
+                project_id,
+                loader.as_ref().map(|l| vec![l.clone()]).as_deref(),
+                Some(std::slice::from_ref(&base_mc)),
+            )
+            .map_err(|error| format!("Cannot list versions for {slug}: {error}"))?;
+
+            if versions.as_array().is_none_or(|a| a.is_empty()) {
+                let extra = format!(
+                    " for MC {}{}",
+                    mc_version,
+                    loader
+                        .as_ref()
+                        .map(|l| format!(" ({})", l))
+                        .unwrap_or_default()
+                );
+                crate::error_msg!("No versions found for {}{}", proj_title, extra);
+
+                let support = self.loader_support(project_id).unwrap_or_default();
+                if !support.is_empty() {
+                    println!("\n  Available support for '{}':", proj_title);
+                    println!("    {}", Self::format_loader_support(&support));
+                    println!();
+                }
+                if loader.is_none() {
+                    println!("  Hint: install a loader first, or specify --loader manually");
+                }
+                return Err(format!("No versions found for {proj_title}{extra}"));
+            }
+
+            let mut versions_arr = versions.as_array().unwrap().clone();
+            // Sort: loader match first, then release > beta > alpha, then newest publish date
             versions_arr.sort_by(|a, b| {
                 let a_match = loader.as_ref().is_none_or(|l| {
                     a["loaders"].as_array().is_some_and(|arr| {
@@ -399,18 +559,20 @@ impl ModManager {
                         })
                     })
                 });
-                if a_match != b_match {
-                    if a_match {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Greater
-                    }
-                } else {
-                    b["date_published"]
-                        .as_str()
-                        .unwrap_or("")
-                        .cmp(a["date_published"].as_str().unwrap_or(""))
-                }
+                let chan_rank = |v: &serde_json::Value| match v["version_type"].as_str() {
+                    Some("release") => 2u8,
+                    Some("beta") => 1u8,
+                    _ => 0u8,
+                };
+                b_match
+                    .cmp(&a_match)
+                    .then_with(|| chan_rank(b).cmp(&chan_rank(a)))
+                    .then_with(|| {
+                        b["date_published"]
+                            .as_str()
+                            .unwrap_or("")
+                            .cmp(a["date_published"].as_str().unwrap_or(""))
+                    })
             });
             versions_arr[0].clone()
         };
@@ -540,10 +702,11 @@ impl ModManager {
             let dep_title = dep_proj["title"].as_str().unwrap_or(dep_pid);
             let dep_slug = dep_proj["slug"].as_str().unwrap_or(dep_pid);
 
+            let base_mc = crate::instance::instance_base(&self.game_dir, mc_version);
             let dep_versions = modrinth::get_project_versions_result(
                 dep_pid,
                 loader.map(|l| vec![l.to_string()]).as_deref(),
-                Some(&[mc_version.to_string()]),
+                Some(&[base_mc]),
             )
             .map_err(|error| format!("Cannot list versions for dependency {dep_pid}: {error}"))?;
 
@@ -800,6 +963,34 @@ impl ModManager {
         };
         let dest = source.with_extension("");
         !dest.exists() && std::fs::rename(source, dest).is_ok()
+    }
+
+    /// Batch-enable or batch-disable every mod in an instance (skips conflicts).
+    pub fn set_all_mods_enabled(&self, mc_version: &str, enable: bool) -> usize {
+        let mods_dir = self.mods_dir(mc_version);
+        let Ok(entries) = std::fs::read_dir(&mods_dir) else {
+            return 0;
+        };
+        let mut changed = 0usize;
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if enable && name.ends_with(".jar.disabled") {
+                let dest = path.with_extension("");
+                if !dest.exists() && std::fs::rename(&path, &dest).is_ok() {
+                    changed += 1;
+                }
+            } else if !enable && name.ends_with(".jar") {
+                let dest = path.with_file_name(format!("{name}.disabled"));
+                if !dest.exists() && std::fs::rename(&path, &dest).is_ok() {
+                    changed += 1;
+                }
+            }
+        }
+        changed
     }
 
     pub fn uninstall_mod(&self, slug: &str, mc_version: &str) -> Vec<String> {

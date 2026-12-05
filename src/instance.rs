@@ -12,6 +12,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rayon::prelude::*;
+
 use crate::error::{AppError, AppResult};
 use crate::util;
 
@@ -153,19 +155,6 @@ pub fn marker_for(game_dir: &Path, id: &str) -> Option<InstanceMarker> {
     InstanceMarker::read(&game_dir.join("versions").join(id))
 }
 
-/// Candidate ids to consult, most specific first: the instance id itself and
-/// then the Minecraft version it is based on.
-pub fn base_candidates(game_dir: &Path, id: &str) -> Vec<String> {
-    let mut ids = vec![id.to_string()];
-    if let Some(base) = marker_for(game_dir, id)
-        .and_then(|marker| marker.base)
-        .filter(|base| base != id)
-    {
-        ids.push(base);
-    }
-    ids
-}
-
 /// The Minecraft version an instance is based on.
 pub fn instance_base(game_dir: &Path, id: &str) -> String {
     marker_for(game_dir, id)
@@ -174,18 +163,38 @@ pub fn instance_base(game_dir: &Path, id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
+/// Path of a loader profile for an instance, using an already-parsed base
+/// version to avoid repeatedly reading `instance.json`.
+pub fn loader_profile_path_with_base(
+    game_dir: &Path,
+    loader: &str,
+    id: &str,
+    base: Option<&str>,
+) -> Option<PathBuf> {
+    let direct = game_dir
+        .join("libraries")
+        .join(loader)
+        .join(format!("{loader}-profile-{id}.json"));
+    if direct.exists() {
+        return Some(direct);
+    }
+    if let Some(base) = base.filter(|base| *base != id) {
+        let inherited = game_dir
+            .join("libraries")
+            .join(loader)
+            .join(format!("{loader}-profile-{base}.json"));
+        if inherited.exists() {
+            return Some(inherited);
+        }
+    }
+    None
+}
+
 /// Path of a loader profile for an instance, checking the instance id and its
 /// base version.
 pub fn loader_profile_path(game_dir: &Path, loader: &str, id: &str) -> Option<PathBuf> {
-    base_candidates(game_dir, id)
-        .into_iter()
-        .find_map(|candidate| {
-            let path = game_dir
-                .join("libraries")
-                .join(loader)
-                .join(format!("{loader}-profile-{candidate}.json"));
-            path.exists().then_some(path)
-        })
+    let base = marker_for(game_dir, id).and_then(|marker| marker.base);
+    loader_profile_path_with_base(game_dir, loader, id, base.as_deref())
 }
 
 /// Turn a pack name into a safe instance id.
@@ -349,9 +358,16 @@ impl InstanceManager {
         let dir = self.instance_dir(id)?;
         let json_path = dir.join(format!("{id}.json"));
         let data: serde_json::Value = serde_json::from_slice(&fs::read(&json_path)?)?;
+        let marker = InstanceMarker::read(&dir);
+        let base = marker
+            .as_ref()
+            .and_then(|m| m.base.as_deref())
+            .filter(|b| *b != id)
+            .unwrap_or(id)
+            .to_string();
         let mut detail = InstanceDetail {
             id: id.to_string(),
-            base: self.base_of(id),
+            base: base.clone(),
             java_major: data["javaVersion"]["majorVersion"]
                 .as_u64()
                 .map(|value| value as u32),
@@ -367,8 +383,13 @@ impl InstanceManager {
         let (total, saves) = detail_sizes(&dir, &dir.join("saves"));
         detail.total_size = total;
         detail.saves_size = saves;
-        detail.loaders = self.loaders(id);
-        let marker = marker_for(&self.game_dir, id);
+        detail.loaders = LOADERS
+            .iter()
+            .filter(|loader| {
+                loader_profile_path_with_base(&self.game_dir, loader, id, Some(&base)).is_some()
+            })
+            .map(|loader| (*loader).to_string())
+            .collect();
         detail.name = marker.as_ref().and_then(|m| m.name.clone());
         detail.play_time_secs = marker.as_ref().map(|m| m.play_time_secs).unwrap_or(0);
         detail.launch_count = marker.as_ref().map(|m| m.launch_count).unwrap_or(0);
@@ -393,8 +414,11 @@ impl InstanceManager {
     }
 
     pub fn list(&self) -> Vec<InstanceDetail> {
-        crate::mod_manager::ModManager::list_installed_versions(&self.game_dir)
-            .iter()
+        let ids = crate::mod_manager::ModManager::list_installed_versions(&self.game_dir);
+        if ids.len() <= 1 {
+            return ids.iter().filter_map(|id| self.detail(id).ok()).collect();
+        }
+        ids.par_iter()
             .filter_map(|id| self.detail(id).ok())
             .collect()
     }
@@ -1010,6 +1034,11 @@ fn add_tree(
 /// Recursive size of regular files; symlinks are not followed.
 pub fn dir_size(path: &Path) -> u64 {
     tree_sizes(path, Path::new("")).0
+}
+
+/// Short-window cached directory size for interactive UI refreshes.
+pub fn cached_dir_size(path: &Path) -> u64 {
+    detail_sizes(path, Path::new("")).0
 }
 
 /// Iterative walk that also reports how many bytes live under `watch`.

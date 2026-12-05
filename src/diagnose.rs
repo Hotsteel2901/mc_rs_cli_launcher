@@ -1,6 +1,7 @@
 //! Crash report and log diagnosis: turn an opaque stack trace into hints.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,12 +280,18 @@ fn clip(value: &str, max: usize) -> String {
 }
 
 fn extract_mod_name(line: &str) -> Option<String> {
-    let re = regex::Regex::new(r"(?:Mod|mod)\s+'([^']+)'\s+(?:requires|is missing|failed)").ok()?;
-    re.captures(line)
+    static MOD_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static DASH_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let mod_re = MOD_RE.get_or_init(|| {
+        regex::Regex::new(r"(?:Mod|mod)\s+'([^']+)'\s+(?:requires|is missing|failed)").unwrap()
+    });
+    mod_re
+        .captures(line)
         .and_then(|caps| caps.get(1).map(|name| name.as_str().to_string()))
         .or_else(|| {
-            let re = regex::Regex::new(r"^\s*-+\s*(\S+)\s*$").ok()?;
-            re.captures(line)
+            let dash_re = DASH_RE.get_or_init(|| regex::Regex::new(r"^\s*-+\s*(\S+)\s*$").unwrap());
+            dash_re
+                .captures(line)
                 .and_then(|caps| caps.get(1).map(|name| name.as_str().to_string()))
         })
 }
@@ -456,6 +463,102 @@ fn read_text_tail(path: &Path, limit: usize) -> Option<String> {
     let mut bytes = Vec::with_capacity(limit.min(1024 * 1024));
     file.take(limit as u64).read_to_end(&mut bytes).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A snapshot of an instance's game log (`logs/latest.log` or newest crash report).
+#[derive(Clone, Debug, Default)]
+pub struct InstanceLogSnapshot {
+    pub path: PathBuf,
+    pub total_lines: usize,
+    pub lines: Vec<String>,
+    pub error_count: usize,
+    pub warn_count: usize,
+}
+
+/// True when a Minecraft log line looks like an error/exception line.
+pub fn is_error_log_line(line: &str) -> bool {
+    line.contains("/ERROR]")
+        || line.contains("/FATAL]")
+        || line.contains("Exception")
+        || line.contains("Error:")
+        || line.starts_with("Caused by:")
+        || line.contains("OutOfMemoryError")
+}
+
+/// True when a Minecraft log line looks like a warning line.
+pub fn is_warn_log_line(line: &str) -> bool {
+    line.contains("/WARN]") || line.contains("[WARN]")
+}
+
+/// Locate an instance's `logs/latest.log` (or newest crash report if requested / missing).
+pub fn locate_instance_log(game_dir: &Path, version: &str, crash_first: bool) -> Option<PathBuf> {
+    crate::util::validate_component(version).ok()?;
+    let instance = game_dir.join("versions").join(version);
+    let latest = instance.join("logs").join("latest.log");
+    let crash = || {
+        newest_file(&instance.join("crash-reports"), ".txt")
+            .or_else(|| newest_file(&game_dir.join("crash-reports"), ".txt"))
+            .map(|(path, _)| path)
+    };
+    if crash_first {
+        crash().or_else(|| latest.is_file().then_some(latest))
+    } else if latest.is_file() {
+        Some(latest)
+    } else {
+        crash()
+    }
+}
+
+/// Read the tail of an instance's game log with optional error-only & substring filters.
+pub fn read_instance_log(
+    game_dir: &Path,
+    version: &str,
+    max_lines: usize,
+    errors_only: bool,
+    filter: Option<&str>,
+    crash_first: bool,
+) -> Option<InstanceLogSnapshot> {
+    let path = locate_instance_log(game_dir, version, crash_first)?;
+    let text = read_text_tail(&path, 1024 * 1024)?;
+    let filter_lower = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let mut error_count = 0usize;
+    let mut warn_count = 0usize;
+    let mut matched = Vec::new();
+    let mut total_lines = 0usize;
+    for raw in text.lines() {
+        total_lines += 1;
+        let err = is_error_log_line(raw);
+        let warn = is_warn_log_line(raw);
+        if err {
+            error_count += 1;
+        } else if warn {
+            warn_count += 1;
+        }
+        if errors_only && !(err || warn) {
+            continue;
+        }
+        if let Some(needle) = filter_lower.as_deref() {
+            if !raw.to_ascii_lowercase().contains(needle) {
+                continue;
+            }
+        }
+        matched.push(raw.to_string());
+    }
+    let keep = max_lines.max(1);
+    if matched.len() > keep {
+        let drop_n = matched.len() - keep;
+        matched.drain(0..drop_n);
+    }
+    Some(InstanceLogSnapshot {
+        path,
+        total_lines,
+        lines: matched,
+        error_count,
+        warn_count,
+    })
 }
 
 /// Format a diagnosis for the CLI.

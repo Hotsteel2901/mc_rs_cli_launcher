@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
+
 use crate::error::{AppError, AppResult};
 use crate::http;
 use crate::mod_manager::ModManager;
@@ -51,18 +53,23 @@ pub fn installed_projects(
 ) -> Result<HashMap<String, String>, String> {
     let manager = ModManager::new(game_dir);
     let mods_dir = manager.mods_dir(mc_version);
-    let mut hashes = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&mods_dir) {
-        for entry in entries.flatten() {
+    let paths: Vec<PathBuf> = std::fs::read_dir(&mods_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !(name.ends_with(".jar") || name.ends_with(".jar.disabled")) {
-                continue;
-            }
-            if let Ok(hash) = crate::util::sha1_file(&entry.path()) {
-                hashes.push(hash);
-            }
-        }
+            name.ends_with(".jar") || name.ends_with(".jar.disabled")
+        })
+        .map(|entry| entry.path())
+        .collect();
+    if paths.is_empty() {
+        return Ok(HashMap::new());
     }
+    let hashes: Vec<String> = paths
+        .par_iter()
+        .filter_map(|path| crate::util::sha1_file(path).ok())
+        .collect();
     if hashes.is_empty() {
         return Ok(HashMap::new());
     }
@@ -83,7 +90,9 @@ pub fn installed_projects(
 }
 
 /// Check all installed jars against the newest version available for the
-/// current Minecraft version and loader.
+/// current Minecraft version and loader. Uses parallel SHA-1 hashing and
+/// Modrinth batch endpoints (`/version_files/update` + `/projects`) so large
+/// modpacks finish in a couple of requests instead of hundreds.
 pub fn check(
     game_dir: &Path,
     mc_version: &str,
@@ -92,6 +101,7 @@ pub fn check(
 ) -> Result<UpdateCheck, String> {
     let manager = ModManager::new(game_dir);
     let mods_dir = manager.mods_dir(mc_version);
+    let base_mc = crate::instance::instance_base(game_dir, mc_version);
     let mut files: Vec<(PathBuf, bool)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&mods_dir) {
         for entry in entries.flatten() {
@@ -114,17 +124,80 @@ pub fn check(
         return Ok(result);
     }
 
-    let mut hashes = Vec::new();
-    let mut by_hash: HashMap<String, (PathBuf, bool)> = HashMap::new();
-    for (path, enabled) in &files {
-        let hash = crate::util::sha1_file(path)
-            .map_err(|error| format!("Cannot hash {}: {error}", path.display()))?;
+    let hashed: Result<Vec<(String, PathBuf, bool)>, String> = files
+        .par_iter()
+        .map(|(path, enabled)| {
+            let hash = crate::util::sha1_file(path)
+                .map_err(|error| format!("Cannot hash {}: {error}", path.display()))?;
+            Ok((hash, path.clone(), *enabled))
+        })
+        .collect();
+    let hashed = hashed?;
+
+    let mut hashes = Vec::with_capacity(hashed.len());
+    let mut by_hash: HashMap<String, (PathBuf, bool)> = HashMap::with_capacity(hashed.len());
+    for (hash, path, enabled) in hashed {
         hashes.push(hash.clone());
-        by_hash.insert(hash, (path.clone(), *enabled));
+        by_hash.insert(hash, (path, enabled));
     }
     let known = modrinth::lookup_files_by_sha1(&hashes)?;
 
+    // Batch-resolve project titles in one HTTP call instead of N sequential GETs.
+    let mut project_ids: Vec<String> = known
+        .values()
+        .filter_map(|v| v["project_id"].as_str().map(String::from))
+        .collect();
+    project_ids.sort();
+    project_ids.dedup();
     let mut titles: HashMap<String, String> = HashMap::new();
+    if !project_ids.is_empty() {
+        if let Ok(batch_projects) = modrinth::get_projects_batch(&project_ids) {
+            for (pid, project) in batch_projects {
+                let title = project["title"]
+                    .as_str()
+                    .or_else(|| project["slug"].as_str())
+                    .unwrap_or(&pid)
+                    .to_string();
+                titles.insert(pid, title);
+            }
+        }
+    }
+
+    // Group known hashes by effective loader set so we can query
+    // `POST /v2/version_files/update` in minimal batch requests.
+    let mut loader_groups: HashMap<Vec<String>, Vec<String>> = HashMap::new();
+    for (hash, current) in &known {
+        if current["project_id"].as_str().is_none() {
+            continue;
+        }
+        let mut effective: Vec<String> = match loader {
+            Some(l) => vec![l.to_string()],
+            None => string_list(&current["loaders"]),
+        };
+        effective.sort();
+        effective.dedup();
+        loader_groups
+            .entry(effective)
+            .or_default()
+            .push(hash.clone());
+    }
+
+    let mut batch_latest: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut batch_fallback_needed = false;
+    let game_versions = vec![base_mc.clone()];
+    for (group_loaders, group_hashes) in &loader_groups {
+        if group_loaders.is_empty() {
+            batch_fallback_needed = true;
+            continue;
+        }
+        match modrinth::lookup_updates_by_sha1(group_hashes, group_loaders, &game_versions) {
+            Ok(updates_map) => batch_latest.extend(updates_map),
+            Err(_) => {
+                batch_fallback_needed = true;
+            }
+        }
+    }
+
     for (hash, (path, enabled)) in &by_hash {
         let Some(current) = known.get(hash) else {
             result.unknown += 1;
@@ -142,26 +215,34 @@ pub fn check(
                     .and_then(|project| {
                         project["title"]
                             .as_str()
-                            .map(|title| title.to_string())
-                            .or_else(|| project["slug"].as_str().map(|slug| slug.to_string()))
+                            .map(String::from)
+                            .or_else(|| project["slug"].as_str().map(String::from))
                     })
                     .unwrap_or_else(|| project_id.to_string());
                 titles.insert(project_id.to_string(), title.clone());
                 title
             }
         };
-        let current_loaders = string_list(&current["loaders"]);
-        let effective: Vec<String> = match loader {
-            Some(loader) => vec![loader.to_string()],
-            None => current_loaders.clone(),
+
+        let latest = if let Some(found) = batch_latest.get(hash) {
+            Some(found.clone())
+        } else if batch_fallback_needed {
+            let current_loaders = string_list(&current["loaders"]);
+            let effective: Vec<String> = match loader {
+                Some(loader) => vec![loader.to_string()],
+                None => current_loaders,
+            };
+            modrinth::latest_compatible(
+                project_id,
+                (!effective.is_empty()).then_some(effective.as_slice()),
+                &base_mc,
+            )?
+        } else {
+            None
         };
-        let latest = modrinth::latest_compatible(
-            project_id,
-            (!effective.is_empty()).then_some(effective.as_slice()),
-            mc_version,
-        )?;
+
         match latest {
-            Some(latest) => match plan(&latest, current, path.clone(), *enabled, title.clone()) {
+            Some(latest) => match plan(&latest, current, path.clone(), *enabled, title) {
                 Some(update) => result.updates.push(update),
                 None => result.up_to_date += 1,
             },

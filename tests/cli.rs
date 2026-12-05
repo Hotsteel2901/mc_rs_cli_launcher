@@ -1103,3 +1103,716 @@ fn import_detects_and_installs_dropped_assets_and_traditional_zip_modpacks_offli
     let bad = run(&game, &["import", junk.to_str().unwrap(), "-v", "1.20.1"]);
     assert!(!bad.status.success());
 }
+
+#[test]
+fn servers_bookmarks_nbt_and_concurrent_ping_work_offline() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn write_varint(buf: &mut Vec<u8>, value: i32) {
+        let mut v = value as u32;
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn read_varint<R: Read>(r: &mut R) -> i32 {
+        let mut num = 0;
+        let mut res = 0i32;
+        loop {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b).unwrap();
+            res |= ((b[0] & 0x7f) as i32) << (7 * num);
+            num += 1;
+            if (b[0] & 0x80) == 0 {
+                return res;
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let len = read_varint(&mut stream) as usize;
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).unwrap();
+        let len2 = read_varint(&mut stream) as usize;
+        let mut buf2 = vec![0u8; len2];
+        stream.read_exact(&mut buf2).unwrap();
+
+        let payload = br#"{"version":{"name":"1.21.4","protocol":769},"players":{"max":50,"online":7},"description":{"text":"CLI Bookmark Server"}}"#;
+        let mut body = Vec::new();
+        write_varint(&mut body, 0x00);
+        write_varint(&mut body, payload.len() as i32);
+        body.extend_from_slice(payload);
+        let mut packet = Vec::new();
+        write_varint(&mut packet, body.len() as i32);
+        packet.extend_from_slice(&body);
+        stream.write_all(&packet).unwrap();
+        stream.flush().unwrap();
+
+        // Optional ping packet
+        let mut ping_buf = [0u8; 32];
+        if let Ok(n) = stream.read(&mut ping_buf) {
+            if n > 0 {
+                let _ = stream.write_all(&ping_buf[..n]);
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("game");
+    make_instance(&game, "1.21.4");
+    let addr = format!("127.0.0.1:{port}");
+
+    let added = run(
+        &game,
+        &["add-server", &addr, "--name", "Local Test", "--json"],
+    );
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let added_json: serde_json::Value = serde_json::from_slice(&added.stdout).unwrap();
+    assert_eq!(added_json["name"], "Local Test");
+    assert_eq!(added_json["address"], addr);
+
+    // Reject invalid address.
+    let bad = run(&game, &["add-server", "not a valid host:99999"]);
+    assert!(!bad.status.success());
+
+    // Concurrent SLP ping via `servers --ping --json`.
+    let pinged = run(&game, &["servers", "-v", "1.21.4", "--ping", "--json"]);
+    assert!(
+        pinged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pinged.stderr)
+    );
+    let pinged_json: serde_json::Value = serde_json::from_slice(&pinged.stdout).unwrap();
+    assert_eq!(pinged_json["online"], 1);
+    assert_eq!(pinged_json["servers"][0]["status"]["players_online"], 7);
+    assert_eq!(
+        pinged_json["servers"][0]["status"]["motd"],
+        "CLI Bookmark Server"
+    );
+    handle.join().unwrap();
+
+    // Remove bookmark and confirm empty.
+    let removed = run(&game, &["remove-server", &addr, "--json"]);
+    assert!(removed.status.success());
+    let listed = run(&game, &["servers", "--json"]);
+    let listed_json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed_json["total"], 0);
+}
+
+#[test]
+fn logs_options_stats_and_mod_detail_batch_toggle_work_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("game");
+    make_instance(&game, "1.21.4");
+    let vdir = game.join("versions/1.21.4");
+
+    // 1. Logs: latest.log + --errors + --filter + --crash
+    std::fs::create_dir_all(vdir.join("logs")).unwrap();
+    std::fs::write(
+        vdir.join("logs/latest.log"),
+        "[10:00:01] [main/INFO]: Starting game\n\
+         [10:00:02] [main/WARN]: Deprecated mixin\n\
+         [10:00:03] [main/ERROR]: OutOfMemoryError in chunk gen\n",
+    )
+    .unwrap();
+    let logs = run(
+        &game,
+        &[
+            "logs",
+            "-v",
+            "1.21.4",
+            "--errors",
+            "--filter",
+            "OutOfMemory",
+            "--json",
+        ],
+    );
+    assert!(
+        logs.status.success(),
+        "{}",
+        String::from_utf8_lossy(&logs.stderr)
+    );
+    let logs_json: serde_json::Value = serde_json::from_slice(&logs.stdout).unwrap();
+    assert_eq!(logs_json["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(logs_json["error_count"], 1);
+    assert_eq!(logs_json["warn_count"], 1);
+
+    // 2. Options: preset + key=val override preserving custom keys
+    std::fs::write(vdir.join("options.txt"), "customKey:keepMe\nfov:0.5\n").unwrap();
+    let opts = run(
+        &game,
+        &[
+            "options",
+            "-v",
+            "1.21.4",
+            "--preset",
+            "performance",
+            "lang=zh_cn",
+            "--json",
+        ],
+    );
+    assert!(
+        opts.status.success(),
+        "{}",
+        String::from_utf8_lossy(&opts.stderr)
+    );
+    let opts_json: serde_json::Value = serde_json::from_slice(&opts.stdout).unwrap();
+    assert_eq!(opts_json["options"]["renderDistance"], "8");
+    assert_eq!(opts_json["options"]["lang"], "zh_cn");
+    assert_eq!(opts_json["options"]["customKey"], "keepMe");
+
+    // 3. Mod metadata inspection (--detail) and batch disable/enable (--all)
+    write_zip(
+        &vdir.join("mods/sodium-0.6.jar"),
+        &[(
+            "fabric.mod.json",
+            br#"{"id":"sodium","name":"Sodium","version":"0.6.0","authors":["jellysquid3"]}"#,
+        )],
+    );
+    let detail = run(&game, &["list-mods", "-v", "1.21.4", "--detail", "--json"]);
+    assert!(
+        detail.status.success(),
+        "{}",
+        String::from_utf8_lossy(&detail.stderr)
+    );
+    let detail_json: serde_json::Value = serde_json::from_slice(&detail.stdout).unwrap();
+    let sodium = detail_json["mods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["file"] == "sodium-0.6.jar")
+        .unwrap();
+    assert_eq!(sodium["meta"]["id"], "sodium");
+    assert_eq!(sodium["meta"]["version"], "0.6.0");
+
+    let dis_all = run(&game, &["disable-mod", "-v", "1.21.4", "--all"]);
+    assert!(dis_all.status.success());
+    assert!(vdir.join("mods/sodium-0.6.jar.disabled").is_file());
+    assert!(vdir.join("mods/example.jar.disabled").is_file());
+
+    let en_all = run(&game, &["enable-mod", "-v", "1.21.4", "--all"]);
+    assert!(en_all.status.success());
+    assert!(vdir.join("mods/sodium-0.6.jar").is_file());
+    assert!(vdir.join("mods/example.jar").is_file());
+
+    // 4. Disk usage & playtime stats
+    let stats = run(&game, &["stats", "--json"]);
+    assert!(
+        stats.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stats.stderr)
+    );
+    let stats_json: serde_json::Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert!(stats_json["total_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(stats_json["instances"][0]["id"], "1.21.4");
+    assert_eq!(stats_json["total_mods"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn play_without_version_flag_still_inherits_instance_config_overrides() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("game");
+    make_instance(&game, "1.21.4");
+    assert!(run(&game, &["offline", "AutoVer"]).status.success());
+    let java = dir.path().join("fake-java");
+    std::fs::write(
+        &java,
+        "#!/bin/sh\nif [ \"$1\" = '-version' ]; then echo 'openjdk version \"21.0.2\"' >&2; exit 0; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(run(
+        &game,
+        &[
+            "config",
+            "-v",
+            "1.21.4",
+            "--ram",
+            "5G",
+            "--fullscreen",
+            "--server",
+            "auto.example.net:25565",
+        ],
+    )
+    .status
+    .success());
+
+    // Omit `-v`: play must resolve the sole installed version AND inherit instance.json!
+    let dry = run(
+        &game,
+        &["play", "--java", java.to_str().unwrap(), "--dry-run"],
+    );
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let out = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        out.contains("-Xmx5120M"),
+        "expected inherited 5G RAM: {out}"
+    );
+    assert!(
+        out.contains("--fullscreen"),
+        "expected inherited fullscreen: {out}"
+    );
+    assert!(
+        out.contains("auto.example.net"),
+        "expected inherited server: {out}"
+    );
+}
+
+#[test]
+fn resource_detail_smart_recommend_and_exact_version_install_via_mock_modrinth() {
+    use sha1::{Digest, Sha1};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // Build real in-memory ZIP archives for resource pack, shader pack, and data pack.
+    fn make_zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            for (name, data) in files {
+                zip.start_file(*name, zip::write::FileOptions::default())
+                    .unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+    fn sha1_hex(bytes: &[u8]) -> String {
+        let mut h = Sha1::new();
+        h.update(bytes);
+        hex::encode(h.finalize())
+    }
+
+    let rp_zip = make_zip_bytes(&[(
+        "pack.mcmeta",
+        br#"{"pack":{"pack_format":46,"description":"Stay True"}}"#,
+    )]);
+    let rp_sha1 = sha1_hex(&rp_zip);
+    let shader_zip = make_zip_bytes(&[("shaders/gbuffers_basic.vsh", b"// shader")]);
+    let shader_sha1 = sha1_hex(&shader_zip);
+    let dp_zip = make_zip_bytes(&[(
+        "pack.mcmeta",
+        br#"{"pack":{"pack_format":61,"description":"Terralith"}}"#,
+    )]);
+    let dp_sha1 = sha1_hex(&dp_zip);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let rp_zip_c = rp_zip.clone();
+    let shader_zip_c = shader_zip.clone();
+    let dp_zip_c = dp_zip.clone();
+    let base_srv = base_url.clone();
+
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_srv.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req_buf);
+            let first_line = req_text.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET");
+            let full_path = parts.next().unwrap_or("/");
+            let path = full_path.split('?').next().unwrap_or(full_path);
+
+            let (status, content_type, body): (&str, &str, Vec<u8>) = match path {
+                "/v2/project/sodium" | "/v2/project/proj-sodium" => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!({
+                        "id": "proj-sodium",
+                        "slug": "sodium",
+                        "project_type": "mod",
+                        "title": "Sodium",
+                        "description": "Fast rendering engine",
+                        "downloads": 15000000,
+                        "followers": 90000,
+                        "categories": ["optimization"],
+                        "license": { "id": "LGPL-3.0" },
+                        "client_side": "required",
+                        "server_side": "unsupported"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "/v2/project/proj-sodium/version" | "/v2/project/sodium/version" => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!([
+                        {
+                            "id": "ver-sodium-beta",
+                            "name": "Sodium 0.6.1-beta.1",
+                            "version_number": "0.6.1-beta.1+mc1.21.4",
+                            "version_type": "beta",
+                            "date_published": "2025-03-01T10:00:00Z",
+                            "downloads": 5000,
+                            "game_versions": ["1.21.4"],
+                            "loaders": ["fabric"],
+                            "dependencies": [{ "project_id": "proj-fapi", "dependency_type": "required" }],
+                            "files": [{
+                                "url": format!("{base_srv}/dl/sodium-beta.jar"),
+                                "filename": "sodium-beta.jar",
+                                "primary": true,
+                                "size": 1000,
+                                "hashes": { "sha1": "0000000000000000000000000000000000000000" }
+                            }]
+                        },
+                        {
+                            "id": "ver-sodium-rec",
+                            "name": "Sodium 0.6.0",
+                            "version_number": "0.6.0+mc1.21.4",
+                            "version_type": "release",
+                            "date_published": "2025-02-20T10:00:00Z",
+                            "downloads": 200000,
+                            "game_versions": ["1.21.4"],
+                            "loaders": ["fabric"],
+                            "dependencies": [{ "project_id": "proj-fapi", "dependency_type": "required" }],
+                            "changelog": "Improved chunk meshing",
+                            "files": [{
+                                "url": format!("{base_srv}/dl/sodium-0.6.0.jar"),
+                                "filename": "sodium-0.6.0.jar",
+                                "primary": true,
+                                "size": 2000,
+                                "hashes": { "sha1": "0000000000000000000000000000000000000000" }
+                            }]
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "/v2/projects" => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!([
+                        {
+                            "id": "proj-fapi",
+                            "slug": "fabric-api",
+                            "title": "Fabric API"
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "/v2/project/stay-true" | "/v2/project/proj-rp" => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!({
+                        "id": "proj-rp",
+                        "slug": "stay-true",
+                        "project_type": "resourcepack",
+                        "title": "Stay True",
+                        "description": "Enhanced vanilla textures",
+                        "downloads": 500000,
+                        "followers": 10000,
+                        "license": { "id": "ARR" }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "/v2/project/proj-rp/version" | "/v2/project/stay-true/version" => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!([
+                        {
+                            "id": "ver-rp-rec",
+                            "name": "Stay True 1.21.4",
+                            "version_number": "1.21.4-v1",
+                            "version_type": "release",
+                            "date_published": "2025-02-15T00:00:00Z",
+                            "downloads": 80000,
+                            "game_versions": ["1.21.4"],
+                            "loaders": ["minecraft"],
+                            "dependencies": [],
+                            "files": [{
+                                "url": format!("{base_srv}/dl/stay-true.zip"),
+                                "filename": "stay-true-1.21.4.zip",
+                                "primary": true,
+                                "size": rp_zip_c.len(),
+                                "hashes": { "sha1": rp_sha1 }
+                            }]
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "/v2/version/ver-rp-rec" => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!({
+                        "id": "ver-rp-rec",
+                        "name": "Stay True 1.21.4",
+                        "version_number": "1.21.4-v1",
+                        "version_type": "release",
+                        "game_versions": ["1.21.4"],
+                        "loaders": ["minecraft"],
+                        "files": [{
+                            "url": format!("{base_srv}/dl/stay-true.zip"),
+                            "filename": "stay-true-1.21.4.zip",
+                            "primary": true,
+                            "size": rp_zip_c.len(),
+                            "hashes": { "sha1": rp_sha1 }
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "/v2/project/bsl" | "/v2/project/proj-bsl" => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!({
+                        "id": "proj-bsl",
+                        "slug": "bsl",
+                        "project_type": "shader",
+                        "title": "BSL Shaders",
+                        "description": "Warm customizable shaders",
+                        "downloads": 800000,
+                        "followers": 20000,
+                        "license": { "id": "MIT" }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "/v2/version/ver-bsl-iris" => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!({
+                        "id": "ver-bsl-iris",
+                        "name": "BSL v8.4 Iris",
+                        "version_number": "8.4.0",
+                        "version_type": "release",
+                        "game_versions": ["1.21.4"],
+                        "loaders": ["iris", "optifine"],
+                        "files": [{
+                            "url": format!("{base_srv}/dl/bsl-8.4.zip"),
+                            "filename": "BSL_v8.4.zip",
+                            "primary": true,
+                            "size": shader_zip_c.len(),
+                            "hashes": { "sha1": shader_sha1 }
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "/v2/project/terralith" | "/v2/project/proj-dp" => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!({
+                        "id": "proj-dp",
+                        "slug": "terralith",
+                        "project_type": "datapack",
+                        "title": "Terralith",
+                        "description": "Overworld biome overhaul",
+                        "downloads": 300000,
+                        "followers": 12000,
+                        "license": { "id": "MIT" }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "/v2/version/ver-dp-1" => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!({
+                        "id": "ver-dp-1",
+                        "name": "Terralith 2.5.8",
+                        "version_number": "2.5.8",
+                        "version_type": "release",
+                        "game_versions": ["1.21.4"],
+                        "loaders": ["datapack"],
+                        "files": [{
+                            "url": format!("{base_srv}/dl/terralith.zip"),
+                            "filename": "Terralith_2.5.8.zip",
+                            "primary": true,
+                            "size": dp_zip_c.len(),
+                            "hashes": { "sha1": dp_sha1 }
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "/dl/stay-true.zip" => ("200 OK", "application/zip", rp_zip_c.clone()),
+                "/dl/bsl-8.4.zip" => ("200 OK", "application/zip", shader_zip_c.clone()),
+                "/dl/terralith.zip" => ("200 OK", "application/zip", dp_zip_c.clone()),
+                _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+            };
+
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            if method != "HEAD" {
+                let _ = stream.write_all(&body);
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("game");
+    make_instance(&game, "1.21.4");
+    // Drop a fabric-api jar so dependency status reports installed = true!
+    write_zip(
+        &game.join("versions/1.21.4/mods/fabric-api-0.115.0.jar"),
+        &[(
+            "fabric.mod.json",
+            br#"{"id":"fabric-api","name":"Fabric API","version":"0.115.0"}"#,
+        )],
+    );
+
+    let api_env = format!("{base_url}/v2");
+    let run_mock = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hot-rs-launcher"))
+            .args(args)
+            .arg("--dir")
+            .arg(&game)
+            .env("NO_COLOR", "1")
+            .env("MC_LAUNCHER_MODRINTH_API", &api_env)
+            .output()
+            .unwrap()
+    };
+
+    // 1. `detail sodium --json`: smart recommendation picks stable `ver-sodium-rec` + resolves Fabric API as installed.
+    let detail_json_out = run_mock(&[
+        "detail", "sodium", "-v", "1.21.4", "--loader", "fabric", "--json",
+    ]);
+    assert!(
+        detail_json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&detail_json_out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&detail_json_out.stdout).unwrap();
+    assert_eq!(parsed["recommended"]["id"], "ver-sodium-rec");
+    assert_eq!(parsed["project"]["slug"], "sodium");
+    let rec_ver = parsed["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == "ver-sodium-rec")
+        .unwrap();
+    assert_eq!(rec_ver["recommended"], true);
+    assert_eq!(rec_ver["dependencies"][0]["title"], "Fabric API");
+    assert_eq!(rec_ver["dependencies"][0]["installed"], true);
+
+    // 2. Human-readable `detail sodium` renders smart recommendation, loaders, MC versions & deps.
+    let detail_text_out = run_mock(&["detail", "sodium", "-v", "1.21.4", "--loader", "fabric"]);
+    assert!(
+        detail_text_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&detail_text_out.stderr)
+    );
+    let detail_text = String::from_utf8_lossy(&detail_text_out.stdout);
+    assert!(
+        detail_text.contains("Smart Recommendation"),
+        "{detail_text}"
+    );
+    assert!(detail_text.contains("0.6.0+mc1.21.4"), "{detail_text}");
+    assert!(detail_text.contains("Fabric API"), "{detail_text}");
+
+    // 3. `detail stay-true --install --enable --yes`: installs smart-recommended resource pack + enables in options.txt.
+    let rp_out = run_mock(&[
+        "detail",
+        "stay-true",
+        "-v",
+        "1.21.4",
+        "--install",
+        "--enable",
+        "--yes",
+    ]);
+    assert!(
+        rp_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rp_out.stderr)
+    );
+    assert!(game
+        .join("versions/1.21.4/resourcepacks/stay-true-1.21.4.zip")
+        .is_file());
+    let opts = std::fs::read_to_string(game.join("versions/1.21.4/options.txt")).unwrap();
+    assert!(opts.contains("stay-true-1.21.4.zip"), "{opts}");
+
+    // 4. `download-shader bsl --mod-version ver-bsl-iris --enable`: installs exact shader version ID.
+    let sh_out = run_mock(&[
+        "download-shader",
+        "bsl",
+        "-v",
+        "1.21.4",
+        "--mod-version",
+        "ver-bsl-iris",
+        "--enable",
+    ]);
+    assert!(
+        sh_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sh_out.stderr)
+    );
+    assert!(game
+        .join("versions/1.21.4/shaderpacks/BSL_v8.4.zip")
+        .is_file());
+
+    // 5. `download-datapack terralith --mod-version ver-dp-1`: installs exact data pack version ID.
+    let dp_out = run_mock(&[
+        "download-datapack",
+        "terralith",
+        "-v",
+        "1.21.4",
+        "--mod-version",
+        "ver-dp-1",
+    ]);
+    assert!(
+        dp_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dp_out.stderr)
+    );
+    assert!(game
+        .join("versions/1.21.4/datapacks/Terralith_2.5.8.zip")
+        .is_file());
+
+    // Shut down mock HTTP listener cleanly.
+    stop.store(true, Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    server.join().unwrap();
+}

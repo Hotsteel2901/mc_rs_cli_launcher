@@ -30,7 +30,7 @@ pub const SPLASH_MS: u64 = 1100;
 /// Number of rows rendered by the Settings screen.
 pub const SETTINGS_ROWS: usize = 16;
 /// Number of tools shown on the Tools & Maintenance screen.
-pub const TOOLS_COUNT: usize = 8;
+pub const TOOLS_COUNT: usize = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -169,6 +169,7 @@ pub struct VersionRow {
     pub launch_count: u64,
     pub has_overrides: bool,
     pub override_summary: Option<String>,
+    pub server: Option<String>,
     pub notes: Option<String>,
 }
 
@@ -182,6 +183,8 @@ pub struct ModRow {
     pub size: u64,
     /// Newest Modrinth version, when an update was detected.
     pub update: Option<String>,
+    /// Parsed JAR metadata (fabric.mod.json / mods.toml / quilt.mod.json).
+    pub meta: Option<crate::mod_manager::ModMeta>,
 }
 
 #[derive(Clone, Debug)]
@@ -217,6 +220,7 @@ pub enum PickerKind {
     InstalledVersions,
     JavaRuntimes,
     InstanceConfig,
+    GameOptions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,6 +239,9 @@ pub enum InputAction {
     InstanceRam,
     InstanceServer,
     InstanceNotes,
+    PingServer,
+    AddServerBookmark,
+    GameOptionValue,
 }
 
 #[derive(Clone, Debug)]
@@ -248,6 +255,8 @@ pub enum ConfirmAction {
     InstallMod {
         slug: String,
         title: String,
+        version_id: Option<String>,
+        loader_override: Option<String>,
     },
     ResetSettings,
     RemoveVersion(String),
@@ -259,11 +268,23 @@ pub enum ConfirmAction {
     InstallResourcePack {
         slug: String,
         title: String,
+        version_id: Option<String>,
     },
     InstallShader {
         slug: String,
         title: String,
+        version_id: Option<String>,
         support: ShaderSupport,
+    },
+    InstallDataPack {
+        slug: String,
+        title: String,
+        version_id: Option<String>,
+    },
+    InstallModpack {
+        slug: String,
+        title: String,
+        version_id: Option<String>,
     },
     InstallOptimizations,
     Repair {
@@ -271,6 +292,7 @@ pub enum ConfirmAction {
     },
     ApplyPrune,
     InstallJava(u32),
+    SetAllMods(bool),
     Dismiss,
 }
 
@@ -329,8 +351,24 @@ pub enum MouseAction {
     ToolsRun,
     ToolsApplyMirror,
     ToolsApplyPrune,
+    ToolsPingInput,
+    ToolsAddServer,
+    ToolsSetServer,
+    ToolsToggleLogErrors,
+    ToolsServerRow(usize),
     SearchInput,
     SearchRow(usize),
+    SearchKindTab(usize),
+    DetailBack,
+    DetailVersionRow(usize),
+    DetailFilterMc,
+    DetailFilterLoader,
+    DetailFilterChannel,
+    DetailFilterSort,
+    DetailFilterCompat,
+    DetailInstallSelected,
+    DetailInstallRecommended,
+    DetailInspectDep(usize),
     PickerRow(usize),
     LoginRow(usize),
     ConfirmYes,
@@ -511,6 +549,28 @@ pub fn palette_commands(lang: Lang) -> Vec<CommandItem> {
             keywords: "shader shaders iris optifine modrinth",
         },
         CommandItem {
+            id: "search-datapacks",
+            category: tr("DISCOVER", "发现"),
+            title: tr("Browse Modrinth Data Packs", "浏览 Modrinth 数据包"),
+            hint: tr(
+                "Inspect versions & download data packs for the active instance",
+                "查看版本详情并下载数据包到活跃实例",
+            ),
+            shortcut: "",
+            keywords: "datapack data pack modrinth worldgen",
+        },
+        CommandItem {
+            id: "search-modpacks",
+            category: tr("DISCOVER", "发现"),
+            title: tr("Browse Modrinth Modpacks", "浏览 Modrinth 整合包"),
+            hint: tr(
+                "Inspect versions & import .mrpack modpacks as isolated instances",
+                "浏览整合包版本并一键下载导入为独立实例",
+            ),
+            shortcut: "",
+            keywords: "modpack mrpack pack modrinth fabulously",
+        },
+        CommandItem {
             id: "check-updates",
             category: tr("MODS", "模组"),
             title: tr("Check Modrinth mod updates", "检查 Modrinth 模组更新"),
@@ -625,6 +685,83 @@ pub fn palette_commands(lang: Lang) -> Vec<CommandItem> {
             ),
             shortcut: "",
             keywords: "crash diagnose analyze log error",
+        },
+        CommandItem {
+            id: "tool-servers",
+            category: tr("TOOLS", "工具"),
+            title: tr("Server Ping & Bookmarks", "服务器测速与书签"),
+            hint: tr(
+                "Concurrently ping saved servers via SLP",
+                "并发检测已保存服务器延迟、人数与版本",
+            ),
+            shortcut: "S",
+            keywords: "server ping slp motd latency multiplayer bookmark",
+        },
+        CommandItem {
+            id: "tool-game-logs",
+            category: tr("TOOLS", "工具"),
+            title: tr("View Instance Game Logs", "查看实例游戏日志"),
+            hint: tr(
+                "Inspect latest.log and crash reports directly in TUI",
+                "在终端中直接查看 latest.log 与崩溃报告",
+            ),
+            shortcut: "L",
+            keywords: "log logs latest crash tail error warn debug",
+        },
+        CommandItem {
+            id: "tool-disk-stats",
+            category: tr("TOOLS", "工具"),
+            title: tr("Disk Usage & Playtime Stats", "磁盘占用与游玩统计"),
+            hint: tr(
+                "Breakdown of storage across caches and instances",
+                "按缓存与实例统计存储空间与游玩时长",
+            ),
+            shortcut: "u",
+            keywords: "disk usage storage stats size playtime space",
+        },
+        CommandItem {
+            id: "game-options",
+            category: tr("INSTANCE", "实例"),
+            title: tr("Edit Minecraft options.txt", "编辑 Minecraft options.txt"),
+            hint: tr(
+                "Apply FPS presets or edit render distance, FOV and language",
+                "一键应用帧率预设或修改视距、帧率上限与语言",
+            ),
+            shortcut: "o",
+            keywords: "options txt preset performance balanced quality fps render distance fov",
+        },
+        CommandItem {
+            id: "mods-enable-all",
+            category: tr("MODS", "模组"),
+            title: tr("Enable All Mods", "启用当前实例全部模组"),
+            hint: tr(
+                "Re-enable every disabled .jar.disabled mod",
+                "批量启用全部已禁用的模组",
+            ),
+            shortcut: "E",
+            keywords: "mods enable all batch toggle",
+        },
+        CommandItem {
+            id: "mods-disable-all",
+            category: tr("MODS", "模组"),
+            title: tr("Disable All Mods", "禁用当前实例全部模组"),
+            hint: tr(
+                "Temporarily disable every mod for troubleshooting",
+                "批量禁用全部模组以便排查冲突",
+            ),
+            shortcut: "D",
+            keywords: "mods disable all batch toggle bisect",
+        },
+        CommandItem {
+            id: "export-logs",
+            category: tr("TOOLS", "工具"),
+            title: tr("Export Activity Log", "导出活动日志"),
+            hint: tr(
+                "Save current session logs to launcher_activity.log",
+                "将当前会话活动日志保存到 launcher_activity.log",
+            ),
+            shortcut: "w",
+            keywords: "export save activity log file",
         },
         CommandItem {
             id: "install-java-21",
@@ -931,6 +1068,193 @@ pub struct SearchHit {
     pub installed_version: Option<String>,
 }
 
+/// State for the HMCL/PCL2-style resource detail & version picker view
+/// nested inside the Discover overlay.
+#[derive(Default)]
+pub struct ProjectDetailState {
+    pub open: bool,
+    pub slug: String,
+    pub title: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub request: u64,
+    pub detail: Option<crate::discover::ProjectDetail>,
+    pub mc_filter: Option<String>,
+    pub loader_filter: Option<String>,
+    pub channel: crate::discover::ChannelFilter,
+    pub sort: crate::discover::DetailSort,
+    pub compatible_only: bool,
+    pub selected: usize,
+    pub list_state: ListState,
+    pub dep_cursor: usize,
+    /// Breadcrumb stack of `(slug, title)` when drilling into a dependency.
+    pub history: Vec<(String, String)>,
+}
+
+impl ProjectDetailState {
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let Some(detail) = self.detail.as_ref() else {
+            return Vec::new();
+        };
+        detail.filtered_versions(
+            self.mc_filter.as_deref(),
+            self.loader_filter.as_deref(),
+            self.channel,
+            self.sort,
+            self.compatible_only,
+        )
+    }
+
+    pub fn selected_version(&self) -> Option<&crate::discover::VersionDetail> {
+        let detail = self.detail.as_ref()?;
+        let indices = self.filtered_indices();
+        let &idx = indices.get(self.selected)?;
+        detail.versions.get(idx)
+    }
+
+    pub fn sync_selection(&mut self) {
+        let indices = self.filtered_indices();
+        if indices.is_empty() {
+            self.selected = 0;
+            self.list_state = ListState::default();
+            self.dep_cursor = 0;
+            return;
+        }
+        // Prefer keeping the recommended build focused on first load / filter reset.
+        if self.selected >= indices.len() {
+            self.selected = 0;
+        }
+        self.list_state = ListState::default();
+        self.list_state.select(Some(self.selected));
+        self.dep_cursor = 0;
+    }
+
+    pub fn select_recommended_if_visible(&mut self) {
+        let indices = self.filtered_indices();
+        if let (Some(detail), false) = (self.detail.as_ref(), indices.is_empty()) {
+            if let Some(rec_id) = detail.recommended_version_id.as_deref() {
+                if let Some(pos) = indices
+                    .iter()
+                    .position(|&idx| detail.versions[idx].id == rec_id)
+                {
+                    self.selected = pos;
+                    self.list_state.select(Some(pos));
+                    self.dep_cursor = 0;
+                    return;
+                }
+            }
+        }
+        self.selected = 0;
+        self.sync_selection();
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let count = self.filtered_indices().len();
+        if count == 0 {
+            self.selected = 0;
+            self.list_state.select(None);
+            return;
+        }
+        let next = (self.selected as isize + delta).clamp(0, count as isize - 1) as usize;
+        self.selected = next;
+        self.list_state.select(Some(next));
+        self.dep_cursor = 0;
+    }
+
+    pub fn cycle_mc_filter(&mut self) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        let mut options: Vec<Option<String>> = vec![None];
+        if let Some(target) = detail.target_mc.as_ref() {
+            options.push(Some(target.clone()));
+        }
+        for gv in detail.supported_mc_versions.iter().take(12) {
+            if !options.iter().any(|o| o.as_deref() == Some(gv.as_str())) {
+                options.push(Some(gv.clone()));
+            }
+        }
+        let cur = options
+            .iter()
+            .position(|o| o.as_deref() == self.mc_filter.as_deref())
+            .unwrap_or(0);
+        self.mc_filter = options[(cur + 1) % options.len()].clone();
+        // When user explicitly picks a specific MC version, disable target-only hiding.
+        if self.mc_filter.is_some() && self.mc_filter.as_deref() != detail.target_mc.as_deref() {
+            self.compatible_only = false;
+        }
+        self.selected = 0;
+        self.sync_selection();
+    }
+
+    pub fn cycle_loader_filter(&mut self) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        let mut options: Vec<Option<String>> = vec![None];
+        for loader in &detail.supported_loaders {
+            if !options
+                .iter()
+                .any(|o| o.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(loader)))
+            {
+                options.push(Some(loader.clone()));
+            }
+        }
+        let cur = options
+            .iter()
+            .position(|o| match (o.as_deref(), self.loader_filter.as_deref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            })
+            .unwrap_or(0);
+        self.loader_filter = options[(cur + 1) % options.len()].clone();
+        if self.loader_filter.is_some()
+            && self
+                .loader_filter
+                .as_deref()
+                .zip(detail.target_loader.as_deref())
+                .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+        {
+            self.compatible_only = false;
+        }
+        self.selected = 0;
+        self.sync_selection();
+    }
+
+    pub fn cycle_channel(&mut self) {
+        self.channel = self.channel.next();
+        self.selected = 0;
+        self.sync_selection();
+    }
+
+    pub fn cycle_sort(&mut self) {
+        self.sort = self.sort.next();
+        self.selected = 0;
+        self.sync_selection();
+    }
+
+    pub fn toggle_compatible_only(&mut self) {
+        self.compatible_only = !self.compatible_only;
+        if self.compatible_only {
+            self.mc_filter = None;
+            self.loader_filter = None;
+        }
+        self.selected = 0;
+        self.sync_selection();
+    }
+
+    pub fn inspectable_deps(&self) -> Vec<&crate::discover::ProjectDependency> {
+        let Some(ver) = self.selected_version() else {
+            return Vec::new();
+        };
+        ver.dependencies
+            .iter()
+            .filter(|d| d.slug.is_some() || d.project_id.is_some())
+            .collect()
+    }
+}
+
 pub struct SearchState {
     pub open: bool,
     pub kind: DiscoverKind,
@@ -947,6 +1271,7 @@ pub struct SearchState {
     pub category: Option<String>,
     pub browse: bool,
     pub total_hits: u64,
+    pub detail: ProjectDetailState,
 }
 
 impl Default for SearchState {
@@ -967,6 +1292,7 @@ impl Default for SearchState {
             category: None,
             browse: true,
             total_hits: 0,
+            detail: ProjectDetailState::default(),
         }
     }
 }
@@ -1281,7 +1607,18 @@ pub struct App {
     pub shaders: Vec<ShaderEntry>,
     pub shader_sel: usize,
     pub shader_state: ListState,
+    /// Cached Iris/OptiFine detection for the active instance so render never
+    /// touches the filesystem or locks on every frame.
+    pub shader_loaders: crate::content::ShaderLoaderStatus,
     pending_shader_loader: Option<(String, ShaderSupport)>,
+    pub versions_filter: TextInput,
+    pub versions_filtering: bool,
+    pub mods_filter: TextInput,
+    pub mods_filtering: bool,
+    pub log_filter: TextInput,
+    pub log_filtering: bool,
+    /// 0 = All, 1 = Warn+, 2 = Error only
+    pub log_min_level: u8,
     pub accounts: Vec<AccountRow>,
     pub account_sel: usize,
     pub account_state: ListState,
@@ -1309,6 +1646,8 @@ pub struct App {
     copy_source: Option<String>,
     export_source: Option<String>,
     config_target: Option<String>,
+    option_target_version: Option<String>,
+    option_target_key: Option<String>,
     /// Crash analysis produced by the last failed launch, replayed in Activity.
     pending_diagnosis: Option<crate::diagnose::Diagnosis>,
     /// Tools & Maintenance screen state.
@@ -1321,6 +1660,15 @@ pub struct App {
     pub prune_plan: Option<crate::maintenance::PrunePlan>,
     pub prune_loading: bool,
     pub last_diagnosis: Option<crate::diagnose::Diagnosis>,
+    pub server_pings: Vec<crate::servers::ServerPingEntry>,
+    pub server_ping_loading: bool,
+    pub server_sel: usize,
+    pub game_log: Option<crate::diagnose::InstanceLogSnapshot>,
+    pub game_log_loading: bool,
+    pub game_log_errors_only: bool,
+    pub game_log_scroll: usize,
+    pub disk_stats: Option<crate::maintenance::DiskStats>,
+    pub disk_stats_loading: bool,
     /// Cached physical host RAM in MiB so rendering never probes the OS per frame.
     pub host_memory_mb: Option<u64>,
     pub next_job_id: u64,
@@ -1422,7 +1770,15 @@ impl App {
             shaders: Vec::new(),
             shader_sel: 0,
             shader_state: ListState::default(),
+            shader_loaders: crate::content::ShaderLoaderStatus::default(),
             pending_shader_loader: None,
+            versions_filter: TextInput::new("").with_max_chars(64),
+            versions_filtering: false,
+            mods_filter: TextInput::new("").with_max_chars(64),
+            mods_filtering: false,
+            log_filter: TextInput::new("").with_max_chars(64),
+            log_filtering: false,
+            log_min_level: 0,
             accounts: Vec::new(),
             account_sel: 0,
             account_state: ListState::default(),
@@ -1446,6 +1802,8 @@ impl App {
             copy_source: None,
             export_source: None,
             config_target: None,
+            option_target_version: None,
+            option_target_key: None,
             pending_diagnosis: None,
             tools_cursor: 0,
             doctor_report: None,
@@ -1456,6 +1814,15 @@ impl App {
             prune_plan: None,
             prune_loading: false,
             last_diagnosis: None,
+            server_pings: Vec::new(),
+            server_ping_loading: false,
+            server_sel: 0,
+            game_log: None,
+            game_log_loading: false,
+            game_log_errors_only: false,
+            game_log_scroll: 0,
+            disk_stats: None,
+            disk_stats_loading: false,
             host_memory_mb,
             next_job_id: 1,
             next_request_id: 1,
@@ -1542,96 +1909,120 @@ impl App {
     // ── local data ────────────────────────────────────────────────
 
     pub fn refresh_local(&mut self) {
+        use rayon::prelude::*;
+
         let previous_sel = self
             .versions
             .get(self.version_sel)
             .map(|row| row.id.clone());
         let installed = ModManager::list_installed_versions(&self.game_dir);
-        let mut rows = Vec::with_capacity(installed.len());
+        let mut valid_ids = Vec::with_capacity(installed.len());
         let mut skipped_invalid = 0usize;
         for id in installed.into_iter().rev() {
             if crate::util::validate_component(&id).is_err() {
                 skipped_invalid += 1;
                 continue;
             }
-            let version_dir = self.game_dir.join("versions").join(&id);
-            let jar = version_dir.join(format!("{id}.jar"));
-            let jar_size = jar.metadata().map(|m| m.len()).unwrap_or(0);
-            let mut loaders = Vec::new();
-            for (loader, label) in [
-                ("fabric", "Fabric"),
-                ("quilt", "Quilt"),
-                ("neoforge", "NeoForge"),
-                ("forge", "Forge"),
-            ] {
-                if crate::instance::loader_profile_path(&self.game_dir, loader, &id).is_some() {
-                    loaders.push(label.to_string());
-                }
-            }
-            let mods = ModManager::new(&self.game_dir).list_mods(&id);
-            let mods_enabled = mods.iter().filter(|(_, enabled, _)| *enabled).count();
-            let mods_disabled = mods.len() - mods_enabled;
-            let metadata = std::fs::read(version_dir.join(format!("{id}.json")))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-            let kind = metadata
-                .as_ref()
-                .and_then(|value| value["type"].as_str().map(String::from))
-                .map(|value| theme::one_line(&value, 24))
-                .unwrap_or_else(|| "release".into());
-            let java_major = metadata
-                .as_ref()
-                .and_then(|value| value["javaVersion"]["majorVersion"].as_u64())
-                .map(|value| value as u32);
-            let age = std::fs::metadata(&version_dir)
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|modified| SystemTime::now().duration_since(modified).ok());
-            let marker = InstanceManager::new(&self.game_dir).read_config(&id);
-            let has_overrides = marker.has_overrides();
-            let override_summary = if has_overrides {
-                let mut parts = Vec::new();
-                if let Some(ram) = marker.ram_mb {
-                    parts.push(format!("{ram}M"));
-                }
-                if let Some(gc) = marker.gc.as_deref() {
-                    parts.push(format!("gc:{gc}"));
-                }
-                if marker.fullscreen == Some(true) {
-                    parts.push("fullscreen".into());
-                }
-                if let Some(server) = marker.server.as_deref() {
-                    parts.push(format!("@{server}"));
-                }
-                if marker.java.is_some() {
-                    parts.push("java".into());
-                }
-                if !parts.is_empty() {
-                    Some(parts.join(" · "))
-                } else {
-                    Some("custom".into())
-                }
-            } else {
-                None
-            };
-            rows.push(VersionRow {
-                id: id.clone(),
-                kind,
-                jar_size,
-                total_size: crate::instance::dir_size(&version_dir),
-                base: crate::instance::instance_base(&self.game_dir, &id),
-                java_major,
-                loaders,
-                mods_enabled,
-                mods_disabled,
-                age,
-                play_time_secs: marker.play_time_secs,
-                launch_count: marker.launch_count,
-                has_overrides,
-                override_summary,
-                notes: marker.notes,
-            });
+            valid_ids.push(id);
         }
+        let game_dir = self.game_dir.clone();
+        let rows: Vec<VersionRow> = valid_ids
+            .par_iter()
+            .map(|id| {
+                let version_dir = game_dir.join("versions").join(id);
+                let jar = version_dir.join(format!("{id}.jar"));
+                let jar_size = jar.metadata().map(|m| m.len()).unwrap_or(0);
+                // Read instance.json once and reuse its base version for loader lookups.
+                let marker = InstanceManager::new(&game_dir).read_config(id);
+                let base = marker
+                    .base
+                    .as_deref()
+                    .filter(|b| *b != id.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| id.clone());
+                let mut loaders = Vec::new();
+                for (loader, label) in [
+                    ("fabric", "Fabric"),
+                    ("quilt", "Quilt"),
+                    ("neoforge", "NeoForge"),
+                    ("forge", "Forge"),
+                ] {
+                    if crate::instance::loader_profile_path_with_base(
+                        &game_dir,
+                        loader,
+                        id,
+                        marker.base.as_deref(),
+                    )
+                    .is_some()
+                    {
+                        loaders.push(label.to_string());
+                    }
+                }
+                let mods = ModManager::new(&game_dir).list_mods(id);
+                let mods_enabled = mods.iter().filter(|(_, enabled, _)| *enabled).count();
+                let mods_disabled = mods.len() - mods_enabled;
+                let metadata = std::fs::read(version_dir.join(format!("{id}.json")))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                let kind = metadata
+                    .as_ref()
+                    .and_then(|value| value["type"].as_str().map(String::from))
+                    .map(|value| theme::one_line(&value, 24))
+                    .unwrap_or_else(|| "release".into());
+                let java_major = metadata
+                    .as_ref()
+                    .and_then(|value| value["javaVersion"]["majorVersion"].as_u64())
+                    .map(|value| value as u32);
+                let age = std::fs::metadata(&version_dir)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok());
+                let has_overrides = marker.has_overrides();
+                let override_summary = if has_overrides {
+                    let mut parts = Vec::new();
+                    if let Some(ram) = marker.ram_mb {
+                        parts.push(format!("{ram}M"));
+                    }
+                    if let Some(gc) = marker.gc.as_deref() {
+                        parts.push(format!("gc:{gc}"));
+                    }
+                    if marker.fullscreen == Some(true) {
+                        parts.push("fullscreen".into());
+                    }
+                    if let Some(server) = marker.server.as_deref() {
+                        parts.push(format!("@{server}"));
+                    }
+                    if marker.java.is_some() {
+                        parts.push("java".into());
+                    }
+                    if !parts.is_empty() {
+                        Some(parts.join(" · "))
+                    } else {
+                        Some("custom".into())
+                    }
+                } else {
+                    None
+                };
+                VersionRow {
+                    id: id.clone(),
+                    kind,
+                    jar_size,
+                    total_size: crate::instance::cached_dir_size(&version_dir),
+                    base,
+                    java_major,
+                    loaders,
+                    mods_enabled,
+                    mods_disabled,
+                    age,
+                    play_time_secs: marker.play_time_secs,
+                    launch_count: marker.launch_count,
+                    has_overrides,
+                    override_summary,
+                    server: marker.server,
+                    notes: marker.notes,
+                }
+            })
+            .collect();
         self.versions = rows;
         if skipped_invalid > 0 {
             self.add_log(
@@ -1699,26 +2090,41 @@ impl App {
                 item.installed = installed.contains(item.id.as_str());
             }
         }
+        self.sync_filtered_selection();
     }
 
     pub fn refresh_mods(&mut self) {
+        use rayon::prelude::*;
+
         let previous = self.mods.get(self.mod_sel).map(|row| row.file.clone());
         self.mods.clear();
         if let Some(version) = self.settings.active_version.as_deref() {
-            for (name, enabled, size) in ModManager::new(&self.game_dir).list_mods(version) {
-                let file = if enabled {
-                    name.clone()
-                } else {
-                    format!("{name}.disabled")
-                };
-                self.mods.push(ModRow {
-                    display: theme::one_line(&name, 200),
-                    file,
-                    enabled,
-                    size,
-                    update: None,
-                });
-            }
+            let manager = ModManager::new(&self.game_dir);
+            let mods_dir = manager.mods_dir(version);
+            let listed = manager.list_mods(version);
+            self.mods = listed
+                .into_par_iter()
+                .map(|(name, enabled, size)| {
+                    let file = if enabled {
+                        name.clone()
+                    } else {
+                        format!("{name}.disabled")
+                    };
+                    let meta = crate::mod_manager::read_mod_meta(&mods_dir.join(&file));
+                    ModRow {
+                        display: theme::one_line(&name, 200),
+                        file,
+                        enabled,
+                        size,
+                        update: None,
+                        meta,
+                    }
+                })
+                .collect();
+            self.shader_loaders =
+                crate::content::ContentManager::new(&self.game_dir).shader_loader_status(version);
+        } else {
+            self.shader_loaders = crate::content::ShaderLoaderStatus::default();
         }
         for row in self.mods.iter_mut() {
             row.update = self
@@ -1747,6 +2153,7 @@ impl App {
         if !self.mods.is_empty() {
             self.mod_state.select(Some(self.mod_sel));
         }
+        self.sync_filtered_selection();
     }
 
     /// Reload worlds and resource packs for the active instance.
@@ -1764,6 +2171,10 @@ impl App {
         self.shaders = version
             .as_deref()
             .map(|id| manager.list_shaders(id))
+            .unwrap_or_default();
+        self.shader_loaders = version
+            .as_deref()
+            .map(|id| manager.shader_loader_status(id))
             .unwrap_or_default();
 
         self.save_sel = self.save_sel.min(self.saves.len().saturating_sub(1));
@@ -1901,6 +2312,215 @@ impl App {
 
     pub fn selected_mod(&self) -> Option<&ModRow> {
         self.mods.get(self.mod_sel)
+    }
+
+    pub fn filtered_version_indices(&self) -> Vec<usize> {
+        let query = self.versions_filter.value().trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return (0..self.versions.len()).collect();
+        }
+        self.versions
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.id.to_ascii_lowercase().contains(&query)
+                    || row.base.to_ascii_lowercase().contains(&query)
+                    || row.kind.to_ascii_lowercase().contains(&query)
+                    || row
+                        .loaders
+                        .iter()
+                        .any(|l| l.to_ascii_lowercase().contains(&query))
+                    || row
+                        .notes
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&query))
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub fn filtered_mod_indices(&self) -> Vec<usize> {
+        let query = self.mods_filter.value().trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return (0..self.mods.len()).collect();
+        }
+        self.mods
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.display.to_ascii_lowercase().contains(&query)
+                    || row.file.to_ascii_lowercase().contains(&query)
+                    || row.meta.as_ref().is_some_and(|m| {
+                        m.id.as_deref()
+                            .is_some_and(|id| id.to_ascii_lowercase().contains(&query))
+                            || m.name
+                                .as_deref()
+                                .is_some_and(|name| name.to_ascii_lowercase().contains(&query))
+                            || m.authors
+                                .iter()
+                                .any(|a| a.to_ascii_lowercase().contains(&query))
+                    })
+                    || (query == "enabled" && row.enabled)
+                    || (query == "disabled" && !row.enabled)
+                    || (query == "update" && row.update.is_some())
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub fn filtered_log_indices(&self) -> Vec<usize> {
+        let query = self.log_filter.value().trim().to_ascii_lowercase();
+        self.logs
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                let level_ok = match self.log_min_level {
+                    1 => matches!(entry.level, LogLevel::Warn | LogLevel::Error),
+                    2 => entry.level == LogLevel::Error,
+                    _ => true,
+                };
+                level_ok && (query.is_empty() || entry.text.to_ascii_lowercase().contains(&query))
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub fn sync_filtered_selection(&mut self) {
+        let v_idx = self.filtered_version_indices();
+        if v_idx.is_empty() {
+            self.version_state.select(None);
+        } else if let Some(pos) = v_idx.iter().position(|idx| *idx == self.version_sel) {
+            self.version_state.select(Some(pos));
+        } else {
+            self.version_sel = v_idx[0];
+            self.version_state.select(Some(0));
+        }
+
+        let m_idx = self.filtered_mod_indices();
+        if m_idx.is_empty() {
+            self.mod_state.select(None);
+        } else if let Some(pos) = m_idx.iter().position(|idx| *idx == self.mod_sel) {
+            self.mod_state.select(Some(pos));
+        } else {
+            self.mod_sel = m_idx[0];
+            self.mod_state.select(Some(0));
+        }
+    }
+
+    fn move_filtered_version(&mut self, delta: isize) {
+        let visible = self.filtered_version_indices();
+        if visible.is_empty() {
+            self.version_state.select(None);
+            return;
+        }
+        let pos = visible
+            .iter()
+            .position(|idx| *idx == self.version_sel)
+            .unwrap_or(0);
+        let next = (pos as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+        self.version_sel = visible[next];
+        self.version_state.select(Some(next));
+    }
+
+    fn move_filtered_mod(&mut self, delta: isize) {
+        let visible = self.filtered_mod_indices();
+        if visible.is_empty() {
+            self.mod_state.select(None);
+            return;
+        }
+        let pos = visible
+            .iter()
+            .position(|idx| *idx == self.mod_sel)
+            .unwrap_or(0);
+        let next = (pos as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+        self.mod_sel = visible[next];
+        self.mod_state.select(Some(next));
+    }
+
+    fn inline_filter_active(&self) -> bool {
+        (self.screen == Screen::Versions && self.versions_filtering)
+            || (self.screen == Screen::Mods && self.mods_filtering)
+            || (self.screen == Screen::Logs && self.log_filtering)
+    }
+
+    fn handle_inline_filter_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => match self.screen {
+                Screen::Versions => self.versions_filtering = false,
+                Screen::Mods => self.mods_filtering = false,
+                Screen::Logs => self.log_filtering = false,
+                _ => {}
+            },
+            KeyCode::Esc => match self.screen {
+                Screen::Versions => {
+                    self.versions_filter.clear();
+                    self.versions_filtering = false;
+                    self.sync_filtered_selection();
+                }
+                Screen::Mods => {
+                    self.mods_filter.clear();
+                    self.mods_filtering = false;
+                    self.sync_filtered_selection();
+                }
+                Screen::Logs => {
+                    self.log_filter.clear();
+                    self.log_filtering = false;
+                    self.log_offset = 0;
+                    self.log_follow = true;
+                }
+                _ => {}
+            },
+            KeyCode::Up => match self.screen {
+                Screen::Versions => self.move_filtered_version(-1),
+                Screen::Mods => self.move_filtered_mod(-1),
+                Screen::Logs => {
+                    let count = self.filtered_log_indices().len();
+                    self.log_follow = false;
+                    self.log_offset = (self.log_offset + 1).min(count.saturating_sub(1));
+                }
+                _ => {}
+            },
+            KeyCode::Down => match self.screen {
+                Screen::Versions => self.move_filtered_version(1),
+                Screen::Mods => self.move_filtered_mod(1),
+                Screen::Logs => {
+                    self.log_offset = self.log_offset.saturating_sub(1);
+                    if self.log_offset == 0 {
+                        self.log_follow = true;
+                    }
+                }
+                _ => {}
+            },
+            other => {
+                let input = match self.screen {
+                    Screen::Versions => &mut self.versions_filter,
+                    Screen::Mods => &mut self.mods_filter,
+                    Screen::Logs => &mut self.log_filter,
+                    _ => return,
+                };
+                match other {
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        input.clear();
+                    }
+                    KeyCode::Char(ch) if text_modifier(key.modifiers) => input.insert_char(ch),
+                    KeyCode::Backspace => input.backspace(),
+                    KeyCode::Delete => input.delete(),
+                    KeyCode::Left => input.left(),
+                    KeyCode::Right => input.right(),
+                    KeyCode::Home => input.home(),
+                    KeyCode::End => input.end(),
+                    _ => return,
+                }
+                match self.screen {
+                    Screen::Versions | Screen::Mods => self.sync_filtered_selection(),
+                    Screen::Logs => {
+                        self.log_offset = 0;
+                        self.log_follow = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     pub fn selected_account(&self) -> Option<&AccountRow> {
@@ -2396,6 +3016,9 @@ impl App {
                     .into(),
                 None => lang.pick("WORKING", "工作中").into(),
             },
+            None if self.search.open && self.search.detail.open => {
+                lang.pick("DETAIL · Modrinth", "详情 · Modrinth").into()
+            }
             None if self.search.open => lang.pick("SEARCH · Modrinth", "搜索 · Modrinth").into(),
             None if self.modal.is_some() => lang.pick("DIALOG", "对话框").into(),
             None => lang.pick("READY", "就绪").into(),
@@ -2460,6 +3083,25 @@ impl App {
         }
         if self.search.open && self.search.focus == SearchFocus::Input {
             self.search.input.insert_str(text);
+            return;
+        }
+        if self.inline_filter_active() {
+            match self.screen {
+                Screen::Versions => {
+                    self.versions_filter.insert_str(text);
+                    self.sync_filtered_selection();
+                }
+                Screen::Mods => {
+                    self.mods_filter.insert_str(text);
+                    self.sync_filtered_selection();
+                }
+                Screen::Logs => {
+                    self.log_filter.insert_str(text);
+                    self.log_offset = 0;
+                    self.log_follow = true;
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -2531,6 +3173,10 @@ impl App {
         }
         if self.search.open {
             return self.handle_search_key(key);
+        }
+        if self.inline_filter_active() {
+            self.handle_inline_filter_key(key);
+            return AppCommand::None;
         }
         if key.code == KeyCode::Char(':') {
             self.open_command_palette();
@@ -2606,7 +3252,23 @@ impl App {
                 AppCommand::None
             }
             KeyCode::Esc => {
-                if self.screen != Screen::Dashboard {
+                if self.screen == Screen::Versions && !self.versions_filter.value().is_empty() {
+                    self.versions_filter.clear();
+                    self.sync_filtered_selection();
+                    AppCommand::None
+                } else if self.screen == Screen::Mods && !self.mods_filter.value().is_empty() {
+                    self.mods_filter.clear();
+                    self.sync_filtered_selection();
+                    AppCommand::None
+                } else if self.screen == Screen::Logs
+                    && (!self.log_filter.value().is_empty() || self.log_min_level != 0)
+                {
+                    self.log_filter.clear();
+                    self.log_min_level = 0;
+                    self.log_offset = 0;
+                    self.log_follow = true;
+                    AppCommand::None
+                } else if self.screen != Screen::Dashboard {
                     self.screen = Screen::Dashboard;
                     AppCommand::None
                 } else {
@@ -2730,26 +3392,28 @@ impl App {
                     self.settings_adjust(1);
                 }
             }
-            MouseAction::VersionsRow(index) => {
-                if index >= self.versions.len() {
+            MouseAction::VersionsRow(visible_index) => {
+                let visible = self.filtered_version_indices();
+                let Some(&index) = visible.get(visible_index) else {
                     return AppCommand::None;
-                }
+                };
                 if double_click && self.version_sel == index {
                     let version = self.versions[index].id.clone();
                     return self.launch_version(version);
                 }
                 self.version_sel = index;
-                self.version_state.select(Some(index));
+                self.version_state.select(Some(visible_index));
             }
-            MouseAction::ModsRow(index) => {
-                if index >= self.mods.len() {
+            MouseAction::ModsRow(visible_index) => {
+                let visible = self.filtered_mod_indices();
+                let Some(&index) = visible.get(visible_index) else {
                     return AppCommand::None;
-                }
+                };
                 if double_click && self.mod_sel == index {
                     self.toggle_selected_mod();
                 } else {
                     self.mod_sel = index;
-                    self.mod_state.select(Some(index));
+                    self.mod_state.select(Some(visible_index));
                 }
             }
             MouseAction::ContentTab(index) => {
@@ -2815,6 +3479,22 @@ impl App {
             MouseAction::ToolsRun => self.run_selected_tool(),
             MouseAction::ToolsApplyMirror => self.apply_speedtest_recommended(),
             MouseAction::ToolsApplyPrune => self.confirm_apply_prune(),
+            MouseAction::ToolsPingInput => self.open_ping_server_input(),
+            MouseAction::ToolsAddServer => self.open_add_server_input(),
+            MouseAction::ToolsSetServer => self.set_selected_server_as_autojoin(),
+            MouseAction::ToolsToggleLogErrors => {
+                self.game_log_errors_only = !self.game_log_errors_only;
+                self.begin_game_log();
+            }
+            MouseAction::ToolsServerRow(index) => {
+                if index < self.server_pings.len() {
+                    if double_click && self.server_sel == index {
+                        self.set_selected_server_as_autojoin();
+                    } else {
+                        self.server_sel = index;
+                    }
+                }
+            }
             MouseAction::SearchInput => {
                 self.search.focus = SearchFocus::Input;
             }
@@ -2826,7 +3506,53 @@ impl App {
                 self.search.list_state.select(Some(index));
                 self.search.focus = SearchFocus::Results;
                 if double_click {
-                    self.confirm_search_install();
+                    self.open_selected_search_detail();
+                }
+            }
+            MouseAction::SearchKindTab(index) => {
+                if let Some(&kind) = DiscoverKind::ALL.get(index) {
+                    self.switch_discover_kind(kind);
+                }
+            }
+            MouseAction::DetailBack => self.close_or_pop_detail(),
+            MouseAction::DetailVersionRow(index) => {
+                let count = self.search.detail.filtered_indices().len();
+                if index >= count {
+                    return AppCommand::None;
+                }
+                if double_click && self.search.detail.selected == index {
+                    self.confirm_detail_version_install(false);
+                } else {
+                    self.search.detail.selected = index;
+                    self.search.detail.list_state.select(Some(index));
+                    self.search.detail.dep_cursor = 0;
+                }
+            }
+            MouseAction::DetailFilterMc => self.search.detail.cycle_mc_filter(),
+            MouseAction::DetailFilterLoader => self.search.detail.cycle_loader_filter(),
+            MouseAction::DetailFilterChannel => self.search.detail.cycle_channel(),
+            MouseAction::DetailFilterSort => self.search.detail.cycle_sort(),
+            MouseAction::DetailFilterCompat => self.search.detail.toggle_compatible_only(),
+            MouseAction::DetailInstallSelected => self.confirm_detail_version_install(false),
+            MouseAction::DetailInstallRecommended => self.confirm_detail_version_install(true),
+            MouseAction::DetailInspectDep(dep_idx) => {
+                let target = self
+                    .search
+                    .detail
+                    .inspectable_deps()
+                    .get(dep_idx)
+                    .map(|d| {
+                        (
+                            d.slug
+                                .clone()
+                                .or_else(|| d.project_id.clone())
+                                .unwrap_or_default(),
+                            d.title.clone(),
+                        )
+                    })
+                    .filter(|(s, _)| !s.is_empty());
+                if let Some((slug, title)) = target {
+                    self.drill_into_dependency(slug, title);
                 }
             }
             MouseAction::PickerRow(index) => {
@@ -2935,6 +3661,10 @@ impl App {
             return;
         }
         if self.search.open {
+            if self.search.detail.open {
+                self.search.detail.move_selection(if up { -1 } else { 1 });
+                return;
+            }
             if !self.search.results.is_empty() {
                 self.search.focus = SearchFocus::Results;
                 if up {
@@ -2949,26 +3679,8 @@ impl App {
         }
         match self.screen {
             Screen::Dashboard => {}
-            Screen::Versions => {
-                if !self.versions.is_empty() {
-                    self.version_sel = if up {
-                        self.version_sel.saturating_sub(1)
-                    } else {
-                        (self.version_sel + 1).min(self.versions.len() - 1)
-                    };
-                    self.version_state.select(Some(self.version_sel));
-                }
-            }
-            Screen::Mods => {
-                if !self.mods.is_empty() {
-                    self.mod_sel = if up {
-                        self.mod_sel.saturating_sub(1)
-                    } else {
-                        (self.mod_sel + 1).min(self.mods.len() - 1)
-                    };
-                    self.mod_state.select(Some(self.mod_sel));
-                }
-            }
+            Screen::Versions => self.move_filtered_version(if up { -1 } else { 1 }),
+            Screen::Mods => self.move_filtered_mod(if up { -1 } else { 1 }),
             Screen::Content => self.move_content_selection(if up { -1 } else { 1 }),
             Screen::Accounts => {
                 if !self.accounts.is_empty() {
@@ -2988,9 +3700,10 @@ impl App {
                 };
             }
             Screen::Logs => {
+                let count = self.filtered_log_indices().len();
                 if up {
                     self.log_follow = false;
-                    self.log_offset = (self.log_offset + 1).min(self.logs.len().saturating_sub(1));
+                    self.log_offset = (self.log_offset + 1).min(count.saturating_sub(1));
                 } else {
                     self.log_offset = self.log_offset.saturating_sub(1);
                     if self.log_offset == 0 {
@@ -3000,11 +3713,24 @@ impl App {
             }
             Screen::About => {}
             Screen::Tools => {
-                self.tools_cursor = if up {
-                    self.tools_cursor.saturating_sub(1)
+                if self.tools_cursor == 9 && self.game_log.is_some() {
+                    let max_scroll = self
+                        .game_log
+                        .as_ref()
+                        .map(|s| s.lines.len().saturating_sub(1))
+                        .unwrap_or(0);
+                    if up {
+                        self.game_log_scroll = self.game_log_scroll.saturating_sub(3);
+                    } else {
+                        self.game_log_scroll = (self.game_log_scroll + 3).min(max_scroll);
+                    }
                 } else {
-                    (self.tools_cursor + 1).min(TOOLS_COUNT - 1)
-                };
+                    self.tools_cursor = if up {
+                        self.tools_cursor.saturating_sub(1)
+                    } else {
+                        (self.tools_cursor + 1).min(TOOLS_COUNT - 1)
+                    };
+                }
             }
         }
     }
@@ -3028,6 +3754,36 @@ impl App {
                 self.screen = Screen::Accounts;
                 AppCommand::None
             }
+            KeyCode::Char('t') => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 1;
+                self.begin_speedtest();
+                AppCommand::None
+            }
+            KeyCode::Char('d') => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 0;
+                self.begin_doctor();
+                AppCommand::None
+            }
+            KeyCode::Char('P') => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 8;
+                self.begin_server_pings();
+                AppCommand::None
+            }
+            KeyCode::Char('L') => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 9;
+                self.begin_game_log();
+                AppCommand::None
+            }
+            KeyCode::Char('U') => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 10;
+                self.begin_disk_stats();
+                AppCommand::None
+            }
             KeyCode::Char('r') => {
                 self.refresh_local();
                 self.log_and_toast(
@@ -3043,29 +3799,31 @@ impl App {
     fn handle_versions_key(&mut self, key: KeyEvent) -> AppCommand {
         match key.code {
             KeyCode::Up => {
-                if !self.versions.is_empty() {
-                    self.version_sel = self.version_sel.saturating_sub(1);
-                    self.version_state.select(Some(self.version_sel));
-                }
+                self.move_filtered_version(-1);
                 AppCommand::None
             }
             KeyCode::Down => {
-                if !self.versions.is_empty() {
-                    self.version_sel = (self.version_sel + 1).min(self.versions.len() - 1);
-                    self.version_state.select(Some(self.version_sel));
-                }
+                self.move_filtered_version(1);
                 AppCommand::None
             }
             KeyCode::PageUp => {
-                self.version_sel = self.version_sel.saturating_sub(8);
-                self.version_state.select(Some(self.version_sel));
+                self.move_filtered_version(-8);
                 AppCommand::None
             }
             KeyCode::PageDown => {
-                if !self.versions.is_empty() {
-                    self.version_sel = (self.version_sel + 8).min(self.versions.len() - 1);
-                    self.version_state.select(Some(self.version_sel));
-                }
+                self.move_filtered_version(8);
+                AppCommand::None
+            }
+            KeyCode::Home => {
+                self.move_filtered_version(isize::MIN / 2);
+                AppCommand::None
+            }
+            KeyCode::End => {
+                self.move_filtered_version(isize::MAX / 2);
+                AppCommand::None
+            }
+            KeyCode::Char('f') => {
+                self.versions_filtering = true;
                 AppCommand::None
             }
             KeyCode::Enter | KeyCode::Char('p') => {
@@ -3082,6 +3840,18 @@ impl App {
             KeyCode::Char('v') => {
                 if let Some(version) = self.selected_version().map(|row| row.id.clone()) {
                     self.set_active_version(version);
+                }
+                AppCommand::None
+            }
+            KeyCode::Char('o') => {
+                self.open_game_options_picker();
+                AppCommand::None
+            }
+            KeyCode::Char('L') => {
+                if let Some(version) = self.selected_version().map(|row| row.id.clone()) {
+                    self.screen = Screen::Tools;
+                    self.tools_cursor = 9;
+                    self.begin_game_log_for(version);
                 }
                 AppCommand::None
             }
@@ -3170,17 +3940,39 @@ impl App {
     fn handle_mods_key(&mut self, key: KeyEvent) -> AppCommand {
         match key.code {
             KeyCode::Up => {
-                if !self.mods.is_empty() {
-                    self.mod_sel = self.mod_sel.saturating_sub(1);
-                    self.mod_state.select(Some(self.mod_sel));
-                }
+                self.move_filtered_mod(-1);
                 AppCommand::None
             }
             KeyCode::Down => {
-                if !self.mods.is_empty() {
-                    self.mod_sel = (self.mod_sel + 1).min(self.mods.len() - 1);
-                    self.mod_state.select(Some(self.mod_sel));
-                }
+                self.move_filtered_mod(1);
+                AppCommand::None
+            }
+            KeyCode::PageUp => {
+                self.move_filtered_mod(-8);
+                AppCommand::None
+            }
+            KeyCode::PageDown => {
+                self.move_filtered_mod(8);
+                AppCommand::None
+            }
+            KeyCode::Home => {
+                self.move_filtered_mod(isize::MIN / 2);
+                AppCommand::None
+            }
+            KeyCode::End => {
+                self.move_filtered_mod(isize::MAX / 2);
+                AppCommand::None
+            }
+            KeyCode::Char('f') => {
+                self.mods_filtering = true;
+                AppCommand::None
+            }
+            KeyCode::Char('E') => {
+                self.confirm_set_all_mods(true);
+                AppCommand::None
+            }
+            KeyCode::Char('D') => {
+                self.confirm_set_all_mods(false);
                 AppCommand::None
             }
             KeyCode::Char(' ') => {
@@ -3745,7 +4537,12 @@ impl App {
         jobs::start_import_shader(self.tx.clone(), id, self.game_dir.clone(), version, source);
     }
 
-    fn begin_install_resourcepack(&mut self, slug: String, title: String) {
+    fn begin_install_resourcepack(
+        &mut self,
+        slug: String,
+        title: String,
+        version_id: Option<String>,
+    ) {
         let lang = self.lang();
         if self.job.as_ref().is_some_and(JobView::is_running) {
             self.toast(
@@ -3781,10 +4578,17 @@ impl App {
             version,
             slug,
             title,
+            version_id,
         );
     }
 
-    fn begin_install_shader(&mut self, slug: String, title: String, support: ShaderSupport) {
+    fn begin_install_shader(
+        &mut self,
+        slug: String,
+        title: String,
+        version_id: Option<String>,
+        support: ShaderSupport,
+    ) {
         let lang = self.lang();
         if self.job.as_ref().is_some_and(JobView::is_running) {
             self.toast(
@@ -3820,6 +4624,88 @@ impl App {
             version,
             slug,
             title,
+            version_id,
+        );
+    }
+
+    fn begin_install_datapack(&mut self, slug: String, title: String, version_id: Option<String>) {
+        let lang = self.lang();
+        if self.job.as_ref().is_some_and(JobView::is_running) {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("Wait for the current task to finish", "请等待当前任务完成"),
+            );
+            return;
+        }
+        let Some(version) = self.settings.active_version.clone() else {
+            return;
+        };
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        self.pending_activate = None;
+        self.pending_loader = None;
+        self.pending_update_apply = false;
+        self.pending_shader_loader = None;
+        self.show_job_panel = true;
+        self.job = Some(JobView::new(
+            id,
+            if lang == Lang::Chinese {
+                format!("安装数据包 {title}")
+            } else {
+                format!("Install data pack {title}")
+            },
+        ));
+        progress::reset_cancel();
+        progress::set_job(id);
+        jobs::start_install_datapack(
+            self.tx.clone(),
+            id,
+            self.game_dir.clone(),
+            version,
+            slug,
+            title,
+            version_id,
+        );
+    }
+
+    fn begin_install_modpack_remote(
+        &mut self,
+        slug: String,
+        title: String,
+        version_id: Option<String>,
+    ) {
+        let lang = self.lang();
+        if self.job.as_ref().is_some_and(JobView::is_running) {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("Wait for the current task to finish", "请等待当前任务完成"),
+            );
+            return;
+        }
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        self.pending_activate = None;
+        self.pending_loader = None;
+        self.pending_update_apply = false;
+        self.pending_shader_loader = None;
+        self.show_job_panel = true;
+        self.job = Some(JobView::new(
+            id,
+            if lang == Lang::Chinese {
+                format!("安装整合包 {title}")
+            } else {
+                format!("Install modpack {title}")
+            },
+        ));
+        progress::reset_cancel();
+        progress::set_job(id);
+        jobs::start_install_modpack_remote(
+            self.tx.clone(),
+            id,
+            self.game_dir.clone(),
+            slug,
+            title,
+            version_id,
         );
     }
 
@@ -3929,6 +4815,8 @@ impl App {
                         action: ConfirmAction::InstallMod {
                             slug: mod_slug.to_string(),
                             title: mod_title.to_string(),
+                            version_id: None,
+                            loader_override: None,
                         },
                         danger: false,
                     });
@@ -4112,6 +5000,44 @@ impl App {
             KeyCode::Down => {
                 self.tools_cursor = (self.tools_cursor + 1).min(TOOLS_COUNT - 1);
             }
+            KeyCode::Left | KeyCode::Char('[') => {
+                if self.tools_cursor == 8 && !self.server_pings.is_empty() {
+                    self.server_sel = self.server_sel.saturating_sub(1);
+                } else if self.tools_cursor == 9 {
+                    self.game_log_scroll = self.game_log_scroll.saturating_sub(10);
+                }
+            }
+            KeyCode::Right | KeyCode::Char(']') => {
+                if self.tools_cursor == 8 && !self.server_pings.is_empty() {
+                    self.server_sel = (self.server_sel + 1).min(self.server_pings.len() - 1);
+                } else if self.tools_cursor == 9 {
+                    let max_scroll = self
+                        .game_log
+                        .as_ref()
+                        .map(|s| s.lines.len().saturating_sub(1))
+                        .unwrap_or(0);
+                    self.game_log_scroll = (self.game_log_scroll + 10).min(max_scroll);
+                }
+            }
+            KeyCode::PageUp => {
+                if self.tools_cursor == 9 {
+                    self.game_log_scroll = self.game_log_scroll.saturating_sub(15);
+                } else {
+                    self.tools_cursor = self.tools_cursor.saturating_sub(4);
+                }
+            }
+            KeyCode::PageDown => {
+                if self.tools_cursor == 9 {
+                    let max_scroll = self
+                        .game_log
+                        .as_ref()
+                        .map(|s| s.lines.len().saturating_sub(1))
+                        .unwrap_or(0);
+                    self.game_log_scroll = (self.game_log_scroll + 15).min(max_scroll);
+                } else {
+                    self.tools_cursor = (self.tools_cursor + 4).min(TOOLS_COUNT - 1);
+                }
+            }
             KeyCode::Enter | KeyCode::Char(' ') => self.run_selected_tool(),
             KeyCode::Char('d') => {
                 self.tools_cursor = 0;
@@ -4125,8 +5051,12 @@ impl App {
                 self.apply_speedtest_recommended();
             }
             KeyCode::Char('r') => {
-                self.tools_cursor = 2;
-                self.confirm_repair(false);
+                if self.tools_cursor == 9 {
+                    self.begin_game_log();
+                } else {
+                    self.tools_cursor = 2;
+                    self.confirm_repair(false);
+                }
             }
             KeyCode::Char('R') => {
                 self.tools_cursor = 3;
@@ -4142,6 +5072,36 @@ impl App {
             KeyCode::Char('c') => {
                 self.tools_cursor = 5;
                 self.run_crash_diagnose();
+            }
+            KeyCode::Char('S') => {
+                self.tools_cursor = 8;
+                self.begin_server_pings();
+            }
+            KeyCode::Char('P') => {
+                self.tools_cursor = 8;
+                self.open_ping_server_input();
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                self.tools_cursor = 8;
+                self.open_add_server_input();
+            }
+            KeyCode::Char('x') | KeyCode::Delete if self.tools_cursor == 8 => {
+                self.remove_selected_server_bookmark();
+            }
+            KeyCode::Char('s') if self.tools_cursor == 8 => {
+                self.set_selected_server_as_autojoin();
+            }
+            KeyCode::Char('L') => {
+                self.tools_cursor = 9;
+                self.begin_game_log();
+            }
+            KeyCode::Char('e') if self.tools_cursor == 9 => {
+                self.game_log_errors_only = !self.game_log_errors_only;
+                self.begin_game_log();
+            }
+            KeyCode::Char('u') => {
+                self.tools_cursor = 10;
+                self.begin_disk_stats();
             }
             _ => {}
         }
@@ -4168,6 +5128,9 @@ impl App {
             5 => self.run_crash_diagnose(),
             6 => self.confirm_install_java(21),
             7 => self.confirm_install_java(17),
+            8 => self.begin_server_pings(),
+            9 => self.begin_game_log(),
+            10 => self.begin_disk_stats(),
             _ => {}
         }
     }
@@ -4180,6 +5143,8 @@ impl App {
             "search-mods" => self.open_discover(DiscoverKind::Mods),
             "search-packs" => self.open_discover(DiscoverKind::ResourcePacks),
             "search-shaders" => self.open_discover(DiscoverKind::Shaders),
+            "search-datapacks" => self.open_discover(DiscoverKind::DataPacks),
+            "search-modpacks" => self.open_discover(DiscoverKind::Modpacks),
             "check-updates" => {
                 self.screen = Screen::Mods;
                 self.begin_update_check();
@@ -4217,6 +5182,25 @@ impl App {
                 self.tools_cursor = 5;
                 self.run_crash_diagnose();
             }
+            "tool-servers" => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 8;
+                self.begin_server_pings();
+            }
+            "tool-game-logs" => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 9;
+                self.begin_game_log();
+            }
+            "tool-disk-stats" => {
+                self.screen = Screen::Tools;
+                self.tools_cursor = 10;
+                self.begin_disk_stats();
+            }
+            "game-options" => self.open_game_options_picker(),
+            "mods-enable-all" => self.confirm_set_all_mods(true),
+            "mods-disable-all" => self.confirm_set_all_mods(false),
+            "export-logs" => self.export_activity_log(),
             "install-java-21" => self.confirm_install_java(21),
             "install-java-17" => self.confirm_install_java(17),
             "auto-ram" => self.apply_auto_ram(),
@@ -4247,10 +5231,11 @@ impl App {
 
     fn handle_logs_key(&mut self, key: KeyEvent) -> AppCommand {
         let page = 12;
+        let visible_len = self.filtered_log_indices().len();
         match key.code {
             KeyCode::Up => {
                 self.log_follow = false;
-                self.log_offset = (self.log_offset + 1).min(self.logs.len().saturating_sub(1));
+                self.log_offset = (self.log_offset + 1).min(visible_len.saturating_sub(1));
                 AppCommand::None
             }
             KeyCode::Down => {
@@ -4262,7 +5247,7 @@ impl App {
             }
             KeyCode::PageUp => {
                 self.log_follow = false;
-                self.log_offset = (self.log_offset + page).min(self.logs.len().saturating_sub(1));
+                self.log_offset = (self.log_offset + page).min(visible_len.saturating_sub(1));
                 AppCommand::None
             }
             KeyCode::PageDown => {
@@ -4272,12 +5257,12 @@ impl App {
                 }
                 AppCommand::None
             }
-            KeyCode::Char('g') => {
+            KeyCode::Home | KeyCode::Char('g') => {
                 self.log_follow = false;
-                self.log_offset = self.logs.len().saturating_sub(1);
+                self.log_offset = visible_len.saturating_sub(1);
                 AppCommand::None
             }
-            KeyCode::Char('G') => {
+            KeyCode::End | KeyCode::Char('G') => {
                 self.log_follow = true;
                 self.log_offset = 0;
                 AppCommand::None
@@ -4287,6 +5272,27 @@ impl App {
                 if self.log_follow {
                     self.log_offset = 0;
                 }
+                AppCommand::None
+            }
+            KeyCode::Char('/') => {
+                self.log_filtering = true;
+                AppCommand::None
+            }
+            KeyCode::Char('e') => {
+                self.log_min_level = (self.log_min_level + 1) % 3;
+                self.log_offset = 0;
+                self.log_follow = true;
+                let lang = self.lang();
+                let label = match self.log_min_level {
+                    1 => lang.pick("Filter: Warnings & Errors", "筛选：警告与错误"),
+                    2 => lang.pick("Filter: Errors only", "筛选：仅错误"),
+                    _ => lang.pick("Filter: All levels", "筛选：全部级别"),
+                };
+                self.toast(LogLevel::Info, label);
+                AppCommand::None
+            }
+            KeyCode::Char('w') => {
+                self.export_activity_log();
                 AppCommand::None
             }
             KeyCode::Char('c') => {
@@ -4309,6 +5315,9 @@ impl App {
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) -> AppCommand {
+        if self.search.detail.open {
+            return self.handle_search_detail_key(key);
+        }
         if key.code == KeyCode::Esc {
             self.search.open = false;
             return AppCommand::None;
@@ -4354,15 +5363,17 @@ impl App {
                         self.search.list_state.select(Some(self.search.selected));
                     }
                 }
-                KeyCode::Enter => self.confirm_search_install(),
+                KeyCode::Enter | KeyCode::Right => self.open_selected_search_detail(),
+                KeyCode::Char('I') => self.confirm_search_install(),
+                KeyCode::Char('t') => self.switch_discover_kind(self.search.kind.next()),
+                KeyCode::Char('T') => self.switch_discover_kind(self.search.kind.previous()),
                 KeyCode::Char('o') => {
                     if let Some(hit) = self.search.results.get(self.search.selected) {
-                        let path = match self.search.kind {
-                            DiscoverKind::Mods => "mod",
-                            DiscoverKind::ResourcePacks => "resourcepack",
-                            DiscoverKind::Shaders => "shader",
-                        };
-                        open_url(&format!("https://modrinth.com/{path}/{}", hit.slug));
+                        open_url(&format!(
+                            "https://modrinth.com/{}/{}",
+                            self.search.kind.modrinth_path(),
+                            hit.slug
+                        ));
                     }
                 }
                 KeyCode::Char('[') => self.page_search(-1),
@@ -4373,6 +5384,79 @@ impl App {
                 KeyCode::Char('i') | KeyCode::Char('/') => self.search.focus = SearchFocus::Input,
                 _ => {}
             },
+        }
+        AppCommand::None
+    }
+
+    fn handle_search_detail_key(&mut self, key: KeyEvent) -> AppCommand {
+        match key.code {
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left => self.close_or_pop_detail(),
+            KeyCode::Up => self.search.detail.move_selection(-1),
+            KeyCode::Down => self.search.detail.move_selection(1),
+            KeyCode::PageUp => self.search.detail.move_selection(-8),
+            KeyCode::PageDown => self.search.detail.move_selection(8),
+            KeyCode::Home => self.search.detail.move_selection(isize::MIN / 2),
+            KeyCode::End => self.search.detail.move_selection(isize::MAX / 2),
+            KeyCode::Char('m') => self.search.detail.cycle_mc_filter(),
+            KeyCode::Char('l') => self.search.detail.cycle_loader_filter(),
+            KeyCode::Char('c') => self.search.detail.cycle_channel(),
+            KeyCode::Char('s') => self.search.detail.cycle_sort(),
+            KeyCode::Char('a') => self.search.detail.toggle_compatible_only(),
+            KeyCode::Enter => self.confirm_detail_version_install(false),
+            KeyCode::Char('R') => self.confirm_detail_version_install(true),
+            KeyCode::Char('d') | KeyCode::Tab => {
+                let dep_count = self.search.detail.inspectable_deps().len();
+                if dep_count > 0 {
+                    self.search.detail.dep_cursor = (self.search.detail.dep_cursor + 1) % dep_count;
+                }
+            }
+            KeyCode::Char('g') => {
+                let target = {
+                    let deps = self.search.detail.inspectable_deps();
+                    deps.get(self.search.detail.dep_cursor)
+                        .or_else(|| deps.first())
+                        .map(|d| {
+                            (
+                                d.slug
+                                    .clone()
+                                    .or_else(|| d.project_id.clone())
+                                    .unwrap_or_default(),
+                                d.title.clone(),
+                            )
+                        })
+                        .filter(|(s, _)| !s.is_empty())
+                };
+                if let Some((slug, title)) = target {
+                    self.drill_into_dependency(slug, title);
+                } else {
+                    self.toast(
+                        LogLevel::Info,
+                        self.lang().pick(
+                            "Selected version has no inspectable Modrinth dependencies",
+                            "所选版本没有可跳转查看的 Modrinth 依赖项",
+                        ),
+                    );
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(detail) = self.search.detail.detail.as_ref() {
+                    open_url(&detail.project_url);
+                } else if !self.search.detail.slug.is_empty() {
+                    open_url(&format!(
+                        "https://modrinth.com/{}/{}",
+                        self.search.kind.modrinth_path(),
+                        self.search.detail.slug
+                    ));
+                }
+            }
+            KeyCode::Char('r') => {
+                let slug = self.search.detail.slug.clone();
+                let title = self.search.detail.title.clone();
+                if !slug.is_empty() {
+                    self.open_project_detail(slug, title, false);
+                }
+            }
+            _ => {}
         }
         AppCommand::None
     }
@@ -4707,8 +5791,14 @@ impl App {
                 self.begin_loader_install(loader);
                 AppCommand::None
             }
-            ConfirmAction::InstallMod { slug, title } => {
-                self.begin_mod_install(slug, title);
+            ConfirmAction::InstallMod {
+                slug,
+                title,
+                version_id,
+                loader_override,
+            } => {
+                self.search.open = false;
+                self.begin_mod_install(slug, title, version_id, loader_override);
                 AppCommand::None
             }
             ConfirmAction::ResetSettings => {
@@ -4835,16 +5925,41 @@ impl App {
                 }
                 AppCommand::None
             }
-            ConfirmAction::InstallResourcePack { slug, title } => {
-                self.begin_install_resourcepack(slug, title);
+            ConfirmAction::InstallResourcePack {
+                slug,
+                title,
+                version_id,
+            } => {
+                self.search.open = false;
+                self.begin_install_resourcepack(slug, title, version_id);
                 AppCommand::None
             }
             ConfirmAction::InstallShader {
                 slug,
                 title,
+                version_id,
                 support,
             } => {
-                self.begin_install_shader(slug, title, support);
+                self.search.open = false;
+                self.begin_install_shader(slug, title, version_id, support);
+                AppCommand::None
+            }
+            ConfirmAction::InstallDataPack {
+                slug,
+                title,
+                version_id,
+            } => {
+                self.search.open = false;
+                self.begin_install_datapack(slug, title, version_id);
+                AppCommand::None
+            }
+            ConfirmAction::InstallModpack {
+                slug,
+                title,
+                version_id,
+            } => {
+                self.search.open = false;
+                self.begin_install_modpack_remote(slug, title, version_id);
                 AppCommand::None
             }
             ConfirmAction::InstallOptimizations => {
@@ -4865,6 +5980,28 @@ impl App {
             }
             ConfirmAction::InstallJava(major) => {
                 self.begin_install_java(major);
+                AppCommand::None
+            }
+            ConfirmAction::SetAllMods(enable) => {
+                let lang = self.lang();
+                if let Some(version) = self.settings.active_version.clone() {
+                    let changed =
+                        ModManager::new(&self.game_dir).set_all_mods_enabled(&version, enable);
+                    self.refresh_mods();
+                    self.refresh_local();
+                    let message = if lang == Lang::Chinese {
+                        format!(
+                            "已批量{} {changed} 个模组",
+                            if enable { "启用" } else { "禁用" }
+                        )
+                    } else {
+                        format!(
+                            "{} {changed} mod(s)",
+                            if enable { "Enabled" } else { "Disabled" }
+                        )
+                    };
+                    self.log_and_toast(LogLevel::Ok, message);
+                }
                 AppCommand::None
             }
             ConfirmAction::Dismiss => AppCommand::None,
@@ -5170,6 +6307,7 @@ impl App {
                 let server = if raw.is_empty() {
                     None
                 } else {
+                    crate::launcher::parse_server(raw).map_err(|e| e.to_string())?;
                     Some(raw.to_string())
                 };
                 let manager = InstanceManager::new(&self.game_dir);
@@ -5213,6 +6351,76 @@ impl App {
                 self.log_and_toast(
                     LogLevel::Ok,
                     lang.pick("Instance notes saved", "实例备注已保存"),
+                );
+                Ok(())
+            }
+            InputAction::PingServer => {
+                let raw = value.trim();
+                crate::launcher::parse_server(raw).map_err(|e| e.to_string())?;
+                self.server_ping_loading = true;
+                self.screen = Screen::Tools;
+                self.tools_cursor = 8;
+                let lang = self.lang();
+                self.add_log(
+                    LogLevel::Info,
+                    if lang == Lang::Chinese {
+                        format!("正在检测服务器 {raw}…")
+                    } else {
+                        format!("Pinging server {raw}…")
+                    },
+                );
+                jobs::start_single_ping(self.tx.clone(), raw.to_string());
+                Ok(())
+            }
+            InputAction::AddServerBookmark => {
+                let lang = self.lang();
+                let raw = value.trim();
+                let (name, address) = if let Some((left, right)) = raw.split_once('=') {
+                    (Some(left.trim()), right.trim())
+                } else {
+                    (None, raw)
+                };
+                let saved = crate::servers::add_bookmark(&self.game_dir, address, name)
+                    .map_err(|e| e.to_string())?;
+                self.log_and_toast(
+                    LogLevel::Ok,
+                    if lang == Lang::Chinese {
+                        format!("已保存服务器书签：{} ({})", saved.name, saved.address)
+                    } else {
+                        format!("Saved server bookmark: {} ({})", saved.name, saved.address)
+                    },
+                );
+                self.begin_server_pings();
+                Ok(())
+            }
+            InputAction::GameOptionValue => {
+                let lang = self.lang();
+                let id = self
+                    .option_target_version
+                    .clone()
+                    .or_else(|| self.settings.active_version.clone())
+                    .ok_or_else(|| lang.pick("No instance selected", "未选择实例").to_string())?;
+                let key = self
+                    .option_target_key
+                    .clone()
+                    .ok_or_else(|| lang.pick("No option selected", "未选择选项").to_string())?;
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(lang
+                        .pick("Option value cannot be empty", "选项值不能为空")
+                        .to_string());
+                }
+                let manager = crate::content::ContentManager::new(&self.game_dir);
+                manager
+                    .set_game_options(&id, &[(key.clone(), trimmed.to_string())])
+                    .map_err(|e| e.to_string())?;
+                self.log_and_toast(
+                    LogLevel::Ok,
+                    if lang == Lang::Chinese {
+                        format!("已更新 {id} options.txt：{key}={trimmed}")
+                    } else {
+                        format!("Updated {id} options.txt: {key}={trimmed}")
+                    },
                 );
                 Ok(())
             }
@@ -5445,6 +6653,88 @@ impl App {
                     _ => {}
                 }
             }
+            PickerKind::GameOptions => {
+                let lang = self.lang();
+                let Some(target) = self
+                    .option_target_version
+                    .clone()
+                    .or_else(|| self.selected_version().map(|v| v.id.clone()))
+                    .or_else(|| self.settings.active_version.clone())
+                else {
+                    return AppCommand::None;
+                };
+                let manager = crate::content::ContentManager::new(&self.game_dir);
+                if let Some(preset) = id.strip_prefix("preset:") {
+                    match manager.apply_options_preset(&target, preset) {
+                        Ok(applied) => {
+                            self.log_and_toast(
+                                LogLevel::Ok,
+                                if lang == Lang::Chinese {
+                                    format!(
+                                        "已对 {target} 应用预设「{preset}」（写入 {} 项）",
+                                        applied.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "Applied '{preset}' preset to {target} ({} keys updated)",
+                                        applied.len()
+                                    )
+                                },
+                            );
+                        }
+                        Err(error) => self.log_and_toast(LogLevel::Error, error.to_string()),
+                    }
+                } else if let Some(key) = id.strip_prefix("toggle:") {
+                    let current = manager
+                        .read_game_options(&target)
+                        .ok()
+                        .and_then(|map| map.get(key).cloned())
+                        .unwrap_or_else(|| "false".into());
+                    let next = if current.eq_ignore_ascii_case("true") {
+                        "false"
+                    } else {
+                        "true"
+                    };
+                    match manager.set_game_options(&target, &[(key.to_string(), next.to_string())])
+                    {
+                        Ok(_) => {
+                            self.log_and_toast(
+                                LogLevel::Ok,
+                                if lang == Lang::Chinese {
+                                    format!("{target} options.txt：{key}={next}")
+                                } else {
+                                    format!("{target} options.txt: {key}={next}")
+                                },
+                            );
+                        }
+                        Err(error) => self.log_and_toast(LogLevel::Error, error.to_string()),
+                    }
+                } else if let Some(key) = id.strip_prefix("edit:") {
+                    let current = manager
+                        .read_game_options(&target)
+                        .ok()
+                        .and_then(|map| map.get(key).cloned())
+                        .unwrap_or_default();
+                    self.option_target_version = Some(target.clone());
+                    self.option_target_key = Some(key.to_string());
+                    self.modal = Some(Modal::Input {
+                        title: if lang == Lang::Chinese {
+                            format!("修改 options.txt · {key} ({target})")
+                        } else {
+                            format!("Edit options.txt · {key} ({target})")
+                        },
+                        hint: lang
+                            .pick(
+                                "Enter new value for options.txt · esc cancel",
+                                "输入 options.txt 的新值 · esc 取消",
+                            )
+                            .into(),
+                        input: TextInput::new(current).with_max_chars(128),
+                        action: InputAction::GameOptionValue,
+                        error: None,
+                    });
+                }
+            }
         }
         AppCommand::None
     }
@@ -5667,7 +6957,11 @@ impl App {
         }
         self.settings_autosave_blocked = false;
         self.save_settings_silent();
+        self.mod_updates.clear();
+        self.game_log = None;
+        self.game_log_scroll = 0;
         self.refresh_mods();
+        self.refresh_content();
         let lang = self.lang();
         let message = if lang == Lang::Chinese {
             format!("活跃版本：{version}")
@@ -5817,7 +7111,13 @@ impl App {
         }
     }
 
-    fn begin_mod_install(&mut self, slug: String, title: String) {
+    fn begin_mod_install(
+        &mut self,
+        slug: String,
+        title: String,
+        version_id: Option<String>,
+        loader_override: Option<String>,
+    ) {
         if self.job.as_ref().is_some_and(JobView::is_running) {
             self.toast(
                 LogLevel::Warn,
@@ -5836,7 +7136,8 @@ impl App {
             );
             return;
         };
-        if self.active_loader().is_none() {
+        let effective_loader = loader_override.or_else(|| self.active_loader_id());
+        if self.active_loader().is_none() && effective_loader.is_none() {
             self.toast(
                 LogLevel::Warn,
                 self.lang().pick(
@@ -5871,8 +7172,8 @@ impl App {
                 settings: self.settings.clone(),
                 slug,
                 mc_version: version,
-                loader: self.active_loader_id(),
-                mod_version: None,
+                loader: effective_loader,
+                mod_version: version_id,
             },
         );
     }
@@ -6575,6 +7876,385 @@ impl App {
         }
     }
 
+    pub fn open_game_options_picker(&mut self) {
+        let lang = self.lang();
+        let Some(version) = self
+            .selected_version()
+            .or_else(|| self.current_version())
+            .map(|row| row.id.clone())
+        else {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("No instance selected", "未选择实例"),
+            );
+            return;
+        };
+        self.option_target_version = Some(version.clone());
+        let opts = crate::content::ContentManager::new(&self.game_dir)
+            .read_game_options(&version)
+            .unwrap_or_default();
+        let val =
+            |k: &str, default: &str| opts.get(k).cloned().unwrap_or_else(|| default.to_string());
+        let items = vec![
+            PickerItem {
+                id: "preset:performance".into(),
+                label: lang
+                    .pick("Preset: Performance (high FPS)", "预设：性能优先（高帧率）")
+                    .into(),
+                meta: "renderDistance=8 · simulationDistance=6 · graphicsMode=0 · maxFps=260"
+                    .into(),
+                tag: "preset".into(),
+                installed: false,
+            },
+            PickerItem {
+                id: "preset:balanced".into(),
+                label: lang
+                    .pick("Preset: Balanced (default)", "预设：均衡默认")
+                    .into(),
+                meta: "renderDistance=12 · simulationDistance=10 · graphicsMode=1 · maxFps=120"
+                    .into(),
+                tag: "preset".into(),
+                installed: false,
+            },
+            PickerItem {
+                id: "preset:quality".into(),
+                label: lang
+                    .pick("Preset: Quality (visuals)", "预设：画质优先")
+                    .into(),
+                meta: "renderDistance=20 · simulationDistance=12 · graphicsMode=2 · particles=0"
+                    .into(),
+                tag: "preset".into(),
+                installed: false,
+            },
+            PickerItem {
+                id: "edit:renderDistance".into(),
+                label: lang
+                    .pick("Render distance (chunks)", "视距 (renderDistance)")
+                    .into(),
+                meta: val("renderDistance", "12"),
+                tag: "edit".into(),
+                installed: opts.contains_key("renderDistance"),
+            },
+            PickerItem {
+                id: "edit:simulationDistance".into(),
+                label: lang
+                    .pick("Simulation distance", "模拟距离 (simulationDistance)")
+                    .into(),
+                meta: val("simulationDistance", "12"),
+                tag: "edit".into(),
+                installed: opts.contains_key("simulationDistance"),
+            },
+            PickerItem {
+                id: "edit:maxFps".into(),
+                label: lang
+                    .pick("Max framerate (maxFps)", "最大帧率 (maxFps)")
+                    .into(),
+                meta: val("maxFps", "120"),
+                tag: "edit".into(),
+                installed: opts.contains_key("maxFps"),
+            },
+            PickerItem {
+                id: "edit:lang".into(),
+                label: lang
+                    .pick("In-game language (lang)", "游戏语言 (lang)")
+                    .into(),
+                meta: val("lang", "en_us"),
+                tag: "edit".into(),
+                installed: opts.contains_key("lang"),
+            },
+            PickerItem {
+                id: "edit:gamma".into(),
+                label: lang.pick("Brightness (gamma)", "亮度 (gamma)").into(),
+                meta: val("gamma", "1.0"),
+                tag: "edit".into(),
+                installed: opts.contains_key("gamma"),
+            },
+            PickerItem {
+                id: "toggle:fullscreen".into(),
+                label: lang
+                    .pick("Toggle fullscreen", "切换全屏 (fullscreen)")
+                    .into(),
+                meta: val("fullscreen", "false"),
+                tag: "toggle".into(),
+                installed: opts.get("fullscreen").is_some_and(|v| v == "true"),
+            },
+            PickerItem {
+                id: "toggle:enableVsync".into(),
+                label: lang
+                    .pick("Toggle VSync", "切换垂直同步 (enableVsync)")
+                    .into(),
+                meta: val("enableVsync", "true"),
+                tag: "toggle".into(),
+                installed: opts.get("enableVsync").is_some_and(|v| v == "true"),
+            },
+            PickerItem {
+                id: "toggle:ao".into(),
+                label: lang
+                    .pick("Toggle smooth lighting (ao)", "切换平滑光照 (ao)")
+                    .into(),
+                meta: val("ao", "true"),
+                tag: "toggle".into(),
+                installed: opts.get("ao").is_some_and(|v| v == "true"),
+            },
+        ];
+        self.modal = Some(Modal::Picker(PickerState::new(
+            if lang == Lang::Chinese {
+                format!("游戏选项 (options.txt) · {version}")
+            } else {
+                format!("Game Options (options.txt) · {version}")
+            },
+            lang.pick(
+                "enter apply/edit · type to filter · esc close",
+                "回车应用/编辑 · 输入过滤 · esc 关闭",
+            ),
+            PickerKind::GameOptions,
+            items,
+        )));
+    }
+
+    pub fn begin_server_pings(&mut self) {
+        if self.server_ping_loading {
+            return;
+        }
+        self.server_ping_loading = true;
+        self.add_log(
+            LogLevel::Info,
+            self.lang().pick(
+                "Pinging saved Minecraft servers…",
+                "正在并发检测已保存服务器…",
+            ),
+        );
+        jobs::start_server_pings(
+            self.tx.clone(),
+            self.game_dir.clone(),
+            self.settings.active_version.clone(),
+        );
+    }
+
+    pub fn open_ping_server_input(&mut self) {
+        let lang = self.lang();
+        self.modal = Some(Modal::Input {
+            title: lang
+                .pick("Ping Minecraft Server (SLP)", "检测 Minecraft 服务器 (SLP)")
+                .into(),
+            hint: lang
+                .pick(
+                    "Address as host or host:port (e.g. mc.hypixel.net)",
+                    "输入服务器地址 host 或 host:port（例如 mc.hypixel.net）",
+                )
+                .into(),
+            input: TextInput::new("").with_max_chars(128),
+            action: InputAction::PingServer,
+            error: None,
+        });
+    }
+
+    pub fn open_add_server_input(&mut self) {
+        let lang = self.lang();
+        self.modal = Some(Modal::Input {
+            title: lang.pick("Add Server Bookmark", "添加服务器书签").into(),
+            hint: lang
+                .pick(
+                    "Format: Name=host:port  or just  host:port",
+                    "格式：名称=host:port 或直接输入 host:port",
+                )
+                .into(),
+            input: TextInput::new("").with_max_chars(160),
+            action: InputAction::AddServerBookmark,
+            error: None,
+        });
+    }
+
+    pub fn remove_selected_server_bookmark(&mut self) {
+        let lang = self.lang();
+        let Some(entry) = self.server_pings.get(self.server_sel).cloned() else {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("No server selected", "未选择服务器"),
+            );
+            return;
+        };
+        match crate::servers::remove_bookmark(&self.game_dir, &entry.address) {
+            Ok(Some(_)) => {
+                self.server_pings.remove(self.server_sel);
+                self.server_sel = self
+                    .server_sel
+                    .min(self.server_pings.len().saturating_sub(1));
+                self.log_and_toast(
+                    LogLevel::Ok,
+                    if lang == Lang::Chinese {
+                        format!("已删除服务器书签：{}", entry.address)
+                    } else {
+                        format!("Removed server bookmark: {}", entry.address)
+                    },
+                );
+            }
+            Ok(None) => {
+                self.toast(
+                    LogLevel::Warn,
+                    lang.pick(
+                        "Only launcher bookmarks can be removed here (instance/servers.dat entries are read-only)",
+                        "仅启动器书签可在此移除（实例配置/servers.dat 条目为只读）",
+                    ),
+                );
+            }
+            Err(error) => self.log_and_toast(LogLevel::Error, error.to_string()),
+        }
+    }
+
+    pub fn set_selected_server_as_autojoin(&mut self) {
+        let lang = self.lang();
+        let Some(entry) = self.server_pings.get(self.server_sel).cloned() else {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("No server selected", "未选择服务器"),
+            );
+            return;
+        };
+        let Some(version) = self.settings.active_version.clone() else {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("No active version selected", "未选择活跃版本"),
+            );
+            return;
+        };
+        let manager = InstanceManager::new(&self.game_dir);
+        let mut marker = manager.read_config(&version);
+        marker.server = Some(entry.address.clone());
+        match manager.write_config(&version, &marker) {
+            Ok(()) => {
+                self.refresh_local();
+                self.log_and_toast(
+                    LogLevel::Ok,
+                    if lang == Lang::Chinese {
+                        format!("实例 {version} 自动进服已设为 {}", entry.address)
+                    } else {
+                        format!("Auto-join for {version} set to {}", entry.address)
+                    },
+                );
+            }
+            Err(error) => self.log_and_toast(LogLevel::Error, error.to_string()),
+        }
+    }
+
+    pub fn begin_game_log(&mut self) {
+        let Some(version) = self.settings.active_version.clone() else {
+            self.toast(
+                LogLevel::Warn,
+                self.lang()
+                    .pick("No active version selected", "未选择活跃版本"),
+            );
+            return;
+        };
+        self.begin_game_log_for(version);
+    }
+
+    pub fn begin_game_log_for(&mut self, version: String) {
+        if self.game_log_loading {
+            return;
+        }
+        self.game_log_loading = true;
+        jobs::start_load_game_log(
+            self.tx.clone(),
+            self.game_dir.clone(),
+            version,
+            self.game_log_errors_only,
+            false,
+        );
+    }
+
+    pub fn begin_disk_stats(&mut self) {
+        if self.disk_stats_loading {
+            return;
+        }
+        self.disk_stats_loading = true;
+        self.add_log(
+            LogLevel::Info,
+            self.lang()
+                .pick("Scanning workspace disk usage…", "正在统计工作区磁盘占用…"),
+        );
+        jobs::start_disk_stats(self.tx.clone(), self.game_dir.clone());
+    }
+
+    pub fn confirm_set_all_mods(&mut self, enable: bool) {
+        let lang = self.lang();
+        if self.mods.is_empty() {
+            self.toast(
+                LogLevel::Info,
+                lang.pick(
+                    "No mods installed in the active instance",
+                    "当前实例没有已安装模组",
+                ),
+            );
+            return;
+        }
+        let target_count = self.mods.iter().filter(|m| m.enabled != enable).count();
+        if target_count == 0 {
+            self.toast(
+                LogLevel::Info,
+                if enable {
+                    lang.pick("All mods are already enabled", "所有模组已处于启用状态")
+                } else {
+                    lang.pick("All mods are already disabled", "所有模组已处于禁用状态")
+                },
+            );
+            return;
+        }
+        self.modal = Some(Modal::Confirm {
+            title: if enable {
+                lang.pick("Enable all mods", "批量启用全部模组").into()
+            } else {
+                lang.pick("Disable all mods", "批量禁用全部模组").into()
+            },
+            lines: vec![if lang == Lang::Chinese {
+                format!(
+                    "将{}当前实例中的 {target_count} 个模组？",
+                    if enable { "启用" } else { "禁用" }
+                )
+            } else {
+                format!(
+                    "{} {target_count} mod(s) in the active instance?",
+                    if enable { "Enable" } else { "Disable" }
+                )
+            }],
+            action: ConfirmAction::SetAllMods(enable),
+            danger: !enable,
+        });
+    }
+
+    pub fn export_activity_log(&mut self) {
+        let lang = self.lang();
+        let path = self.game_dir.join("launcher_activity.log");
+        let mut out = String::new();
+        for entry in &self.logs {
+            let secs = entry.at.as_secs();
+            let tag = match entry.level {
+                LogLevel::Ok => "OK",
+                LogLevel::Warn => "WARN",
+                LogLevel::Error => "ERR",
+                LogLevel::Debug => "DBG",
+                LogLevel::Info => "INFO",
+            };
+            out.push_str(&format!(
+                "[{:02}:{:02}] [{tag}] {}\n",
+                secs / 60,
+                secs % 60,
+                entry.text
+            ));
+        }
+        match crate::util::atomic_write(&path, out.as_bytes()) {
+            Ok(()) => self.log_and_toast(
+                LogLevel::Ok,
+                if lang == Lang::Chinese {
+                    format!("活动日志已导出到 {}", path.display())
+                } else {
+                    format!("Exported activity log to {}", path.display())
+                },
+            ),
+            Err(error) => self.log_and_toast(LogLevel::Error, error.to_string()),
+        }
+    }
+
     /// Check every installed jar against Modrinth in the background.
     pub fn begin_update_check(&mut self) {
         let lang = self.lang();
@@ -6899,9 +8579,9 @@ impl App {
         self.open_discover(DiscoverKind::Mods);
     }
 
-    /// Open the discover overlay in browse mode for mods, packs or shaders.
+    /// Open the discover overlay in browse mode for mods, packs, shaders, data packs or modpacks.
     pub fn open_discover(&mut self, kind: DiscoverKind) {
-        if self.settings.active_version.is_none() {
+        if kind != DiscoverKind::Modpacks && self.settings.active_version.is_none() {
             self.toast(
                 LogLevel::Warn,
                 self.lang().pick(
@@ -6920,8 +8600,11 @@ impl App {
         self.request_discover();
     }
 
-    fn request_discover(&mut self) {
-        let Some(version) = self.settings.active_version.clone() else {
+    pub fn switch_discover_kind(&mut self, kind: DiscoverKind) {
+        if self.search.kind == kind && !self.search.detail.open {
+            return;
+        }
+        if kind != DiscoverKind::Modpacks && self.settings.active_version.is_none() {
             self.toast(
                 LogLevel::Warn,
                 self.lang().pick(
@@ -6930,7 +8613,97 @@ impl App {
                 ),
             );
             return;
+        }
+        self.search.detail = ProjectDetailState::default();
+        self.search.kind = kind;
+        self.search.page = 0;
+        self.search.category = None;
+        self.search.results.clear();
+        self.search.selected = 0;
+        self.search.list_state = ListState::default();
+        self.request_discover();
+    }
+
+    pub fn open_selected_search_detail(&mut self) {
+        let Some(hit) = self.search.results.get(self.search.selected).cloned() else {
+            self.toast(
+                LogLevel::Warn,
+                self.lang()
+                    .pick("No search result selected", "未选择搜索结果"),
+            );
+            return;
         };
+        self.open_project_detail(hit.slug, hit.title, false);
+    }
+
+    pub fn drill_into_dependency(&mut self, slug: String, title: String) {
+        if slug.is_empty() {
+            return;
+        }
+        if self.search.detail.open && !self.search.detail.slug.is_empty() {
+            let cur_slug = self.search.detail.slug.clone();
+            let cur_title = self.search.detail.title.clone();
+            if cur_slug != slug {
+                self.search.detail.history.push((cur_slug, cur_title));
+            }
+        }
+        self.open_project_detail(slug, title, true);
+    }
+
+    pub fn close_or_pop_detail(&mut self) {
+        if let Some((prev_slug, prev_title)) = self.search.detail.history.pop() {
+            self.open_project_detail(prev_slug, prev_title, true);
+        } else {
+            self.search.detail = ProjectDetailState::default();
+            self.search.focus = SearchFocus::Results;
+        }
+    }
+
+    pub fn open_project_detail(&mut self, slug: String, title: String, keep_history: bool) {
+        let history = if keep_history {
+            std::mem::take(&mut self.search.detail.history)
+        } else {
+            Vec::new()
+        };
+        let request = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        self.search.open = true;
+        self.search.detail = ProjectDetailState {
+            open: true,
+            slug: slug.clone(),
+            title: if title.is_empty() {
+                slug.clone()
+            } else {
+                title
+            },
+            loading: true,
+            error: None,
+            request,
+            history,
+            ..ProjectDetailState::default()
+        };
+        jobs::start_project_detail(
+            self.tx.clone(),
+            request,
+            self.game_dir.clone(),
+            slug,
+            self.settings.active_version.clone(),
+            self.active_loader_id(),
+        );
+    }
+
+    fn request_discover(&mut self) {
+        let version = self.settings.active_version.clone();
+        if self.search.kind != DiscoverKind::Modpacks && version.is_none() {
+            self.toast(
+                LogLevel::Warn,
+                self.lang().pick(
+                    "Select an installed version first",
+                    "请先选择一个已安装版本",
+                ),
+            );
+            return;
+        }
         self.search.request = self.next_request_id;
         self.next_request_id += 1;
         self.search.loading = true;
@@ -6946,7 +8719,7 @@ impl App {
             self.search.request,
             self.search.kind,
             query,
-            Some(version),
+            version,
             self.active_loader_id(),
             self.search.page,
             self.search.sort.clone(),
@@ -6995,6 +8768,278 @@ impl App {
         };
         self.search.page = 0;
         self.request_discover();
+    }
+
+    pub fn confirm_detail_version_install(&mut self, use_recommended: bool) {
+        let lang = self.lang();
+        let zh = lang == Lang::Chinese;
+        let Some(detail) = self.search.detail.detail.clone() else {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick("Project detail is still loading", "项目详情仍在加载"),
+            );
+            return;
+        };
+        let ver = if use_recommended {
+            match detail.recommended_version() {
+                Some(v) => v.clone(),
+                None => {
+                    self.toast(
+                        LogLevel::Warn,
+                        lang.pick(
+                            "No smart-recommended version matches the active instance; pick one manually",
+                            "当前实例没有智能推荐版本，请从列表中手动选择",
+                        ),
+                    );
+                    return;
+                }
+            }
+        } else {
+            match self.search.detail.selected_version() {
+                Some(v) => v.clone(),
+                None => {
+                    self.toast(
+                        LogLevel::Warn,
+                        lang.pick("No version selected", "未选择任何版本"),
+                    );
+                    return;
+                }
+            }
+        };
+        let kind = detail.kind().unwrap_or(self.search.kind);
+        if kind != DiscoverKind::Modpacks && self.settings.active_version.is_none() {
+            self.toast(
+                LogLevel::Warn,
+                lang.pick(
+                    "Select an installed version first",
+                    "请先选择一个已安装版本",
+                ),
+            );
+            return;
+        }
+        let target_mc = self
+            .settings
+            .active_version
+            .clone()
+            .unwrap_or_else(|| "?".into());
+        let mc_preview = if ver.game_versions.is_empty() {
+            "-".to_string()
+        } else if ver.game_versions.len() > 5 {
+            format!(
+                "{} (+{})",
+                ver.game_versions[..5].join(", "),
+                ver.game_versions.len() - 5
+            )
+        } else {
+            ver.game_versions.join(", ")
+        };
+        let loaders_preview = if ver.loaders.is_empty() {
+            "-".to_string()
+        } else {
+            ver.loaders.join(", ")
+        };
+        let size_text = theme::format_bytes(ver.file_size);
+        let mut lines = vec![
+            if zh {
+                format!(
+                    "{} {} ({}) · {}",
+                    if ver.recommended { "★ " } else { "" },
+                    ver.version_number,
+                    ver.version_type,
+                    size_text
+                )
+            } else {
+                format!(
+                    "{}{} ({}) · {}",
+                    if ver.recommended { "★ " } else { "" },
+                    ver.version_number,
+                    ver.version_type,
+                    size_text
+                )
+            },
+            if zh {
+                format!("适配 MC：{mc_preview} · 加载器：{loaders_preview}")
+            } else {
+                format!("MC: {mc_preview} · Loaders: {loaders_preview}")
+            },
+        ];
+        let mut danger = false;
+        if !ver.is_compatible_for_target() {
+            danger = true;
+            lines.push(
+                lang.pick(
+                    "Warning: selected version may not match the active instance MC/loader!",
+                    "警告：所选版本与当前实例的 MC 版本或加载器可能不兼容！",
+                )
+                .into(),
+            );
+        }
+        let missing_req: Vec<&str> = ver
+            .required_deps()
+            .filter(|d| !d.installed)
+            .map(|d| d.title.as_str())
+            .collect();
+        if !missing_req.is_empty() {
+            lines.push(if zh {
+                format!(
+                    "缺少必需依赖：{}{}",
+                    missing_req.join(", "),
+                    if kind == DiscoverKind::Mods {
+                        "（将自动安装）"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                format!(
+                    "Missing required deps: {}{}",
+                    missing_req.join(", "),
+                    if kind == DiscoverKind::Mods {
+                        " (auto-installed)"
+                    } else {
+                        ""
+                    }
+                )
+            });
+        }
+        let conflicts = ver.incompatible_installed();
+        if !conflicts.is_empty() {
+            danger = true;
+            let names: Vec<&str> = conflicts.iter().map(|d| d.title.as_str()).collect();
+            lines.push(if zh {
+                format!("冲突警告：与已安装项目不兼容 — {}", names.join(", "))
+            } else {
+                format!("Conflict warning: incompatible with {}", names.join(", "))
+            });
+        }
+
+        let (title, action) = match kind {
+            DiscoverKind::Mods => {
+                lines.push(if zh {
+                    format!("目标实例：Minecraft {target_mc}")
+                } else {
+                    format!("Target instance: Minecraft {target_mc}")
+                });
+                let loader_override = if self.active_loader_id().is_some() {
+                    None
+                } else {
+                    ver.loaders.first().cloned()
+                };
+                (
+                    if zh {
+                        format!("安装模组 {} {}", detail.title, ver.version_number)
+                    } else {
+                        format!("Install mod {} {}", detail.title, ver.version_number)
+                    },
+                    ConfirmAction::InstallMod {
+                        slug: detail.slug,
+                        title: detail.title,
+                        version_id: Some(ver.id),
+                        loader_override,
+                    },
+                )
+            }
+            DiscoverKind::ResourcePacks => {
+                lines.push(
+                    lang.pick(
+                        "Saved to resourcepacks/ and enabled automatically.",
+                        "将保存到 resourcepacks/ 并自动启用。",
+                    )
+                    .into(),
+                );
+                (
+                    if zh {
+                        format!("安装资源包 {} {}", detail.title, ver.version_number)
+                    } else {
+                        format!(
+                            "Install resource pack {} {}",
+                            detail.title, ver.version_number
+                        )
+                    },
+                    ConfirmAction::InstallResourcePack {
+                        slug: detail.slug,
+                        title: detail.title,
+                        version_id: Some(ver.id),
+                    },
+                )
+            }
+            DiscoverKind::Shaders => {
+                let support = ShaderSupport::from_labels(
+                    ver.loaders
+                        .iter()
+                        .chain(detail.supported_loaders.iter())
+                        .map(String::as_str),
+                );
+                lines.push(
+                    lang.pick(
+                        "Saved to shaderpacks/ and enabled for the next launch.",
+                        "将保存到 shaderpacks/ 并在下次启动时启用。",
+                    )
+                    .into(),
+                );
+                (
+                    if zh {
+                        format!("安装光影包 {} {}", detail.title, ver.version_number)
+                    } else {
+                        format!("Install shader {} {}", detail.title, ver.version_number)
+                    },
+                    ConfirmAction::InstallShader {
+                        slug: detail.slug,
+                        title: detail.title,
+                        version_id: Some(ver.id),
+                        support,
+                    },
+                )
+            }
+            DiscoverKind::DataPacks => {
+                lines.push(
+                    lang.pick(
+                        "Saved to datapacks/ inside the active instance.",
+                        "将保存到当前实例的 datapacks/ 目录。",
+                    )
+                    .into(),
+                );
+                (
+                    if zh {
+                        format!("安装数据包 {} {}", detail.title, ver.version_number)
+                    } else {
+                        format!("Install data pack {} {}", detail.title, ver.version_number)
+                    },
+                    ConfirmAction::InstallDataPack {
+                        slug: detail.slug,
+                        title: detail.title,
+                        version_id: Some(ver.id),
+                    },
+                )
+            }
+            DiscoverKind::Modpacks => {
+                lines.push(
+                    lang.pick(
+                        "Downloads the .mrpack and imports it as a new isolated instance.",
+                        "将下载 .mrpack 并自动导入为独立实例。",
+                    )
+                    .into(),
+                );
+                (
+                    if zh {
+                        format!("安装整合包 {} {}", detail.title, ver.version_number)
+                    } else {
+                        format!("Install modpack {} {}", detail.title, ver.version_number)
+                    },
+                    ConfirmAction::InstallModpack {
+                        slug: detail.slug,
+                        title: detail.title,
+                        version_id: Some(ver.id),
+                    },
+                )
+            }
+        };
+        self.modal = Some(Modal::Confirm {
+            title,
+            lines,
+            action,
+            danger,
+        });
     }
 
     fn confirm_search_install(&mut self) {
@@ -7076,6 +9121,8 @@ impl App {
                     action: ConfirmAction::InstallMod {
                         slug: hit.slug,
                         title: hit.title,
+                        version_id: None,
+                        loader_override: None,
                     },
                     danger: false,
                 });
@@ -7102,6 +9149,7 @@ impl App {
                     action: ConfirmAction::InstallResourcePack {
                         slug: hit.slug,
                         title: hit.title,
+                        version_id: None,
                     },
                     danger: false,
                 });
@@ -7180,7 +9228,62 @@ impl App {
                     action: ConfirmAction::InstallShader {
                         slug: hit.slug,
                         title: hit.title,
+                        version_id: None,
                         support,
+                    },
+                    danger: false,
+                });
+            }
+            DiscoverKind::DataPacks => {
+                self.modal = Some(Modal::Confirm {
+                    title: if lang == Lang::Chinese {
+                        format!("安装数据包 {}", hit.title)
+                    } else {
+                        format!("Install data pack {}", hit.title)
+                    },
+                    lines: vec![
+                        if lang == Lang::Chinese {
+                            format!("为 Minecraft {version} 下载数据包 {}？", hit.title)
+                        } else {
+                            format!("Download data pack {} for Minecraft {version}?", hit.title)
+                        },
+                        lang.pick(
+                            "Saved to datapacks/ inside the active instance.",
+                            "将保存到当前实例的 datapacks/ 目录。",
+                        )
+                        .into(),
+                    ],
+                    action: ConfirmAction::InstallDataPack {
+                        slug: hit.slug,
+                        title: hit.title,
+                        version_id: None,
+                    },
+                    danger: false,
+                });
+            }
+            DiscoverKind::Modpacks => {
+                self.modal = Some(Modal::Confirm {
+                    title: if lang == Lang::Chinese {
+                        format!("安装整合包 {}", hit.title)
+                    } else {
+                        format!("Install modpack {}", hit.title)
+                    },
+                    lines: vec![
+                        if lang == Lang::Chinese {
+                            format!("下载并导入整合包 {}？", hit.title)
+                        } else {
+                            format!("Download and import modpack {}?", hit.title)
+                        },
+                        lang.pick(
+                            "Imports the .mrpack into a new isolated instance.",
+                            "会将 .mrpack 导入为新的独立实例。",
+                        )
+                        .into(),
+                    ],
+                    action: ConfirmAction::InstallModpack {
+                        slug: hit.slug,
+                        title: hit.title,
+                        version_id: None,
                     },
                     danger: false,
                 });
@@ -7410,6 +9513,120 @@ impl App {
                     }
                 }
             }
+            BackendEvent::ServerPings { entries, ad_hoc } => {
+                self.server_ping_loading = false;
+                let lang = self.lang();
+                if ad_hoc {
+                    if let Some(entry) = entries.into_iter().next() {
+                        let (level, summary) = if let Some(status) = &entry.status {
+                            (
+                                LogLevel::Ok,
+                                format!(
+                                    "{} · {}ms · {}/{}",
+                                    entry.address,
+                                    status.latency_ms,
+                                    status.players_online,
+                                    status.players_max
+                                ),
+                            )
+                        } else {
+                            (
+                                LogLevel::Warn,
+                                format!(
+                                    "{} · {}",
+                                    entry.address,
+                                    entry.error.as_deref().unwrap_or("offline")
+                                ),
+                            )
+                        };
+                        if let Some(pos) = self
+                            .server_pings
+                            .iter()
+                            .position(|s| s.address.eq_ignore_ascii_case(&entry.address))
+                        {
+                            self.server_pings[pos] = entry;
+                            self.server_sel = pos;
+                        } else {
+                            self.server_pings.insert(0, entry);
+                            self.server_sel = 0;
+                        }
+                        self.log_and_toast(level, summary);
+                    }
+                } else {
+                    let online = entries.iter().filter(|e| e.status.is_some()).count();
+                    let total = entries.len();
+                    self.server_pings = entries;
+                    self.server_sel = self
+                        .server_sel
+                        .min(self.server_pings.len().saturating_sub(1));
+                    self.log_and_toast(
+                        if total == 0 {
+                            LogLevel::Info
+                        } else if online > 0 {
+                            LogLevel::Ok
+                        } else {
+                            LogLevel::Warn
+                        },
+                        if total == 0 {
+                            lang.pick(
+                                "No saved servers yet · press + to add a bookmark or P to ping any host",
+                                "暂无保存的服务器 · 按 + 添加书签或按 P 临时测速",
+                            )
+                            .to_string()
+                        } else if lang == Lang::Chinese {
+                            format!("服务器测速完成：{online}/{total} 在线")
+                        } else {
+                            format!("Server ping complete: {online}/{total} online")
+                        },
+                    );
+                }
+            }
+            BackendEvent::DiskStats { stats } => {
+                self.disk_stats_loading = false;
+                let total = theme::format_bytes(stats.total_bytes);
+                let count = stats.instances.len();
+                self.disk_stats = Some(stats);
+                let lang = self.lang();
+                self.log_and_toast(
+                    LogLevel::Ok,
+                    if lang == Lang::Chinese {
+                        format!("磁盘统计完成：总计 {total}（{count} 个实例）")
+                    } else {
+                        format!("Disk scan complete: {total} total across {count} instance(s)")
+                    },
+                );
+            }
+            BackendEvent::GameLog { instance, snapshot } => {
+                self.game_log_loading = false;
+                let lang = self.lang();
+                match snapshot {
+                    Some(snap) => {
+                        let shown = snap.lines.len();
+                        self.game_log_scroll = shown.saturating_sub(12);
+                        self.game_log = Some(snap);
+                        self.add_log(
+                            LogLevel::Info,
+                            if lang == Lang::Chinese {
+                                format!("已载入 {instance} 游戏日志（{shown} 行）")
+                            } else {
+                                format!("Loaded game log for {instance} ({shown} lines)")
+                            },
+                        );
+                    }
+                    None => {
+                        self.game_log = None;
+                        self.game_log_scroll = 0;
+                        self.toast(
+                            LogLevel::Info,
+                            if lang == Lang::Chinese {
+                                format!("实例 {instance} 暂无日志文件")
+                            } else {
+                                format!("No game log found for {instance}")
+                            },
+                        );
+                    }
+                }
+            }
             BackendEvent::Finished { id, result } => self.finish_job(id, result),
             BackendEvent::Search {
                 request,
@@ -7469,6 +9686,51 @@ impl App {
                         self.search.error = Some(error.clone());
                         let prefix = self.lang().pick("Search failed", "搜索失败");
                         self.add_log(LogLevel::Error, format!("{prefix}: {error}"));
+                        self.toast(LogLevel::Error, error);
+                    }
+                }
+            }
+            BackendEvent::ProjectDetail {
+                request,
+                slug,
+                result,
+            } => {
+                if request != self.search.detail.request {
+                    return;
+                }
+                self.search.detail.loading = false;
+                let lang = self.lang();
+                match result {
+                    Ok(boxed_detail) => {
+                        let detail = *boxed_detail;
+                        let has_compat = detail
+                            .versions
+                            .iter()
+                            .any(crate::discover::VersionDetail::is_compatible_for_target);
+                        let version_count = detail.versions.len();
+                        let title = detail.title.clone();
+                        self.search.detail.title = title.clone();
+                        self.search.detail.slug = detail.slug.clone();
+                        self.search.detail.error = None;
+                        self.search.detail.compatible_only = has_compat;
+                        self.search.detail.mc_filter = None;
+                        self.search.detail.loader_filter = None;
+                        self.search.detail.detail = Some(detail);
+                        self.search.detail.select_recommended_if_visible();
+                        self.add_log(
+                            LogLevel::Info,
+                            if lang == Lang::Chinese {
+                                format!("已载入项目详情：{title}（{version_count} 个版本）")
+                            } else {
+                                format!("Loaded project detail: {title} ({version_count} versions)")
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        let error = theme::one_line(&error, 400);
+                        self.search.detail.error = Some(error.clone());
+                        let prefix = lang.pick("Project detail failed", "项目详情加载失败");
+                        self.add_log(LogLevel::Error, format!("{prefix} ({slug}): {error}"));
                         self.toast(LogLevel::Error, error);
                     }
                 }
@@ -7716,6 +9978,8 @@ impl App {
                     format!("Invalid Java path: {e}")
                 }
             })?;
+        } else {
+            self.launcher.clear_java();
         }
         // Account metadata may have been edited natively by the TUI. Reload
         // from disk so logout/login/default changes are not lost or bypassed.
@@ -8695,5 +10959,411 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn switching_active_version_clears_stale_updates_and_refreshes_content() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in ["1.20.1", "1.21.4"] {
+            let vdir = dir.path().join("versions").join(id);
+            std::fs::create_dir_all(vdir.join("mods")).unwrap();
+            std::fs::create_dir_all(vdir.join("resourcepacks")).unwrap();
+            std::fs::write(
+                vdir.join(format!("{id}.json")),
+                format!(
+                    r#"{{"id":"{id}","type":"release","mainClass":"Main","libraries":[],"downloads":{{"client":{{"url":"https://example.org/x"}}}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        // Put a resource pack only in 1.20.1 so switching detects content refresh.
+        let rp = dir.path().join("versions/1.20.1/resourcepacks/only-1201");
+        std::fs::create_dir_all(&rp).unwrap();
+        std::fs::write(
+            rp.join("pack.mcmeta"),
+            br#"{"pack":{"pack_format":15,"description":"1.20.1 pack"}}"#,
+        )
+        .unwrap();
+
+        let (tx, _rx) = jobs::channel();
+        let mut app = App::new(
+            launcher(dir.path()),
+            tx,
+            Bootstrap {
+                no_splash: true,
+                version: Some("1.21.4".into()),
+                ..Bootstrap::default()
+            },
+        );
+        assert!(app.resourcepacks.is_empty());
+        app.mod_updates.push(crate::update::ModUpdate {
+            file: dir.path().join("versions/1.21.4/mods/a.jar"),
+            filename: "a.jar".into(),
+            enabled: true,
+            project: "A".into(),
+            current: "1.0".into(),
+            latest: "2.0".into(),
+            download_url: "https://example.invalid/a.jar".into(),
+            download_name: "a-2.jar".into(),
+            download_sha1: None,
+        });
+
+        app.set_active_version("1.20.1".into());
+        assert!(
+            app.mod_updates.is_empty(),
+            "stale mod_updates must be cleared"
+        );
+        assert_eq!(app.resourcepacks.len(), 1);
+        assert_eq!(app.resourcepacks[0].file, "only-1201");
+    }
+
+    #[test]
+    fn instance_server_validation_and_game_options_picker_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let vdir = dir.path().join("versions/1.21.4");
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(
+            vdir.join("1.21.4.json"),
+            br#"{"id":"1.21.4","type":"release","mainClass":"Main","libraries":[],"downloads":{"client":{"url":"https://example.org/x"}}}"#,
+        )
+        .unwrap();
+        let (tx, _rx) = jobs::channel();
+        let mut app = App::new(
+            launcher(dir.path()),
+            tx,
+            Bootstrap {
+                no_splash: true,
+                ..Bootstrap::default()
+            },
+        );
+        app.config_target = Some("1.21.4".into());
+        assert!(app
+            .apply_input(InputAction::InstanceServer, "bad server name")
+            .is_err());
+        assert!(app
+            .apply_input(InputAction::InstanceServer, "play.example.org:99999")
+            .is_err());
+        app.apply_input(InputAction::InstanceServer, "play.example.org:25565")
+            .unwrap();
+        assert_eq!(
+            app.versions[0].server.as_deref(),
+            Some("play.example.org:25565")
+        );
+
+        // Game options picker applies presets and toggles cleanly.
+        app.open_game_options_picker();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Picker(ref p)) if p.kind == PickerKind::GameOptions
+        ));
+        app.modal = None;
+        app.apply_pick(PickerKind::GameOptions, "preset:performance");
+        app.apply_pick(PickerKind::GameOptions, "toggle:fullscreen");
+        let opts = crate::content::ContentManager::new(dir.path())
+            .read_game_options("1.21.4")
+            .unwrap();
+        assert_eq!(opts.get("renderDistance").map(String::as_str), Some("8"));
+        assert_eq!(opts.get("fullscreen").map(String::as_str), Some("true"));
+    }
+
+    #[test]
+    fn inline_filters_bulk_mods_and_log_export_work() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = tempfile::tempdir().unwrap();
+        let vdir = dir.path().join("versions/1.21.4");
+        std::fs::create_dir_all(vdir.join("mods")).unwrap();
+        std::fs::write(
+            vdir.join("1.21.4.json"),
+            br#"{"id":"1.21.4","type":"release","mainClass":"Main","libraries":[],"downloads":{"client":{"url":"https://example.org/x"}}}"#,
+        )
+        .unwrap();
+        // Write a real Fabric mod JAR with metadata and a second plain JAR.
+        {
+            use std::io::Write;
+            let file = std::fs::File::create(vdir.join("mods/sodium-0.6.jar")).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("fabric.mod.json", zip::write::FileOptions::default())
+                .unwrap();
+            zip.write_all(
+                br#"{"id":"sodium","name":"Sodium","version":"0.6.0","authors":["jellysquid3"],"description":"Fast renderer"}"#,
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        std::fs::write(vdir.join("mods/lithium.jar.disabled"), b"dummy").unwrap();
+
+        let (tx, _rx) = jobs::channel();
+        let mut app = App::new(
+            launcher(dir.path()),
+            tx,
+            Bootstrap {
+                no_splash: true,
+                ..Bootstrap::default()
+            },
+        );
+        assert_eq!(app.mods.len(), 2);
+        let sodium = app
+            .mods
+            .iter()
+            .find(|m| m.file == "sodium-0.6.jar")
+            .unwrap();
+        assert_eq!(
+            sodium.meta.as_ref().and_then(|m| m.name.as_deref()),
+            Some("Sodium")
+        );
+        assert_eq!(
+            sodium.meta.as_ref().and_then(|m| m.loader.as_deref()),
+            Some("Fabric")
+        );
+
+        // Inline filter by author matches only Sodium.
+        app.screen = Screen::Mods;
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert!(app.mods_filtering);
+        for ch in "jellysquid".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.filtered_mod_indices().len(), 1);
+        assert_eq!(app.selected_mod().unwrap().file, "sodium-0.6.jar");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.mods_filtering);
+        assert_eq!(app.filtered_mod_indices().len(), 2);
+
+        // Bulk enable all mods enables lithium.jar.disabled.
+        app.apply_confirm(ConfirmAction::SetAllMods(true));
+        assert!(app.mods.iter().all(|m| m.enabled));
+
+        // Logs level filtering & file export.
+        app.add_log(LogLevel::Warn, "low memory warning");
+        app.add_log(LogLevel::Error, "fatal mixin crash");
+        app.screen = Screen::Logs;
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert_eq!(app.log_min_level, 1);
+        assert!(app
+            .filtered_log_indices()
+            .iter()
+            .all(|&i| matches!(app.logs[i].level, LogLevel::Warn | LogLevel::Error)));
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert_eq!(app.log_min_level, 2);
+        assert_eq!(app.filtered_log_indices().len(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        let exported = std::fs::read_to_string(dir.path().join("launcher_activity.log")).unwrap();
+        assert!(exported.contains("[ERR] fatal mixin crash"), "{exported}");
+    }
+
+    #[test]
+    fn resource_detail_page_filters_drilldown_and_exact_version_install() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vdir = dir.path().join("versions/1.21.4");
+        std::fs::create_dir_all(vdir.join("mods")).unwrap();
+        std::fs::write(
+            vdir.join("1.21.4.json"),
+            br#"{"id":"1.21.4","type":"release","mainClass":"Main","libraries":[],"downloads":{"client":{"url":"https://example.org/x"}}}"#,
+        )
+        .unwrap();
+
+        let (tx, _rx) = jobs::channel();
+        let mut app = App::new(
+            launcher(dir.path()),
+            tx,
+            Bootstrap {
+                no_splash: true,
+                ..Bootstrap::default()
+            },
+        );
+        app.settings.active_version = Some("1.21.4".into());
+        app.settings.active_loader = Some("fabric".into());
+
+        // Open Discover and switch resource kind tabs (Mods -> ResourcePacks -> Shaders -> DataPacks -> Modpacks).
+        app.open_discover(DiscoverKind::Mods);
+        assert!(app.search.open);
+        assert_eq!(app.search.kind, DiscoverKind::Mods);
+        app.switch_discover_kind(DiscoverKind::DataPacks);
+        assert_eq!(app.search.kind, DiscoverKind::DataPacks);
+        app.switch_discover_kind(DiscoverKind::Modpacks);
+        assert_eq!(app.search.kind, DiscoverKind::Modpacks);
+        app.switch_discover_kind(DiscoverKind::Mods);
+
+        // Populate search results and press Enter to enter the Project Detail Page.
+        app.search.focus = SearchFocus::Results;
+        app.search.results = vec![SearchHit {
+            slug: "sodium".into(),
+            title: "Sodium".into(),
+            author: "jellysquid3".into(),
+            description: "Modern rendering engine".into(),
+            downloads: 12_000_000,
+            categories: "optimization".into(),
+            loaders: vec!["fabric".into(), "neoforge".into()],
+            installed: false,
+            installed_version: None,
+        }];
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.search.detail.open);
+        assert_eq!(app.search.detail.slug, "sodium");
+        let req_id = app.search.detail.request;
+
+        // Build a realistic ProjectDetail with multiple versions & dependencies.
+        let project = serde_json::json!({
+            "id": "AANobbMI",
+            "slug": "sodium",
+            "project_type": "mod",
+            "title": "Sodium",
+            "description": "Fast rendering engine",
+            "downloads": 12_000_000,
+            "followers": 95_000,
+            "license": { "id": "LGPL-3.0" },
+            "client_side": "required",
+            "server_side": "unsupported"
+        });
+        let versions = vec![
+            serde_json::json!({
+                "id": "v-beta",
+                "name": "Sodium 0.6.1-beta.1",
+                "version_number": "0.6.1-beta.1+mc1.21.4",
+                "version_type": "beta",
+                "date_published": "2025-03-01T10:00:00Z",
+                "downloads": 5000,
+                "game_versions": ["1.21.4"],
+                "loaders": ["fabric"],
+                "files": [{ "filename": "sodium-beta.jar", "size": 900_000, "primary": true }],
+                "dependencies": [{ "project_id": "P7dR8mSH", "dependency_type": "required" }]
+            }),
+            serde_json::json!({
+                "id": "v-rec",
+                "name": "Sodium 0.6.0",
+                "version_number": "0.6.0+mc1.21.4",
+                "version_type": "release",
+                "date_published": "2025-02-20T10:00:00Z",
+                "downloads": 250_000,
+                "game_versions": ["1.21.4"],
+                "loaders": ["fabric"],
+                "files": [{ "filename": "sodium-0.6.0.jar", "size": 1_048_576, "primary": true }],
+                "dependencies": [
+                    { "project_id": "P7dR8mSH", "dependency_type": "required" },
+                    { "project_id": "mOgUt4GM", "dependency_type": "optional" }
+                ],
+                "changelog": "- Faster chunk rebuilds\n- Fixed shadow artifacts"
+            }),
+            serde_json::json!({
+                "id": "v-neoforge",
+                "name": "Sodium NeoForge",
+                "version_number": "0.6.0-neoforge",
+                "version_type": "release",
+                "date_published": "2025-02-21T10:00:00Z",
+                "downloads": 80_000,
+                "game_versions": ["1.21.4"],
+                "loaders": ["neoforge"],
+                "files": [{ "filename": "sodium-nf.jar", "size": 1_100_000, "primary": true }],
+                "dependencies": []
+            }),
+            serde_json::json!({
+                "id": "v-old",
+                "name": "Sodium 0.5.8",
+                "version_number": "0.5.8+mc1.20.4",
+                "version_type": "release",
+                "date_published": "2024-06-01T10:00:00Z",
+                "downloads": 900_000,
+                "game_versions": ["1.20.4"],
+                "loaders": ["fabric"],
+                "files": [{ "filename": "sodium-0.5.8.jar", "size": 850_000, "primary": true }],
+                "dependencies": []
+            }),
+        ];
+        let mut dep_meta = HashMap::new();
+        dep_meta.insert(
+            "P7dR8mSH".into(),
+            serde_json::json!({ "id": "P7dR8mSH", "slug": "fabric-api", "title": "Fabric API" }),
+        );
+        dep_meta.insert(
+            "mOgUt4GM".into(),
+            serde_json::json!({ "id": "mOgUt4GM", "slug": "modmenu", "title": "Mod Menu" }),
+        );
+        let installed = HashMap::new();
+        let detail = crate::discover::build_project_detail(
+            &project,
+            &versions,
+            &dep_meta,
+            &installed,
+            Some("1.21.4"),
+            Some("fabric"),
+            crate::content::ShaderLoaderStatus::default(),
+        );
+
+        app.handle_backend(BackendEvent::ProjectDetail {
+            request: req_id,
+            slug: "sodium".into(),
+            result: Ok(Box::new(detail)),
+        });
+
+        // Compatible-only defaults on and focuses the ★ recommended stable release.
+        assert!(app.search.detail.compatible_only);
+        assert_eq!(app.search.detail.filtered_indices().len(), 2);
+        assert_eq!(app.search.detail.selected_version().unwrap().id, "v-rec");
+
+        // Channel filter (`c`) switches to Release-only -> hides beta.
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.search.detail.filtered_indices().len(), 1);
+        assert_eq!(app.search.detail.selected_version().unwrap().id, "v-rec");
+        // Cycle back to All channels (Release -> BetaAndUp -> All).
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+
+        // Toggle `a` (show all versions) -> exposes NeoForge and 1.20.4 builds too.
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(!app.search.detail.compatible_only);
+        assert_eq!(app.search.detail.filtered_indices().len(), 4);
+
+        // Move selection to second row (beta) and press Enter -> Confirm modal holds exact version_id.
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let chosen_id = app.search.detail.selected_version().unwrap().id.clone();
+        assert_eq!(chosen_id, "v-beta");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match app.modal.take() {
+            Some(Modal::Confirm {
+                action:
+                    ConfirmAction::InstallMod {
+                        slug, version_id, ..
+                    },
+                ..
+            }) => {
+                assert_eq!(slug, "sodium");
+                assert_eq!(version_id.as_deref(), Some("v-beta"));
+            }
+            _ => panic!("expected InstallMod confirm with v-beta"),
+        }
+
+        // Pressing `R` always targets the ★ smart-recommended version (`v-rec`).
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT));
+        match app.modal.take() {
+            Some(Modal::Confirm {
+                action: ConfirmAction::InstallMod { version_id, .. },
+                ..
+            }) => {
+                assert_eq!(version_id.as_deref(), Some("v-rec"));
+            }
+            _ => panic!("expected InstallMod confirm with v-rec"),
+        }
+
+        // Select v-rec again, cycle dependency focus (`d`) to Mod Menu, drill down (`g`), then pop (`Esc`).
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.search.detail.selected_version().unwrap().id, "v-rec");
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(app.search.detail.dep_cursor, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(app.search.detail.slug, "modmenu");
+        assert_eq!(app.search.detail.history.len(), 1);
+        assert_eq!(app.search.detail.history[0].0, "sodium");
+
+        // First Esc pops back to sodium; second Esc exits detail back to search results.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.search.detail.open);
+        assert_eq!(app.search.detail.slug, "sodium");
+        assert!(app.search.detail.history.is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.search.detail.open);
+        assert!(app.search.open);
     }
 }

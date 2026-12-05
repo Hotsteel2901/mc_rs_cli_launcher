@@ -230,20 +230,25 @@ impl MinecraftLauncher {
         Ok(())
     }
 
+    /// Clear any explicit Java override so subsequent launches auto-detect per version.
+    pub fn clear_java(&mut self) {
+        self.java_path = None;
+    }
+
     /// Get the Java executable, auto-detecting if necessary.
-    pub fn java(&mut self) -> AppResult<String> {
+    pub fn java(&self) -> AppResult<String> {
         if let Some(ref j) = self.java_path {
             return Ok(j.clone());
         }
-        let j = java::check_java(None).ok_or_else(|| {
+        java::check_java(None).ok_or_else(|| {
             AppError::Generic("Java not found. Install Java 17+ from https://adoptium.net/".into())
-        })?;
-        self.java_path = Some(j.clone());
-        Ok(j)
+        })
     }
 
     /// Select Java matching the version's required major version.
-    fn select_java(&mut self, version_data: &serde_json::Value) -> AppResult<String> {
+    /// Does not overwrite `self.java_path` on auto-detection so launching
+    /// instances with different Java requirements in one session stays isolated.
+    fn select_java(&self, version_data: &serde_json::Value) -> AppResult<String> {
         let jv = &version_data["javaVersion"];
         let required = jv["majorVersion"].as_u64();
         let component = jv["component"].as_str().unwrap_or("java-runtime-gamma");
@@ -273,7 +278,6 @@ impl MinecraftLauncher {
 
         // Try to find an exact match
         if let Some(j) = java::check_java(Some(required)) {
-            self.java_path = Some(j.clone());
             return Ok(j);
         }
 
@@ -291,7 +295,6 @@ impl MinecraftLauncher {
         .map(|p| p.to_string_lossy().to_string());
 
         if let Some(j) = cached {
-            self.java_path = Some(j.clone());
             return Ok(j);
         }
 
@@ -301,7 +304,6 @@ impl MinecraftLauncher {
             required
         );
         if let Some(j) = java::download_mojang_java(&self.game_dir, component, self.threads) {
-            self.java_path = Some(j.clone());
             return Ok(j);
         }
 

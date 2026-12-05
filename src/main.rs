@@ -26,6 +26,7 @@ mod neoforge;
 mod ping;
 mod progress;
 mod quilt;
+mod servers;
 mod tui;
 mod update;
 mod util;
@@ -266,6 +267,12 @@ fn build_cli() -> Command {
              hot-rs-launcher config -v 1.21.4 --ram 6G --gc zgc\n  \
              hot-rs-launcher speedtest                   # Benchmark Mojang vs BMCLAPI\n  \
              hot-rs-launcher ping mc.hypixel.net         # Ping a Minecraft server\n  \
+             hot-rs-launcher servers --ping              # List & ping saved servers concurrently\n  \
+             hot-rs-launcher add-server mc.example.com --name Survival\n  \
+             hot-rs-launcher logs -v 1.21.4 --errors     # Inspect game logs & errors\n  \
+             hot-rs-launcher options -v 1.21.4 renderDistance=16 maxFps=144\n  \
+             hot-rs-launcher options -v 1.21.4 --preset performance\n  \
+             hot-rs-launcher stats                       # Disk usage & playtime breakdown\n  \
              hot-rs-launcher import ./pack.zip ./mod.jar # Auto-detect & import dropped assets\n  \
              hot-rs-launcher wizard                      # Interactive CLI quick-setup\n  \
              hot-rs-launcher tui                         # Full-screen terminal UI",
@@ -409,6 +416,28 @@ fn build_cli() -> Command {
             arg!(--enable "Enable a downloaded resource pack or shader pack")
                 .action(ArgAction::SetTrue),
         )
+        .arg(
+            arg!(--lines <N> "Number of log lines to display (logs)")
+                .value_parser(value_parser!(u32).range(1..=5000))
+                .default_value("80"),
+        )
+        .arg(arg!(--follow "Follow latest.log live as new lines are written (logs)").action(ArgAction::SetTrue))
+        .arg(arg!(--errors "Show only warnings and errors (logs)").action(ArgAction::SetTrue))
+        .arg(arg!(--crash "Inspect newest crash report instead of latest.log (logs)").action(ArgAction::SetTrue))
+        .arg(arg!(--filter <TEXT> "Case-insensitive text filter (logs / options)"))
+        .arg(
+            arg!(--preset <PRESET> "Apply options.txt preset: performance, balanced, quality")
+                .value_parser(["performance", "balanced", "quality"]),
+        )
+        .arg(arg!(--ping "Concurrently probe all listed servers via SLP (servers)").action(ArgAction::SetTrue))
+        .arg(arg!(--detail "Inspect JAR metadata for installed mods (list-mods)").action(ArgAction::SetTrue))
+        .arg(arg!(--install "Install the smart-recommended or chosen version from detail/project").action(ArgAction::SetTrue))
+        .arg(arg!(-I --interactive "Interactively pick a search result to inspect details & choose a version (TTY)").action(ArgAction::SetTrue))
+        .arg(
+            arg!(--channel <CHANNEL> "Release channel filter in detail: all, release, beta")
+                .value_parser(["all", "release", "beta"])
+                .default_value("all"),
+        )
         // Positional: action
         .arg(
             arg!([ACTION] "Action to perform")
@@ -427,10 +456,17 @@ fn build_cli() -> Command {
                     "list-mods",
                     "search",
                     "search-more",
+                    "detail",
+                    "project",
+                    "info",
                     "search-resourcepacks",
                     "search-shaders",
+                    "search-datapacks",
+                    "search-modpacks",
                     "download-resourcepack",
                     "download-shader",
+                    "download-datapack",
+                    "download-modpack",
                     "optimize-mods",
                     "install-fabric",
                     "install-quilt",
@@ -474,6 +510,13 @@ fn build_cli() -> Command {
                     "repair",
                     "speedtest",
                     "ping",
+                    "servers",
+                    "add-server",
+                    "remove-server",
+                    "logs",
+                    "options",
+                    "stats",
+                    "disk-usage",
                     "wizard",
                     "init",
                     "completions",
@@ -624,6 +667,20 @@ fn main() {
     let browse = matches.get_flag("browse");
     let enable_pack = matches.get_flag("enable");
     let deep = matches.get_flag("deep");
+    let log_lines = *matches.get_one::<u32>("lines").unwrap() as usize;
+    let follow_logs = matches.get_flag("follow");
+    let errors_only = matches.get_flag("errors");
+    let crash_log = matches.get_flag("crash");
+    let text_filter = matches.get_one::<String>("filter").cloned();
+    let options_preset = matches.get_one::<String>("preset").cloned();
+    let ping_servers_flag = matches.get_flag("ping");
+    let mod_detail_flag = matches.get_flag("detail");
+    let detail_install_flag = matches.get_flag("install");
+    let interactive_search_flag = matches.get_flag("interactive");
+    let detail_channel = matches
+        .get_one::<String>("channel")
+        .cloned()
+        .unwrap_or_else(|| "all".into());
 
     // Resolve source mode: manual > auto-detect
     let manual_mode = if official_flag && bmcl_flag {
@@ -688,7 +745,7 @@ fn main() {
         "list-versions" => cmd_list_versions(json_output),
         "list-loaders" => cmd_list_loaders(),
         "list-installed" => cmd_list_installed(&game_dir, &launcher, json_output),
-        "list-mods" => cmd_list_mods(&game_dir, mc_version, json_output),
+        "list-mods" => cmd_list_mods(&game_dir, mc_version, mod_detail_flag, json_output),
         "search" => cmd_search(
             &game_dir,
             query,
@@ -699,13 +756,19 @@ fn main() {
             sort.clone(),
             category.clone(),
             browse,
+            interactive_search_flag,
+            assume_yes,
+            no_deps,
+            enable_pack,
+            install_loader,
             json_output,
         ),
-        "search-resourcepacks" | "search-shaders" => {
-            let kind = if action == "search-shaders" {
-                crate::discover::DiscoverKind::Shaders
-            } else {
-                crate::discover::DiscoverKind::ResourcePacks
+        "search-resourcepacks" | "search-shaders" | "search-datapacks" | "search-modpacks" => {
+            let kind = match action.as_str() {
+                "search-shaders" => crate::discover::DiscoverKind::Shaders,
+                "search-datapacks" => crate::discover::DiscoverKind::DataPacks,
+                "search-modpacks" => crate::discover::DiscoverKind::Modpacks,
+                _ => crate::discover::DiscoverKind::ResourcePacks,
             };
             cmd_search_kind(
                 &game_dir,
@@ -713,11 +776,20 @@ fn main() {
                 query,
                 limit,
                 mc_version,
-                None,
+                if kind == crate::discover::DiscoverKind::Modpacks {
+                    loader.as_deref()
+                } else {
+                    None
+                },
                 page,
                 sort.clone(),
-                None,
-                false,
+                category.clone(),
+                browse,
+                interactive_search_flag,
+                assume_yes,
+                no_deps,
+                enable_pack,
+                install_loader,
                 json_output,
             );
         }
@@ -728,7 +800,13 @@ fn main() {
                     "Example: hot-rs-launcher download-resourcepack stay-true -v 1.21.4"
                 )
             });
-            cmd_download_resourcepack(&game_dir, mc_version.clone(), &slug, enable_pack);
+            cmd_download_resourcepack(
+                &game_dir,
+                mc_version.clone(),
+                &slug,
+                mod_version.as_deref(),
+                enable_pack,
+            );
         }
         "download-shader" => {
             let slug = query.clone().unwrap_or_else(|| {
@@ -741,8 +819,34 @@ fn main() {
                 &game_dir,
                 mc_version.clone(),
                 &slug,
+                mod_version.as_deref(),
                 enable_pack,
                 install_loader,
+            );
+        }
+        "download-datapack" => {
+            let slug = query.clone().unwrap_or_else(|| {
+                crate::die!(
+                    "Provide the Modrinth project slug.",
+                    "Example: hot-rs-launcher download-datapack terralith -v 1.21.4"
+                )
+            });
+            cmd_download_datapack(&game_dir, mc_version.clone(), &slug, mod_version.as_deref());
+        }
+        "download-modpack" => {
+            let slug = query.clone().unwrap_or_else(|| {
+                crate::die!(
+                    "Provide the Modrinth modpack slug.",
+                    "Example: hot-rs-launcher download-modpack fabulously-optimized"
+                )
+            });
+            cmd_download_modpack(
+                &game_dir,
+                &slug,
+                mod_version.as_deref(),
+                new_name.as_deref(),
+                install_loader,
+                java_path.as_deref(),
             );
         }
         "optimize-mods" => cmd_optimize_mods(
@@ -754,7 +858,24 @@ fn main() {
             assume_yes,
             json_output,
         ),
-        "search-more" => cmd_search_more(&game_dir, query),
+        "search-more" | "detail" | "project" | "info" => cmd_project_detail(
+            &game_dir,
+            query,
+            mc_version,
+            loader.as_deref(),
+            text_filter.as_deref(),
+            &detail_channel,
+            include_disabled,
+            limit as usize,
+            detail_install_flag || interactive_search_flag,
+            mod_version.as_deref(),
+            assume_yes,
+            no_deps,
+            enable_pack,
+            install_loader,
+            java_path.as_deref(),
+            json_output,
+        ),
         "install-fabric" => cmd_install_fabric(&game_dir, mc_version, loader_version.as_deref()),
         "install-quilt" => cmd_install_quilt(&game_dir, mc_version, loader_version.as_deref()),
         "install-forge" => cmd_install_forge(
@@ -783,8 +904,8 @@ fn main() {
                 DependencyMode::Ask
             },
         ),
-        "disable-mod" => cmd_disable_mod(&game_dir, query, mc_version),
-        "enable-mod" => cmd_enable_mod(&game_dir, query, mc_version),
+        "disable-mod" => cmd_disable_mod(&game_dir, query, mc_version, include_disabled),
+        "enable-mod" => cmd_enable_mod(&game_dir, query, mc_version, include_disabled),
         "uninstall-mod" => cmd_uninstall_mod(&game_dir, query, mc_version),
         "login" => cmd_login(&mut launcher, device_code),
         "offline" => cmd_offline(&mut launcher, query.as_deref().unwrap_or("Steve")),
@@ -1063,7 +1184,12 @@ fn main() {
             let mut eff_server = server.clone();
             let mut eff_loader = loader.clone();
 
-            if let Some(ref target_id) = mc_version {
+            let effective_target = mc_version.clone().or_else(|| {
+                ModManager::list_installed_versions(&game_dir)
+                    .last()
+                    .cloned()
+            });
+            if let Some(ref target_id) = effective_target {
                 if let Some(marker) = crate::instance::marker_for(&game_dir, target_id) {
                     if matches.value_source("ram") != Some(ValueSource::CommandLine) {
                         if let Some(m_ram) = marker.ram_mb {
@@ -1129,6 +1255,45 @@ fn main() {
         "repair" => cmd_repair(&mut launcher, &game_dir, json_output, deep, assume_yes),
         "speedtest" => cmd_speedtest(json_output),
         "ping" => cmd_ping(query.as_deref(), json_output),
+        "servers" => cmd_servers(
+            &game_dir,
+            mc_version.clone(),
+            ping_servers_flag,
+            json_output,
+        ),
+        "add-server" => cmd_add_server(
+            &game_dir,
+            query.as_deref(),
+            new_name.as_deref(),
+            json_output,
+        ),
+        "remove-server" => cmd_remove_server(&game_dir, query.as_deref(), json_output),
+        "logs" => cmd_logs(
+            &game_dir,
+            mc_version.clone(),
+            log_lines,
+            errors_only,
+            text_filter.as_deref(),
+            crash_log,
+            follow_logs,
+            json_output,
+        ),
+        "options" => {
+            let mut raw_pairs = Vec::new();
+            if let Some(first) = query.clone() {
+                raw_pairs.push(first);
+            }
+            raw_pairs.extend(extra_queries.iter().cloned());
+            cmd_options(
+                &game_dir,
+                mc_version.clone(),
+                &raw_pairs,
+                options_preset.as_deref(),
+                text_filter.as_deref(),
+                json_output,
+            );
+        }
+        "stats" | "disk-usage" => cmd_stats(&game_dir, json_output),
         "wizard" | "init" => cmd_wizard(&mut launcher, &game_dir),
         "completions" => cmd_completions(query.as_deref()),
         "tui" => {
@@ -1412,18 +1577,28 @@ fn cmd_list_installed(game_dir: &std::path::Path, launcher: &MinecraftLauncher, 
     }
 }
 
-fn cmd_list_mods(game_dir: &std::path::Path, mc_version: Option<String>, json: bool) {
+fn cmd_list_mods(game_dir: &std::path::Path, mc_version: Option<String>, detail: bool, json: bool) {
     let mc_version = resolve_mc_version_quiet(mc_version, game_dir, json);
     let mm = ModManager::new(game_dir);
     let mods = mm.list_mods(&mc_version);
+    let mods_dir = mm.mods_dir(&mc_version);
     if json {
         let value = serde_json::json!({
             "instance": mc_version,
-            "mods": mods.iter().map(|(name, enabled, size)| serde_json::json!({
-                "file": name,
-                "enabled": enabled,
-                "size": size,
-            })).collect::<Vec<_>>(),
+            "mods": mods.iter().map(|(name, enabled, size)| {
+                let mut item = serde_json::json!({
+                    "file": name,
+                    "enabled": enabled,
+                    "size": size,
+                });
+                if detail {
+                    let disk_name = if *enabled { name.clone() } else { format!("{name}.disabled") };
+                    if let Some(meta) = crate::mod_manager::read_mod_meta(&mods_dir.join(disk_name)) {
+                        item["meta"] = serde_json::to_value(meta).unwrap_or(serde_json::Value::Null);
+                    }
+                }
+                item
+            }).collect::<Vec<_>>(),
             "enabled": mods.iter().filter(|(_, enabled, _)| *enabled).count(),
             "disabled": mods.iter().filter(|(_, enabled, _)| !*enabled).count(),
         });
@@ -1445,12 +1620,36 @@ fn cmd_list_mods(game_dir: &std::path::Path, mc_version: Option<String>, json: b
 
     for (name, enabled, size) in &mods {
         let status = if *enabled { "[enabled] " } else { "[DISABLED]" };
-        println!(
-            "  {} {: <50} {:>8.1} KB",
-            status,
-            name,
-            *size as f64 / 1024.0
-        );
+        if detail {
+            let disk_name = if *enabled {
+                name.clone()
+            } else {
+                format!("{name}.disabled")
+            };
+            let meta = crate::mod_manager::read_mod_meta(&mods_dir.join(disk_name));
+            let extra = match meta {
+                Some(m) => {
+                    let title = m.name.or(m.id).unwrap_or_else(|| name.clone());
+                    let ver = m.version.map(|v| format!(" v{v}")).unwrap_or_default();
+                    let ldr = m.loader.map(|l| format!(" [{l}]")).unwrap_or_default();
+                    format!("{title}{ver}{ldr}")
+                }
+                None => name.clone(),
+            };
+            println!(
+                "  {} {: <52} {:>8.1} KB",
+                status,
+                crate::tui::theme::truncate_chars(&extra, 52),
+                *size as f64 / 1024.0
+            );
+        } else {
+            println!(
+                "  {} {: <50} {:>8.1} KB",
+                status,
+                name,
+                *size as f64 / 1024.0
+            );
+        }
     }
     let enabled_count = mods.iter().filter(|(_, e, _)| *e).count();
     let disabled_count = mods.iter().filter(|(_, e, _)| !*e).count();
@@ -1468,6 +1667,11 @@ fn cmd_search(
     sort: String,
     category: Option<String>,
     browse: bool,
+    interactive: bool,
+    assume_yes: bool,
+    no_deps: bool,
+    enable_pack: bool,
+    install_loader: bool,
     json: bool,
 ) {
     cmd_search_kind(
@@ -1481,6 +1685,11 @@ fn cmd_search(
         sort,
         category,
         browse,
+        interactive,
+        assume_yes,
+        no_deps,
+        enable_pack,
+        install_loader,
         json,
     );
 }
@@ -1497,6 +1706,11 @@ fn cmd_search_kind(
     sort: String,
     category: Option<String>,
     browse: bool,
+    interactive: bool,
+    assume_yes: bool,
+    no_deps: bool,
+    enable_pack: bool,
+    install_loader: bool,
     json: bool,
 ) {
     let instance = mc_version.or_else(|| {
@@ -1504,6 +1718,9 @@ fn cmd_search_kind(
             .last()
             .cloned()
     });
+    let base_mc = instance
+        .as_deref()
+        .map(|id| crate::instance::instance_base(game_dir, id));
     let query = query.unwrap_or_default();
     let query = query.trim().to_string();
     let browse = browse || query.is_empty();
@@ -1514,7 +1731,7 @@ fn cmd_search_kind(
         sort,
         page.saturating_sub(1),
         limit,
-        instance.as_deref(),
+        base_mc.as_deref(),
         loader,
         category.as_deref(),
     )
@@ -1598,19 +1815,50 @@ fn cmd_search_kind(
     if (page as u64) * (limit as u64) < total {
         crate::info!("Next page: --page {}", page + 1);
     }
-    match kind {
-        crate::discover::DiscoverKind::Mods => crate::info!(
-            "Install with: hot-rs-launcher install-mod <slug> -v {} --yes",
-            instance.as_deref().unwrap_or("<version>")
-        ),
-        crate::discover::DiscoverKind::ResourcePacks => crate::info!(
-            "Install with: hot-rs-launcher download-resourcepack <slug> -v {}",
-            instance.as_deref().unwrap_or("<version>")
-        ),
-        crate::discover::DiscoverKind::Shaders => crate::info!(
-            "Install with: hot-rs-launcher download-shader <slug> -v {}",
-            instance.as_deref().unwrap_or("<version>")
-        ),
+    crate::info!(
+        "Open project detail & pick version: hot-rs-launcher detail <slug> -v {} [--install]",
+        instance.as_deref().unwrap_or("<version>")
+    );
+
+    if interactive {
+        use std::io::{IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            crate::warn_msg!("--interactive requires a TTY; skipping interactive prompt.");
+            return;
+        }
+        print!(
+            "\n  Enter result # (1-{}) to enter detail page (or Enter to quit): ",
+            hits.len()
+        );
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_ok() {
+            let trimmed = line.trim();
+            if let Ok(num) = trimmed.parse::<usize>() {
+                if (1..=hits.len()).contains(&num) {
+                    if let Some(slug) = hits[num - 1]["slug"].as_str() {
+                        cmd_project_detail(
+                            game_dir,
+                            Some(slug.to_string()),
+                            instance,
+                            loader,
+                            None,
+                            "all",
+                            false,
+                            20,
+                            true,
+                            None,
+                            assume_yes,
+                            no_deps,
+                            enable_pack,
+                            install_loader,
+                            None,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1618,12 +1866,15 @@ fn cmd_download_resourcepack(
     game_dir: &std::path::Path,
     mc_version: Option<String>,
     slug: &str,
+    version_id: Option<&str>,
     enable: bool,
 ) {
     let instance = resolve_mc_version(mc_version, game_dir);
     crate::log::header(&format!("Download resource pack · {}", instance));
-    let report = crate::discover::install_resourcepack(game_dir, &instance, slug, enable)
-        .unwrap_or_else(|error| crate::die!(format!("Install failed: {error}")));
+    let report = crate::discover::install_resourcepack_version(
+        game_dir, &instance, slug, version_id, enable,
+    )
+    .unwrap_or_else(|error| crate::die!(format!("Install failed: {error}")));
     crate::success!(
         "Installed '{}' ({}) for Minecraft {}.",
         report.title,
@@ -1645,13 +1896,15 @@ fn cmd_download_shader(
     game_dir: &std::path::Path,
     mc_version: Option<String>,
     slug: &str,
+    version_id: Option<&str>,
     enable: bool,
     install_loader: bool,
 ) {
     let instance = resolve_mc_version(mc_version, game_dir);
     crate::log::header(&format!("Download shader pack · {}", instance));
-    let report = crate::discover::install_shader(game_dir, &instance, slug, enable)
-        .unwrap_or_else(|error| crate::die!(format!("Install failed: {error}")));
+    let report =
+        crate::discover::install_shader_version(game_dir, &instance, slug, version_id, enable)
+            .unwrap_or_else(|error| crate::die!(format!("Install failed: {error}")));
     crate::success!(
         "Installed '{}' ({}) for Minecraft {}.",
         report.title,
@@ -1953,173 +2206,611 @@ fn cmd_optimize_mods(
     }
 }
 
-fn cmd_search_more(_game_dir: &std::path::Path, query: Option<String>) {
-    let slug = query.unwrap_or_else(|| {
-        crate::die!(
-            "Please provide the exact mod slug.\n  Example: hot-rs-launcher search-more sodium"
+fn cmd_download_datapack(
+    game_dir: &std::path::Path,
+    mc_version: Option<String>,
+    slug: &str,
+    version_id: Option<&str>,
+) {
+    let instance = resolve_mc_version(mc_version, game_dir);
+    crate::log::header(&format!("Download data pack · {}", instance));
+    let report = crate::discover::install_datapack_version(game_dir, &instance, slug, version_id)
+        .unwrap_or_else(|error| crate::die!(format!("Install failed: {error}")));
+    crate::success!(
+        "Installed data pack '{}' ({}) for Minecraft {}.",
+        report.title,
+        report.file,
+        instance
+    );
+}
+
+fn cmd_download_modpack(
+    game_dir: &std::path::Path,
+    slug: &str,
+    version_id: Option<&str>,
+    name: Option<&str>,
+    install_loader: bool,
+    java_path: Option<&str>,
+) {
+    crate::log::header(&format!("Download Modrinth modpack · {slug}"));
+    let report = crate::discover::install_modpack_version(game_dir, slug, version_id, name)
+        .unwrap_or_else(|error| crate::die!(format!("Modpack install failed: {error}")));
+    crate::success!(
+        "Imported modpack '{}' as instance '{}' (MC {}).",
+        slug,
+        report.id,
+        report.base
+    );
+    if install_loader {
+        if let Some(ref loader_name) = report.loader {
+            let loader_ver = report.loader_version.as_deref();
+            match loader_name.as_str() {
+                "fabric" => cmd_install_fabric(game_dir, Some(report.id.clone()), loader_ver),
+                "quilt" => cmd_install_quilt(game_dir, Some(report.id.clone()), loader_ver),
+                "forge" => {
+                    cmd_install_forge(game_dir, Some(report.id.clone()), loader_ver, java_path)
+                }
+                "neoforge" => {
+                    cmd_install_neoforge(game_dir, Some(report.id.clone()), loader_ver, java_path)
+                }
+                other => crate::warn_msg!("Unknown modpack loader '{other}' — install manually."),
+            }
+        }
+    } else if let Some(ref loader_name) = report.loader {
+        crate::info!(
+            "Install its loader: hot-rs-launcher install-{loader_name} -v {}",
+            report.id
         );
-    });
+    }
+}
 
-    let project = mr::get_project(&slug);
-    let project_id = project["id"].as_str().unwrap_or(&slug);
-    let versions = mr::get_project_versions(project_id, None, None);
-    let support = ModManager::summarize_loader_support(&versions);
-
-    let title = project["title"].as_str().unwrap_or(&slug);
-    crate::log::header(title);
-
-    println!("  slug:        {}", project["slug"].as_str().unwrap_or("?"));
-    println!("  project id:  {}", project["id"].as_str().unwrap_or("?"));
+fn print_version_detail_block(v: &crate::discover::VersionDetail) {
+    let channel = v.version_type.to_uppercase();
+    let star = if v.recommended {
+        "★ RECOMMENDED · "
+    } else {
+        ""
+    };
+    println!("  {star}{} ({}) [{}]", v.name, v.version_number, channel);
     println!(
-        "  downloads:   {}",
-        format_num(project["downloads"].as_u64().unwrap_or(0))
+        "    version id: {}  ·  file: {} ({})  ·  date: {}  ·  {} downloads",
+        v.id,
+        v.filename,
+        crate::tui::theme::format_bytes(v.file_size),
+        v.date_published,
+        format_num(v.downloads)
     );
     println!(
-        "  followers:   {}",
-        format_num(project["followers"].as_u64().unwrap_or(0))
+        "    MC versions: {}",
+        if v.game_versions.is_empty() {
+            "—".into()
+        } else {
+            v.game_versions.join(", ")
+        }
+    );
+    println!(
+        "    loaders:     {}",
+        if v.loaders.is_empty() {
+            "—".into()
+        } else {
+            v.loaders.join(", ")
+        }
+    );
+    if !v.reasons_en.is_empty() {
+        println!("    match:       {}", v.reasons_en.join(" · "));
+    }
+    if v.dependencies.is_empty() {
+        println!("    dependencies: none (standalone)");
+    } else {
+        println!("    dependencies ({}):", v.dependencies.len());
+        for dep in &v.dependencies {
+            let tag = match dep.dependency_type.as_str() {
+                "required" => "REQUIRED    ",
+                "incompatible" => "INCOMPATIBLE",
+                "optional" => "OPTIONAL    ",
+                _ => "EMBEDDED    ",
+            };
+            let slug_part = dep
+                .slug
+                .as_deref()
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            let state = match (dep.dependency_type.as_str(), dep.installed) {
+                ("required", true) => "  [installed]",
+                ("required", false) => "  [missing — auto-install]",
+                ("incompatible", true) => "  [CONFLICT: installed!]",
+                (_, true) => "  [installed]",
+                _ => "",
+            };
+            println!("      [{tag}] {}{slug_part}{state}", dep.title);
+        }
+    }
+    if !v.changelog.is_empty() {
+        println!("    changelog:");
+        for line in v.changelog.lines().take(5) {
+            println!("      {}", crate::tui::theme::truncate_chars(line, 92));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_detail_version(
+    game_dir: &std::path::Path,
+    detail: &crate::discover::ProjectDetail,
+    chosen: &crate::discover::VersionDetail,
+    instance: Option<String>,
+    loader: Option<&str>,
+    assume_yes: bool,
+    no_deps: bool,
+    enable_pack: bool,
+    install_loader: bool,
+    java_path: Option<&str>,
+) {
+    match detail.project_type.as_str() {
+        "mod" => {
+            let inst = resolve_mc_version(instance, game_dir);
+            let deps_mode = if no_deps {
+                DependencyMode::Skip
+            } else if assume_yes {
+                DependencyMode::Auto
+            } else {
+                DependencyMode::Ask
+            };
+            let effective_loader = loader
+                .or(detail.target_loader.as_deref())
+                .or_else(|| chosen.loaders.first().map(String::as_str));
+            cmd_install_mod(
+                game_dir,
+                Some(detail.slug.clone()),
+                Some(inst),
+                effective_loader,
+                Some(chosen.id.as_str()),
+                deps_mode,
+            );
+        }
+        "resourcepack" => {
+            let _ = enable_pack;
+            cmd_download_resourcepack(
+                game_dir,
+                instance,
+                &detail.slug,
+                Some(chosen.id.as_str()),
+                true,
+            );
+        }
+        "shader" => {
+            let _ = enable_pack;
+            cmd_download_shader(
+                game_dir,
+                instance,
+                &detail.slug,
+                Some(chosen.id.as_str()),
+                true,
+                install_loader,
+            );
+        }
+        "datapack" => {
+            cmd_download_datapack(game_dir, instance, &detail.slug, Some(chosen.id.as_str()));
+        }
+        "modpack" => {
+            cmd_download_modpack(
+                game_dir,
+                &detail.slug,
+                Some(chosen.id.as_str()),
+                None,
+                install_loader,
+                java_path,
+            );
+        }
+        other => crate::die!(format!(
+            "Unsupported Modrinth project type '{other}' for installation."
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_project_detail(
+    game_dir: &std::path::Path,
+    query: Option<String>,
+    mc_version: Option<String>,
+    loader: Option<&str>,
+    filter: Option<&str>,
+    channel_raw: &str,
+    show_all: bool,
+    limit: usize,
+    do_install: bool,
+    explicit_version: Option<&str>,
+    assume_yes: bool,
+    no_deps: bool,
+    enable_pack: bool,
+    install_loader: bool,
+    java_path: Option<&str>,
+    json: bool,
+) {
+    let slug = query.unwrap_or_else(|| {
+        crate::die!(
+            "Please provide a Modrinth project slug or ID.\n  Example: hot-rs-launcher detail sodium -v 1.21.4"
+        );
+    });
+    let instance = mc_version.or_else(|| {
+        ModManager::list_installed_versions(game_dir)
+            .last()
+            .cloned()
+    });
+    let detail =
+        crate::discover::fetch_project_detail(game_dir, &slug, instance.as_deref(), loader)
+            .unwrap_or_else(|e| {
+                crate::die!(format!("Cannot load project detail for '{slug}': {e}"))
+            });
+
+    let channel = crate::discover::ChannelFilter::parse(channel_raw);
+    let mut compat_only =
+        !show_all && (detail.target_mc.is_some() || detail.target_loader.is_some());
+    let filter_indices = |compat: bool| -> Vec<usize> {
+        let mut idx = detail.filtered_versions(
+            None,
+            None,
+            channel,
+            crate::discover::DetailSort::Recommended,
+            compat,
+        );
+        if let Some(q) = filter.map(str::trim).filter(|s| !s.is_empty()) {
+            let q = q.to_ascii_lowercase();
+            idx.retain(|&i| {
+                let v = &detail.versions[i];
+                v.version_number.to_ascii_lowercase().contains(&q)
+                    || v.id.to_ascii_lowercase().contains(&q)
+                    || v.name.to_ascii_lowercase().contains(&q)
+                    || v.game_versions
+                        .iter()
+                        .any(|g| g.to_ascii_lowercase().contains(&q))
+                    || v.loaders
+                        .iter()
+                        .any(|l| l.to_ascii_lowercase().contains(&q))
+            });
+        }
+        idx
+    };
+
+    let mut visible_indices = filter_indices(compat_only);
+    let mut fell_back_to_all = false;
+    if visible_indices.is_empty() && compat_only && !detail.versions.is_empty() {
+        compat_only = false;
+        fell_back_to_all = true;
+        visible_indices = filter_indices(false);
+    }
+
+    if json && !do_install {
+        let shown: Vec<&crate::discover::VersionDetail> = visible_indices
+            .iter()
+            .take(limit.max(1))
+            .map(|&i| &detail.versions[i])
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "project": {
+                    "id": detail.id,
+                    "slug": detail.slug,
+                    "project_type": detail.project_type,
+                    "title": detail.title,
+                    "description": detail.description,
+                    "categories": detail.categories,
+                    "downloads": detail.downloads,
+                    "followers": detail.followers,
+                    "license": detail.license,
+                    "client_side": detail.client_side,
+                    "server_side": detail.server_side,
+                    "updated": detail.updated,
+                    "project_url": detail.project_url,
+                    "source_url": detail.source_url,
+                    "issues_url": detail.issues_url,
+                    "supported_loaders": detail.supported_loaders,
+                    "supported_mc_versions": detail.supported_mc_versions,
+                    "installed_version": detail.installed_version,
+                },
+                "target_mc": detail.target_mc,
+                "target_loader": detail.target_loader,
+                "recommended": detail.recommended_version(),
+                "total_versions": detail.versions.len(),
+                "matched_versions": visible_indices.len(),
+                "versions": shown,
+            }))
+            .unwrap_or_default()
+        );
+        return;
+    }
+
+    let type_tag = match detail.project_type.as_str() {
+        "mod" => "MOD",
+        "resourcepack" => "RESOURCE PACK",
+        "shader" => "SHADER",
+        "datapack" => "DATA PACK",
+        "modpack" => "MODPACK",
+        other => other,
+    };
+    crate::log::header(&format!("{}  [{}]", detail.title, type_tag));
+
+    println!("  slug:          {}  (id: {})", detail.slug, detail.id);
+    println!(
+        "  stats:         {} downloads  ·  {} followers  ·  license {}  ·  updated {}",
+        format_num(detail.downloads),
+        format_num(detail.followers),
+        detail.license,
+        detail.updated
     );
     println!(
         "  client/server: {} / {}",
-        project["client_side"].as_str().unwrap_or("?"),
-        project["server_side"].as_str().unwrap_or("?")
+        detail.client_side, detail.server_side
     );
-    let lic = &project["license"];
-    println!("  license:     {}", lic["id"].as_str().unwrap_or("?"));
-    println!(
-        "  categories:  {}",
-        project["categories"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default()
-    );
-    println!(
-        "  updated:     {}",
-        project["updated"]
-            .as_str()
-            .unwrap_or("?")
-            .chars()
-            .take(10)
-            .collect::<String>()
-    );
-    if let Some(src) = project["source_url"].as_str() {
-        println!("  source:      {}", src);
+    if !detail.categories.is_empty() {
+        println!("  categories:    {}", detail.categories.join(", "));
     }
-    if let Some(issues) = project["issues_url"].as_str() {
-        println!("  issues:      {}", issues);
+    println!("  modrinth:      {}", detail.project_url);
+    if let Some(ref src) = detail.source_url {
+        println!("  source:        {src}");
     }
-    if let Some(desc) = project["description"].as_str() {
-        println!("\n  {}", desc);
+    if let Some(ref issues) = detail.issues_url {
+        println!("  issues:        {issues}");
+    }
+    if let Some(ref inst_ver) = detail.installed_version {
+        println!("  installed:     {inst_ver}");
+    }
+    if !detail.description.is_empty() {
+        println!("\n  {}", detail.description);
     }
 
-    println!("\n  Loader support (highest game version):");
-    let shown_loaders = ["fabric", "quilt", "forge", "neoforge"];
-    for l in &shown_loaders {
-        if let Some((mc, modver)) = support.get(*l) {
-            println!(
-                "    {: <10} <= MC {: <10} latest mod version: {}",
-                l, mc, modver
-            );
+    let loader_summary = crate::discover::summarize_detail_loaders(&detail);
+    if !loader_summary.is_empty() {
+        println!("\n  Supported loaders (highest MC version):");
+        for (l, (mc, ver)) in &loader_summary {
+            println!("    {: <12} <= MC {: <10} latest: {}", l, mc, ver);
+        }
+    }
+    if !detail.supported_mc_versions.is_empty() {
+        let top_mc: Vec<&str> = detail
+            .supported_mc_versions
+            .iter()
+            .take(14)
+            .map(String::as_str)
+            .collect();
+        let suffix = if detail.supported_mc_versions.len() > 14 {
+            format!(" (+{} more)", detail.supported_mc_versions.len() - 14)
         } else {
-            println!("    {: <10} not supported", l);
-        }
+            String::new()
+        };
+        println!("\n  Supported MC versions: {}{}", top_mc.join(", "), suffix);
     }
-    for (l, (mc, modver)) in &support {
-        if !shown_loaders.contains(&l.as_str()) {
+
+    if let Some(rec) = detail.recommended_version() {
+        let scope_mc = detail.target_mc.as_deref().unwrap_or("any MC");
+        let scope_loader = detail.target_loader.as_deref().unwrap_or("any loader");
+        println!("\n  ── ★ Smart Recommendation (target: {scope_mc} · {scope_loader}) ──");
+        print_version_detail_block(rec);
+    } else if detail.target_mc.is_some() || detail.target_loader.is_some() {
+        crate::warn_msg!(
+            "No version directly matches target MC {} / loader {}.",
+            detail.target_mc.as_deref().unwrap_or("any"),
+            detail.target_loader.as_deref().unwrap_or("any")
+        );
+    }
+
+    let print_table = |indices: &[usize], max_rows: usize| {
+        println!(
+            "\n  Versions ({} shown of {} matched / {} total{}):",
+            indices.len().min(max_rows),
+            indices.len(),
+            detail.versions.len(),
+            if fell_back_to_all {
+                ", showing all — no direct match"
+            } else {
+                ""
+            }
+        );
+        for (slot, &i) in indices.iter().take(max_rows).enumerate() {
+            let v = &detail.versions[i];
+            let star = if v.recommended { "★" } else { " " };
+            let ch = match v.version_type.as_str() {
+                "release" => "R",
+                "beta" => "B",
+                _ => "A",
+            };
+            let mc_short = if v.game_versions.len() > 3 {
+                format!(
+                    "{}..{} ({})",
+                    v.game_versions.first().map(String::as_str).unwrap_or("?"),
+                    v.game_versions.last().map(String::as_str).unwrap_or("?"),
+                    v.game_versions.len()
+                )
+            } else {
+                v.game_versions.join(",")
+            };
+            let ld_short = v.loaders.join(",");
+            let req_deps: Vec<&str> = v.required_deps().map(|d| d.title.as_str()).collect();
+            let dep_note = if req_deps.is_empty() {
+                String::new()
+            } else {
+                format!("  deps: {}", req_deps.join(", "))
+            };
             println!(
-                "    {: <10} <= MC {: <10} latest mod version: {}",
-                l, mc, modver
+                "  [{:>2}] {star} [{ch}] {:<24} MC {:<18} [{:<14}] {:>8}  {}{}",
+                slot + 1,
+                crate::tui::theme::truncate_chars(&v.version_number, 24),
+                crate::tui::theme::truncate_chars(&mc_short, 18),
+                crate::tui::theme::truncate_chars(&ld_short, 14),
+                crate::tui::theme::format_bytes(v.file_size),
+                v.date_published,
+                crate::tui::theme::truncate_chars(&dep_note, 36),
             );
         }
-    }
+    };
 
-    let mc_re = regex::Regex::new(r"^\d+\.\d+(\.\d+)?$").unwrap();
-    let all_mc: std::collections::BTreeSet<String> = versions
-        .as_array()
-        .unwrap_or(&vec![])
-        .iter()
-        .flat_map(|v| {
-            v["game_versions"]
-                .as_array()
-                .unwrap_or(&vec![])
+    let show_limit = limit.max(10);
+    print_table(&visible_indices, show_limit);
+
+    if do_install {
+        if let Some(vid) = explicit_version {
+            let chosen = detail
+                .versions
                 .iter()
-                .filter_map(|gv| {
-                    let s = gv.as_str()?;
-                    if mc_re.is_match(s) {
-                        Some(s.to_string())
-                    } else {
-                        None
+                .find(|v| v.id == vid || v.version_number == vid)
+                .cloned()
+                .unwrap_or_else(|| {
+                    crate::die!(format!("Version '{vid}' not found for '{}'", detail.title))
+                });
+            install_detail_version(
+                game_dir,
+                &detail,
+                &chosen,
+                instance,
+                loader,
+                assume_yes,
+                no_deps,
+                enable_pack,
+                install_loader,
+                java_path,
+            );
+            return;
+        }
+        use std::io::{IsTerminal, Write};
+        if assume_yes || !std::io::stdin().is_terminal() {
+            let chosen = detail
+                .recommended_version()
+                .or_else(|| visible_indices.first().map(|&i| &detail.versions[i]))
+                .cloned()
+                .unwrap_or_else(|| {
+                    crate::die!(format!(
+                        "No installable version found for '{}'. Pass --all or --mod-version <ID>.",
+                        detail.title
+                    ))
+                });
+            install_detail_version(
+                game_dir,
+                &detail,
+                &chosen,
+                instance,
+                loader,
+                true,
+                no_deps,
+                enable_pack,
+                install_loader,
+                java_path,
+            );
+            return;
+        }
+
+        let mut showing_all_interactive = !compat_only;
+        let mut current_indices = visible_indices;
+        loop {
+            let rec_hint = if detail.recommended_version().is_some() {
+                "Enter=★recommended, "
+            } else {
+                ""
+            };
+            print!(
+                "\n  Pick version ({rec_hint}1-{}, 'd <n>' inspect deps, 'a' toggle all, 'q' cancel): ",
+                current_indices.len().min(show_limit)
+            );
+            let _ = std::io::stdout().flush();
+            let mut input = String::new();
+            if std::io::stdin().read_line(&mut input).is_err() {
+                return;
+            }
+            let trimmed = input.trim();
+            if trimmed.eq_ignore_ascii_case("q") {
+                crate::info!("Cancelled.");
+                return;
+            }
+            if trimmed.eq_ignore_ascii_case("a") {
+                showing_all_interactive = !showing_all_interactive;
+                current_indices = filter_indices(!showing_all_interactive);
+                print_table(&current_indices, show_limit);
+                continue;
+            }
+            if let Some(rest) = trimmed
+                .strip_prefix("d ")
+                .or_else(|| trimmed.strip_prefix("D "))
+            {
+                if let Ok(num) = rest.trim().parse::<usize>() {
+                    if let Some(&idx) = current_indices.get(num.saturating_sub(1)) {
+                        println!();
+                        print_version_detail_block(&detail.versions[idx]);
+                        continue;
                     }
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
-    if !all_mc.is_empty() {
-        let mc_sorted: Vec<_> = all_mc.iter().collect();
-        let shown: Vec<_> = mc_sorted.iter().rev().take(12).rev().collect();
-        let prefix = if mc_sorted.len() > 12 { "..., " } else { "" };
-        println!(
-            "\n  Supported MC releases: {}{}",
-            prefix,
-            shown
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+                }
+                crate::warn_msg!("Invalid version number.");
+                continue;
+            }
+            let chosen = if trimmed.is_empty() {
+                detail
+                    .recommended_version()
+                    .or_else(|| current_indices.first().map(|&i| &detail.versions[i]))
+                    .cloned()
+            } else if let Ok(num) = trimmed.parse::<usize>() {
+                current_indices
+                    .get(num.saturating_sub(1))
+                    .map(|&idx| detail.versions[idx].clone())
+            } else {
+                detail
+                    .versions
+                    .iter()
+                    .find(|v| v.id == trimmed || v.version_number == trimmed)
+                    .cloned()
+            };
+            let Some(chosen) = chosen else {
+                crate::warn_msg!("Invalid choice. Enter a number, 'd <n>', 'a', or 'q'.");
+                continue;
+            };
+            println!();
+            print_version_detail_block(&chosen);
+            install_detail_version(
+                game_dir,
+                &detail,
+                &chosen,
+                instance,
+                loader,
+                assume_yes,
+                no_deps,
+                enable_pack,
+                install_loader,
+                java_path,
+            );
+            return;
+        }
     }
 
-    let mut versions_arr = versions.as_array().cloned().unwrap_or_default();
-    versions_arr.sort_by(|a, b| {
-        b["date_published"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(a["date_published"].as_str().unwrap_or(""))
-    });
-
+    let inst_hint = instance.as_deref().unwrap_or("<version>");
+    let rec_flag = detail
+        .recommended_version_id
+        .as_deref()
+        .map(|id| format!(" --mod-version {id}"))
+        .unwrap_or_default();
+    let install_cmd = match detail.project_type.as_str() {
+        "resourcepack" => format!(
+            "hot-rs-launcher download-resourcepack {} -v {inst_hint}{rec_flag} --enable",
+            detail.slug
+        ),
+        "shader" => format!(
+            "hot-rs-launcher download-shader {} -v {inst_hint}{rec_flag} --enable",
+            detail.slug
+        ),
+        "datapack" => format!(
+            "hot-rs-launcher download-datapack {} -v {inst_hint}{rec_flag}",
+            detail.slug
+        ),
+        "modpack" => format!(
+            "hot-rs-launcher download-modpack {}{rec_flag} --install-loader",
+            detail.slug
+        ),
+        _ => format!(
+            "hot-rs-launcher install-mod {} -v {inst_hint}{rec_flag}",
+            detail.slug
+        ),
+    };
+    println!("\n  Quick install: {install_cmd}");
     println!(
-        "\n  Recent versions ({} of {}):",
-        versions_arr.len().min(8),
-        versions_arr.len()
-    );
-    for v in versions_arr.iter().take(8) {
-        let vn = v["version_number"]
-            .as_str()
-            .unwrap_or(v["id"].as_str().unwrap_or("?"));
-        let gv: Vec<&str> = v["game_versions"]
-            .as_array()
-            .map(|arr| {
-                let all: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
-                let start = if all.len() > 4 { all.len() - 4 } else { 0 };
-                all[start..].to_vec()
-            })
-            .unwrap_or_default();
-        let gv_str = gv.join(", ");
-        let ld: Vec<&str> = v["loaders"]
-            .as_array()
-            .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
-            .unwrap_or_default();
-        let ld_str = ld.join(", ");
-        let date = v["date_published"]
-            .as_str()
-            .unwrap_or("?")
-            .chars()
-            .take(10)
-            .collect::<String>();
-        let vtype = v["version_type"].as_str().unwrap_or("?");
-        println!(
-            "    {: <36} {: <8} MC {: <24} [{}]  {}",
-            vn, vtype, gv_str, ld_str, date
-        );
-    }
-    println!(
-        "\n  Install: hot-rs-launcher install-mod {} -v <version> --loader <loader>",
-        project["slug"].as_str().unwrap_or(&slug)
+        "  Interactive:   hot-rs-launcher detail {} -v {inst_hint} --install",
+        detail.slug
     );
 }
 
@@ -2268,12 +2959,7 @@ fn cmd_install_mod(
 
     // Check which loader is installed for launch hint
     for l in &["fabric", "quilt", "neoforge", "forge"] {
-        if game_dir
-            .join("libraries")
-            .join(l)
-            .join(format!("{}-profile-{}.json", l, mc_version))
-            .exists()
-        {
+        if crate::instance::loader_profile_path(game_dir, l, &mc_version).is_some() {
             println!(
                 "  Launch with: hot-rs-launcher play -v {} --{}",
                 mc_version, l
@@ -2291,10 +2977,22 @@ fn cmd_install_mod(
     );
 }
 
-fn cmd_disable_mod(game_dir: &std::path::Path, query: Option<String>, mc_version: Option<String>) {
-    let slug = query.unwrap_or_else(|| crate::die!("Provide a mod slug/name to disable."));
+fn cmd_disable_mod(
+    game_dir: &std::path::Path,
+    query: Option<String>,
+    mc_version: Option<String>,
+    all: bool,
+) {
     let mc_version = resolve_mc_version(mc_version, game_dir);
     let mm = ModManager::new(game_dir);
+    if all {
+        let count = mm.set_all_mods_enabled(&mc_version, false);
+        crate::success!("Disabled {} mod(s) for Minecraft {}", count, mc_version);
+        return;
+    }
+    let slug = query.unwrap_or_else(|| {
+        crate::die!("Provide a mod slug/name to disable, or pass --all to disable every mod.")
+    });
     if mm.disable_mod(&slug, &mc_version) {
         crate::success!("Disabled '{}' for Minecraft {}", slug, mc_version);
     } else {
@@ -2305,10 +3003,22 @@ fn cmd_disable_mod(game_dir: &std::path::Path, query: Option<String>, mc_version
     }
 }
 
-fn cmd_enable_mod(game_dir: &std::path::Path, query: Option<String>, mc_version: Option<String>) {
-    let slug = query.unwrap_or_else(|| crate::die!("Provide a mod slug/name to enable."));
+fn cmd_enable_mod(
+    game_dir: &std::path::Path,
+    query: Option<String>,
+    mc_version: Option<String>,
+    all: bool,
+) {
     let mc_version = resolve_mc_version(mc_version, game_dir);
     let mm = ModManager::new(game_dir);
+    if all {
+        let count = mm.set_all_mods_enabled(&mc_version, true);
+        crate::success!("Enabled {} mod(s) for Minecraft {}", count, mc_version);
+        return;
+    }
+    let slug = query.unwrap_or_else(|| {
+        crate::die!("Provide a mod slug/name to enable, or pass --all to enable every mod.")
+    });
     if mm.enable_mod(&slug, &mc_version) {
         crate::success!("Enabled '{}' for Minecraft {}", slug, mc_version);
     } else {
@@ -3702,6 +4412,443 @@ fn cmd_ping(address: Option<&str>, json: bool) {
     }
     if !status.sample_players.is_empty() {
         println!("  Online:   {}", status.sample_players.join(", "));
+    }
+}
+
+fn cmd_servers(game_dir: &std::path::Path, mc_version: Option<String>, do_ping: bool, json: bool) {
+    let instance = mc_version.or_else(|| {
+        ModManager::list_installed_versions(game_dir)
+            .last()
+            .cloned()
+    });
+    let list = servers::list_all_servers(game_dir, instance.as_deref());
+    if do_ping {
+        let probed = servers::ping_servers(&list, std::time::Duration::from_secs(5));
+        if json {
+            let online = probed.iter().filter(|e| e.status.is_some()).count();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "instance": instance,
+                    "total": probed.len(),
+                    "online": online,
+                    "servers": probed,
+                }))
+                .unwrap_or_default()
+            );
+            return;
+        }
+        crate::log::header("Saved Servers · Live Status");
+        if probed.is_empty() {
+            crate::warn_msg!("No saved servers found.");
+            crate::info!("Add one: hot-rs-launcher add-server mc.example.com --name Survival");
+            return;
+        }
+        for entry in &probed {
+            if let Some(ref st) = entry.status {
+                println!(
+                    "  [OK]   {:<20} {:<26} {:>4} ms  {:>3}/{:<4}  {}  [{}]",
+                    crate::tui::theme::truncate_chars(&entry.name, 20),
+                    crate::tui::theme::truncate_chars(&entry.address, 26),
+                    st.latency_ms,
+                    st.players_online,
+                    st.players_max,
+                    crate::tui::theme::truncate_chars(&st.version_name, 18),
+                    entry.source
+                );
+                if !st.motd.is_empty() {
+                    println!(
+                        "         {}",
+                        crate::tui::theme::truncate_chars(&st.motd, 72)
+                    );
+                }
+            } else {
+                println!(
+                    "  [FAIL] {:<20} {:<26} {}  [{}]",
+                    crate::tui::theme::truncate_chars(&entry.name, 20),
+                    crate::tui::theme::truncate_chars(&entry.address, 26),
+                    entry.error.as_deref().unwrap_or("unreachable"),
+                    entry.source
+                );
+            }
+        }
+        return;
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "instance": instance,
+                "total": list.len(),
+                "servers": list,
+            }))
+            .unwrap_or_default()
+        );
+        return;
+    }
+    crate::log::header("Saved Servers");
+    if list.is_empty() {
+        crate::warn_msg!("No saved servers found.");
+        crate::info!("Add one: hot-rs-launcher add-server mc.example.com --name Survival");
+        return;
+    }
+    for server in &list {
+        println!(
+            "  {:<24} {:<30} [{}]",
+            crate::tui::theme::truncate_chars(&server.name, 24),
+            crate::tui::theme::truncate_chars(&server.address, 30),
+            server.source
+        );
+    }
+    crate::info!("Probe all concurrently: hot-rs-launcher servers --ping");
+}
+
+fn cmd_add_server(
+    game_dir: &std::path::Path,
+    address: Option<&str>,
+    name: Option<&str>,
+    json: bool,
+) {
+    let addr = address.unwrap_or_else(|| {
+        crate::die!(
+            "Provide a Minecraft server address to save.",
+            "Example: hot-rs-launcher add-server mc.example.com:25565 --name Survival"
+        )
+    });
+    let saved = servers::add_bookmark(game_dir, addr, name)
+        .unwrap_or_else(|e| crate::die!(format!("Cannot save server: {e}")));
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&saved).unwrap_or_default()
+        );
+        return;
+    }
+    crate::success!("Saved server '{}' ({})", saved.name, saved.address);
+}
+
+fn cmd_remove_server(game_dir: &std::path::Path, query: Option<&str>, json: bool) {
+    let target = query.unwrap_or_else(|| {
+        crate::die!(
+            "Provide the server name or address to remove.",
+            "Example: hot-rs-launcher remove-server Survival"
+        )
+    });
+    let removed = servers::remove_bookmark(game_dir, target)
+        .unwrap_or_else(|e| crate::die!(format!("Cannot remove server: {e}")));
+    match removed {
+        Some(server) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "removed": true,
+                        "server": server,
+                    }))
+                    .unwrap_or_default()
+                );
+                return;
+            }
+            crate::success!("Removed server '{}' ({})", server.name, server.address);
+        }
+        None => crate::die!(format!("No saved server matching '{target}'")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_logs(
+    game_dir: &std::path::Path,
+    mc_version: Option<String>,
+    lines: usize,
+    errors_only: bool,
+    filter: Option<&str>,
+    crash: bool,
+    follow: bool,
+    json: bool,
+) {
+    let instance = resolve_mc_version_quiet(mc_version, game_dir, json);
+    let Some(snapshot) =
+        diagnose::read_instance_log(game_dir, &instance, lines, errors_only, filter, crash)
+    else {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "instance": instance,
+                    "found": false,
+                    "lines": [],
+                }))
+                .unwrap_or_default()
+            );
+            return;
+        }
+        crate::warn_msg!("No game logs or crash reports found for '{instance}'.");
+        return;
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "instance": instance,
+                "found": true,
+                "path": snapshot.path,
+                "total_lines": snapshot.total_lines,
+                "error_count": snapshot.error_count,
+                "warn_count": snapshot.warn_count,
+                "lines": snapshot.lines,
+            }))
+            .unwrap_or_default()
+        );
+        return;
+    }
+
+    crate::log::header(&format!(
+        "Logs · {} ({} errors, {} warnings)",
+        instance, snapshot.error_count, snapshot.warn_count
+    ));
+    println!("  File: {}\n", snapshot.path.display());
+    for line in &snapshot.lines {
+        if diagnose::is_error_log_line(line) {
+            println!("{}", crate::log::clr("\x1b[91m", line));
+        } else if diagnose::is_warn_log_line(line) {
+            println!("{}", crate::log::clr("\x1b[93m", line));
+        } else {
+            println!("{line}");
+        }
+    }
+
+    if follow {
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(&snapshot.path) else {
+            return;
+        };
+        let mut pos = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let _ = file.seek(SeekFrom::Start(pos));
+        let filter_lower = filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        crate::info!("Following {} (Ctrl+C to stop)...", snapshot.path.display());
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let cur_len = std::fs::metadata(&snapshot.path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if cur_len < pos {
+                pos = 0;
+                if let Ok(reopened) = std::fs::File::open(&snapshot.path) {
+                    file = reopened;
+                }
+            }
+            if cur_len == pos {
+                continue;
+            }
+            let _ = file.seek(SeekFrom::Start(pos));
+            let mut reader = BufReader::new(&file);
+            let mut buf = String::new();
+            while reader.read_line(&mut buf).unwrap_or(0) > 0 {
+                pos += buf.len() as u64;
+                let trimmed = buf.trim_end_matches(['\r', '\n']);
+                let err = diagnose::is_error_log_line(trimmed);
+                let warn = diagnose::is_warn_log_line(trimmed);
+                let show = (!errors_only || err || warn)
+                    && filter_lower
+                        .as_deref()
+                        .is_none_or(|needle| trimmed.to_ascii_lowercase().contains(needle));
+                if show {
+                    if err {
+                        println!("{}", crate::log::clr("\x1b[91m", trimmed));
+                    } else if warn {
+                        println!("{}", crate::log::clr("\x1b[93m", trimmed));
+                    } else {
+                        println!("{trimmed}");
+                    }
+                }
+                buf.clear();
+            }
+        }
+    }
+}
+
+fn cmd_options(
+    game_dir: &std::path::Path,
+    mc_version: Option<String>,
+    raw_pairs: &[String],
+    preset: Option<&str>,
+    filter: Option<&str>,
+    json: bool,
+) {
+    let instance = resolve_mc_version_quiet(mc_version, game_dir, json);
+    let manager = ContentManager::new(game_dir);
+    let mut updated = 0usize;
+
+    if let Some(preset_name) = preset {
+        let applied = manager
+            .apply_options_preset(&instance, preset_name)
+            .unwrap_or_else(|e| crate::die!(format!("Cannot apply preset: {e}")));
+        updated += applied.len();
+    }
+
+    if !raw_pairs.is_empty() {
+        let mut pairs = Vec::with_capacity(raw_pairs.len());
+        for entry in raw_pairs {
+            let Some((key, val)) = entry.split_once('=').or_else(|| entry.split_once(':')) else {
+                crate::die!(format!(
+                    "Invalid option '{entry}'. Expected key=value (e.g. renderDistance=16)."
+                ));
+            };
+            pairs.push((key.trim().to_string(), val.trim().to_string()));
+        }
+        updated += manager
+            .set_game_options(&instance, &pairs)
+            .unwrap_or_else(|e| crate::die!(format!("Cannot update options.txt: {e}")));
+    }
+
+    let options = manager
+        .read_game_options(&instance)
+        .unwrap_or_else(|e| crate::die!(format!("Cannot read options.txt: {e}")));
+    let filter_lower = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let filtered: std::collections::BTreeMap<String, String> = options
+        .iter()
+        .filter(|(k, v)| {
+            filter_lower.as_deref().is_none_or(|needle| {
+                k.to_ascii_lowercase().contains(needle) || v.to_ascii_lowercase().contains(needle)
+            })
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "instance": instance,
+                "updated": updated,
+                "preset": preset,
+                "total": filtered.len(),
+                "options": filtered,
+            }))
+            .unwrap_or_default()
+        );
+        return;
+    }
+
+    crate::log::header(&format!("Minecraft Options · {instance}"));
+    if updated > 0 {
+        crate::success!("Updated {updated} option(s) in versions/{instance}/options.txt");
+    }
+    if filtered.is_empty() {
+        crate::warn_msg!("No options found (start Minecraft once or pass key=value / --preset).");
+        return;
+    }
+    if filter_lower.is_none() && raw_pairs.is_empty() && preset.is_none() {
+        // Show curated key settings first when unfiltered for clean readability.
+        const KEY_FIELDS: &[&str] = &[
+            "lang",
+            "renderDistance",
+            "simulationDistance",
+            "maxFps",
+            "fov",
+            "gamma",
+            "graphicsMode",
+            "fullscreen",
+            "guiScale",
+            "enableVsync",
+            "particles",
+            "renderClouds",
+            "resourcePacks",
+            "shaderPack",
+        ];
+        let mut shown = 0usize;
+        for &key in KEY_FIELDS {
+            if let Some(val) = filtered.get(key) {
+                println!("  {:<22} {}", key, val);
+                shown += 1;
+            }
+        }
+        if shown == 0 {
+            for (k, v) in filtered.iter().take(25) {
+                println!("  {:<22} {}", k, v);
+            }
+        }
+        crate::info!(
+            "Showing {}/{} options (use --filter <key> or --json for all; pass key=value or --preset performance|balanced|quality to edit).",
+            shown.max(filtered.len().min(25)),
+            filtered.len()
+        );
+    } else {
+        for (k, v) in &filtered {
+            println!("  {:<24} {}", k, v);
+        }
+        crate::info!("{} option(s) matched.", filtered.len());
+    }
+}
+
+fn cmd_stats(game_dir: &std::path::Path, json: bool) {
+    let stats = maintenance::collect_disk_stats(game_dir);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&stats).unwrap_or_default()
+        );
+        return;
+    }
+    crate::log::header("Disk Usage & Playtime Summary");
+    let total = stats.total_bytes.max(1) as f64;
+    for (label, bytes) in [
+        ("Instances (versions/)", stats.versions_bytes),
+        ("Libraries", stats.libraries_bytes),
+        ("Assets", stats.assets_bytes),
+        ("Java runtimes", stats.java_bytes),
+        ("Natives", stats.natives_bytes),
+        ("Backups", stats.backups_bytes),
+        ("Modpacks", stats.modpacks_bytes),
+    ] {
+        let pct = bytes as f64 / total * 100.0;
+        println!(
+            "  {:<24} {:>10}  ({:>5.1}%)",
+            label,
+            format_size(bytes),
+            pct
+        );
+    }
+    println!("  {}", "─".repeat(46));
+    println!(
+        "  {:<24} {:>10}  · {} instance(s) · {} mod(s)",
+        "Total",
+        format_size(stats.total_bytes),
+        stats.instances.len(),
+        stats.total_mods
+    );
+    println!(
+        "  {:<24} {} across {} launch(es)",
+        "Playtime",
+        crate::tui::theme::format_playtime(stats.total_play_time_secs, false),
+        stats.total_launches
+    );
+    if !stats.instances.is_empty() {
+        println!();
+        for inst in &stats.instances {
+            let loaders = if inst.loaders.is_empty() {
+                "vanilla".to_string()
+            } else {
+                inst.loaders.join("+")
+            };
+            println!(
+                "  {:<24} {:>9} (saves {:>7})  {:<12}  {} mods  {}",
+                crate::tui::theme::truncate_chars(&inst.id, 24),
+                format_size(inst.total_bytes),
+                format_size(inst.saves_bytes),
+                loaders,
+                inst.mods_enabled + inst.mods_disabled,
+                crate::tui::theme::format_playtime(inst.play_time_secs, false)
+            );
+        }
     }
 }
 

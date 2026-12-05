@@ -880,6 +880,111 @@ impl ContentManager {
         self.forget_shader_meta(id, file)?;
         Ok(size)
     }
+
+    /// Read all `key:value` entries from `versions/<id>/options.txt`.
+    pub fn read_game_options(&self, id: &str) -> AppResult<BTreeMap<String, String>> {
+        let path = self.options_path(id)?;
+        let lines = read_lines_checked(&path)?.unwrap_or_default();
+        let mut map = BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    map.insert(key.to_string(), v.trim().to_string());
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    /// Atomically update one or more `key=value` entries in `versions/<id>/options.txt`,
+    /// preserving all unrelated keys verbatim.
+    pub fn set_game_options(&self, id: &str, pairs: &[(String, String)]) -> AppResult<usize> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        for (key, value) in pairs {
+            if key.trim().is_empty()
+                || key.contains(':')
+                || key.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(AppError::Generic(format!(
+                    "Invalid options.txt key: {key:?}"
+                )));
+            }
+            if value
+                .chars()
+                .any(|c| c == '\n' || c == '\r' || c.is_control())
+            {
+                return Err(AppError::Generic(format!(
+                    "Invalid control character in value for '{key}'"
+                )));
+            }
+        }
+        let path = self.options_path(id)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut lines = read_lines_checked(&path)?.unwrap_or_default();
+        for (key, value) in pairs {
+            set_scalar(&mut lines, key.trim(), value.trim());
+        }
+        write_lines(&path, &lines)?;
+        Ok(pairs.len())
+    }
+
+    /// Apply a curated `options.txt` preset (`performance`, `balanced`, `quality`).
+    pub fn apply_options_preset(&self, id: &str, preset: &str) -> AppResult<Vec<(String, String)>> {
+        let pairs: Vec<(&str, &str)> = match preset.trim().to_ascii_lowercase().as_str() {
+            "performance" | "fps" | "fast" => vec![
+                ("renderDistance", "8"),
+                ("simulationDistance", "6"),
+                ("maxFps", "260"),
+                ("graphicsMode", "0"),
+                ("particles", "2"),
+                ("renderClouds", "\"false\""),
+                ("ao", "false"),
+                ("entityShadows", "false"),
+                ("enableVsync", "false"),
+                ("mipmapLevels", "2"),
+            ],
+            "balanced" | "default" => vec![
+                ("renderDistance", "12"),
+                ("simulationDistance", "10"),
+                ("maxFps", "120"),
+                ("graphicsMode", "1"),
+                ("particles", "1"),
+                ("renderClouds", "\"fast\""),
+                ("ao", "true"),
+                ("entityShadows", "true"),
+                ("enableVsync", "true"),
+                ("mipmapLevels", "4"),
+            ],
+            "quality" | "fancy" | "high" => vec![
+                ("renderDistance", "20"),
+                ("simulationDistance", "12"),
+                ("maxFps", "144"),
+                ("graphicsMode", "2"),
+                ("particles", "0"),
+                ("renderClouds", "\"true\""),
+                ("ao", "true"),
+                ("entityShadows", "true"),
+                ("enableVsync", "true"),
+                ("mipmapLevels", "4"),
+            ],
+            other => {
+                return Err(AppError::Generic(format!(
+                    "Unknown options preset '{other}' (use: performance, balanced, quality)"
+                )))
+            }
+        };
+        let owned: Vec<(String, String)> = pairs
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        self.set_game_options(id, &owned)?;
+        Ok(owned)
+    }
 }
 
 fn now_epoch() -> u64 {

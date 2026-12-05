@@ -7,6 +7,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
+use serde::Serialize;
+
 use crate::error::{AppError, AppResult};
 use crate::instance::InstanceManager;
 use crate::mod_manager::ModManager;
@@ -688,4 +691,115 @@ pub fn inspect_instances(game_dir: &Path, deep: bool) -> Vec<InstanceHealth> {
         results.push(InstanceHealth { id, issues });
     }
     results
+}
+
+// ─── disk usage & playtime stats ──────────────────────────────────
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct InstanceStatRow {
+    pub id: String,
+    pub base: String,
+    pub loaders: Vec<String>,
+    pub total_bytes: u64,
+    pub saves_bytes: u64,
+    pub mods_enabled: usize,
+    pub mods_disabled: usize,
+    pub play_time_secs: u64,
+    pub launch_count: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DiskStats {
+    pub total_bytes: u64,
+    pub versions_bytes: u64,
+    pub libraries_bytes: u64,
+    pub assets_bytes: u64,
+    pub java_bytes: u64,
+    pub natives_bytes: u64,
+    pub backups_bytes: u64,
+    pub modpacks_bytes: u64,
+    pub total_play_time_secs: u64,
+    pub total_launches: u64,
+    pub total_mods: usize,
+    pub instances: Vec<InstanceStatRow>,
+}
+
+/// Collect a full disk-usage and playtime breakdown across the game directory.
+pub fn collect_disk_stats(game_dir: &Path) -> DiskStats {
+    let dir_names = [
+        "libraries",
+        "assets",
+        "java",
+        "natives",
+        "backups",
+        "modpacks",
+    ];
+    let bucket_sizes: Vec<u64> = dir_names
+        .par_iter()
+        .map(|name| {
+            let path = game_dir.join(name);
+            if path.exists() {
+                crate::instance::dir_size(&path)
+            } else {
+                0
+            }
+        })
+        .collect();
+
+    let details = InstanceManager::new(game_dir).list();
+    let mut instances: Vec<InstanceStatRow> = details
+        .into_iter()
+        .map(|d| InstanceStatRow {
+            id: d.id,
+            base: d.base,
+            loaders: d.loaders,
+            total_bytes: d.total_size,
+            saves_bytes: d.saves_size,
+            mods_enabled: d.mods_enabled,
+            mods_disabled: d.mods_disabled,
+            play_time_secs: d.play_time_secs,
+            launch_count: d.launch_count,
+        })
+        .collect();
+    instances.sort_by(|a, b| {
+        b.total_bytes
+            .cmp(&a.total_bytes)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let versions_bytes: u64 = instances.iter().map(|r| r.total_bytes).sum();
+    let total_play_time_secs: u64 = instances.iter().map(|r| r.play_time_secs).sum();
+    let total_launches: u64 = instances.iter().map(|r| r.launch_count).sum();
+    let total_mods: usize = instances
+        .iter()
+        .map(|r| r.mods_enabled + r.mods_disabled)
+        .sum();
+    let libraries_bytes = bucket_sizes[0];
+    let assets_bytes = bucket_sizes[1];
+    let java_bytes = bucket_sizes[2];
+    let natives_bytes = bucket_sizes[3];
+    let backups_bytes = bucket_sizes[4];
+    let modpacks_bytes = bucket_sizes[5];
+    let total_bytes = versions_bytes
+        + libraries_bytes
+        + assets_bytes
+        + java_bytes
+        + natives_bytes
+        + backups_bytes
+        + modpacks_bytes;
+
+    DiskStats {
+        total_bytes,
+        versions_bytes,
+        libraries_bytes,
+        assets_bytes,
+        java_bytes,
+        natives_bytes,
+        backups_bytes,
+        modpacks_bytes,
+        total_play_time_secs,
+        total_launches,
+        total_mods,
+        instances,
+    }
 }

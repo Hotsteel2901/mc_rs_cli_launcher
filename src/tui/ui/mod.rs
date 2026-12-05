@@ -238,7 +238,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
                 Style::default().fg(p.cyan).bg(p.surface),
             ));
             mid.push(Span::styled(
-                theme::truncate_chars(version, 16),
+                theme::truncate_width(version, 18),
                 Style::default()
                     .fg(p.text)
                     .bg(p.surface)
@@ -274,7 +274,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
         ),
         Span::styled(
             if has_account {
-                theme::truncate_chars(&account_name(app), 16)
+                theme::truncate_width(&account_name(app), 16)
             } else {
                 lang.pick("no account", "无账号").to_string()
             },
@@ -506,6 +506,23 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
             };
             frame.render_widget(Block::default().style(Style::default().bg(bg)), row);
             let title = screen.title(lang);
+            let badge_info: Option<(String, Color)> = match screen {
+                Screen::Mods if !app.mod_updates.is_empty() => {
+                    Some((format!("↑{}", app.mod_updates.len()), p.gold))
+                }
+                Screen::Versions if !app.versions.is_empty() => {
+                    Some((format!("{}", app.versions.len()), p.text_faint))
+                }
+                Screen::Logs => {
+                    let errs = app
+                        .logs
+                        .iter()
+                        .filter(|entry| entry.level == LogLevel::Error)
+                        .count();
+                    (errs > 0).then(|| (format!("!{errs}"), p.red))
+                }
+                _ => None,
+            };
             let key_str = format!("{} ", screen.shortcut());
             let mut spans = vec![
                 Span::styled(
@@ -536,7 +553,31 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
                 ),
             ];
             let used = 4 + theme::display_width(title);
-            if used + key_str.len() < row.width as usize {
+            let badge_w = badge_info
+                .as_ref()
+                .map(|(txt, _)| theme::display_width(txt) + 1)
+                .unwrap_or(0);
+            if used + badge_w + key_str.len() < row.width as usize {
+                spans.push(Span::styled(
+                    " ".repeat(row.width as usize - used - badge_w - key_str.len()),
+                    Style::default().bg(bg),
+                ));
+                if let Some((txt, bcol)) = badge_info {
+                    spans.push(Span::styled(
+                        format!("{txt} "),
+                        Style::default()
+                            .fg(bcol)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                spans.push(Span::styled(
+                    key_str,
+                    Style::default()
+                        .fg(if active { color } else { p.text_faint })
+                        .bg(bg),
+                ));
+            } else if used + key_str.len() < row.width as usize {
                 spans.push(Span::styled(
                     " ".repeat(row.width as usize - used - key_str.len()),
                     Style::default().bg(bg),
@@ -631,20 +672,30 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let lang = app.lang();
     let mut spans: Vec<Span<'static>> = Vec::new();
     if app.search.open {
-        match app.search.focus {
-            SearchFocus::Input => {
-                spans.extend(hint("type", lang.pick("query", "查询"), p.surface));
-                spans.extend(hint("enter", lang.pick("search", "搜索"), p.surface));
-                spans.extend(hint("tab", lang.pick("results", "结果"), p.surface));
+        if app.search.detail.open {
+            spans.extend(hint("↑↓", lang.pick("version", "选版本"), p.surface));
+            spans.extend(hint("enter", lang.pick("install", "安装"), p.surface));
+            spans.extend(hint("R", lang.pick("★ rec", "★ 推荐"), p.surface));
+            spans.extend(hint("m/l/c/s/a", lang.pick("filter", "筛选"), p.surface));
+            spans.extend(hint("d/g", lang.pick("dep", "依赖"), p.surface));
+            spans.extend(hint("esc", lang.pick("back", "返回"), p.surface));
+        } else {
+            match app.search.focus {
+                SearchFocus::Input => {
+                    spans.extend(hint("type", lang.pick("query", "查询"), p.surface));
+                    spans.extend(hint("enter", lang.pick("search", "搜索"), p.surface));
+                    spans.extend(hint("tab", lang.pick("results", "结果"), p.surface));
+                }
+                SearchFocus::Results => {
+                    spans.extend(hint("↑↓", lang.pick("select", "选择"), p.surface));
+                    spans.extend(hint("enter", lang.pick("detail", "详情"), p.surface));
+                    spans.extend(hint("I", lang.pick("quick install", "快捷安装"), p.surface));
+                    spans.extend(hint("t", lang.pick("type", "切类型"), p.surface));
+                    spans.extend(hint("o", lang.pick("web", "网页"), p.surface));
+                }
             }
-            SearchFocus::Results => {
-                spans.extend(hint("↑↓", lang.pick("select", "选择"), p.surface));
-                spans.extend(hint("enter", lang.pick("install", "安装"), p.surface));
-                spans.extend(hint("o", lang.pick("open", "打开"), p.surface));
-                spans.extend(hint("tab", lang.pick("edit", "编辑"), p.surface));
-            }
+            spans.extend(hint("esc", lang.pick("close", "关闭"), p.surface));
         }
-        spans.extend(hint("esc", lang.pick("close", "关闭"), p.surface));
     } else if app.modal.is_some() {
         spans.extend(hint("↑↓", lang.pick("move", "移动"), p.surface));
         spans.extend(hint("enter", lang.pick("confirm", "确认"), p.surface));
@@ -662,21 +713,23 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 ("n", lang.pick("new version", "新版本")),
                 ("i", lang.pick("loader", "加载器")),
                 ("s", lang.pick("mods", "模组")),
+                ("t/d", lang.pick("speed/doc", "测速/诊断")),
                 (":", lang.pick("commands", "命令")),
             ],
             Screen::Versions => vec![
                 ("enter", lang.pick("play", "启动")),
-                ("v", lang.pick("active", "活跃")),
+                ("f", lang.pick("filter", "筛选")),
+                ("o", lang.pick("options", "选项")),
                 ("K", lang.pick("config", "配置")),
-                ("I", lang.pick("import", "导入")),
-                ("B", lang.pick("backup", "备份")),
-                ("i", lang.pick("loader", "加载器")),
+                ("L", lang.pick("logs", "日志")),
+                ("I/B", lang.pick("pack/bak", "导入/备份")),
             ],
             Screen::Mods => vec![
                 ("space", lang.pick("toggle", "启停")),
-                ("x", lang.pick("remove", "卸载")),
+                ("f", lang.pick("filter", "筛选")),
+                ("E/D", lang.pick("all on/off", "全开/全关")),
                 ("s", lang.pick("browse", "浏览")),
-                ("u", lang.pick("updates", "更新")),
+                ("u/U", lang.pick("updates", "更新")),
                 ("O", lang.pick("optimize", "优化")),
             ],
             Screen::Content => match app.content_kind {
@@ -710,8 +763,10 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             ],
             Screen::Logs => vec![
                 ("↑↓", lang.pick("scroll", "滚动")),
-                ("g / G", lang.pick("top / follow", "顶部 / 跟随")),
+                ("/", lang.pick("filter", "筛选")),
+                ("e", lang.pick("level", "级别")),
                 ("f", lang.pick("follow", "跟随")),
+                ("w", lang.pick("export", "导出")),
                 ("c", lang.pick("clear", "清空")),
             ],
             Screen::About => vec![
@@ -721,9 +776,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             Screen::Tools => vec![
                 ("↑↓", lang.pick("select", "选择")),
                 ("enter", lang.pick("run", "运行")),
-                ("d", lang.pick("doctor", "诊断")),
-                ("t", lang.pick("speedtest", "测速")),
-                ("p", lang.pick("prune", "清理")),
+                ("d/t", lang.pick("doc/speed", "诊断/测速")),
+                ("S/L", lang.pick("ping/log", "测服/日志")),
+                ("u", lang.pick("stats", "占用")),
             ],
         });
         let budget = area.width.saturating_sub(24) as usize;
@@ -1425,7 +1480,7 @@ pub fn log_line(log: &LogLine, width: u16) -> Line<'static> {
             Style::default().fg(color).bg(p.surface),
         ),
         Span::styled(
-            theme::truncate_chars(&log.text, text_width),
+            theme::truncate_width(&log.text, text_width),
             Style::default()
                 .fg(if log.level == LogLevel::Debug {
                     p.text_faint
@@ -2776,5 +2831,291 @@ mod tests {
             panic!("input modal missing");
         };
         assert_eq!(input.value(), pack.display().to_string());
+    }
+
+    #[test]
+    fn login_modal_descriptions_and_narrow_about_screen_are_not_clipped() {
+        let (mut app, _dir) = app_with_data();
+        app.splash_until = None;
+
+        // Login modal must show full descriptions for both Browser and Device code.
+        app.modal = Some(Modal::Login { selected: 0 });
+        let login_text = render_at(&mut app, 100, 30);
+        assert!(
+            login_text.contains("Opens your default browser"),
+            "Browser description clipped: {login_text}"
+        );
+        assert!(
+            login_text.contains("microsoft.com/link"),
+            "Device code description clipped: {login_text}"
+        );
+        app.modal = None;
+
+        // About screen must keep both repo URLs on narrow terminals instead of dropping lines.
+        app.screen = Screen::About;
+        let narrow_about = render_at(&mut app, 60, 22);
+        assert!(narrow_about.contains("github.com"), "{narrow_about}");
+        assert!(narrow_about.contains("codeberg.org"), "{narrow_about}");
+    }
+
+    #[test]
+    fn new_tools_views_and_narrow_stacked_layouts_render_in_en_and_zh() {
+        let (mut app, _dir) = app_with_data();
+        app.splash_until = None;
+        app.screen = Screen::Tools;
+
+        // Tool 8: Server Ping & Bookmarks
+        app.server_pings = vec![crate::servers::ServerPingEntry {
+            name: "测试生存服".into(),
+            address: "127.0.0.1:25565".into(),
+            source: "launcher".into(),
+            status: Some(crate::ping::ServerStatus {
+                host: "127.0.0.1".into(),
+                port: 25565,
+                version_name: "Paper 1.21.4".into(),
+                protocol: 769,
+                players_online: 12,
+                players_max: 100,
+                motd: "Welcome!".into(),
+                latency_ms: 24,
+                sample_players: Vec::new(),
+            }),
+            error: None,
+        }];
+        app.tools_cursor = 8;
+        let srv_en = render_at(&mut app, 110, 32);
+        assert!(srv_en.contains("24ms"), "{srv_en}");
+        assert!(srv_en.contains("12/100"), "{srv_en}");
+
+        // Tool 9: Game Log Viewer
+        app.game_log = Some(crate::diagnose::InstanceLogSnapshot {
+            path: app.game_dir.join("versions/1.21.4/logs/latest.log"),
+            total_lines: 3,
+            lines: vec![
+                "[12:00:00] [main/INFO]: Starting Minecraft".into(),
+                "[12:00:01] [main/WARN]: Low memory".into(),
+                "[12:00:02] [main/ERROR]: Failed to load mixin".into(),
+            ],
+            error_count: 1,
+            warn_count: 1,
+        });
+        app.tools_cursor = 9;
+        let log_en = render_at(&mut app, 110, 32);
+        assert!(log_en.contains("Failed to load mixin"), "{log_en}");
+        assert!(log_en.contains("1E/1W"), "{log_en}");
+
+        // Tool 10: Disk Usage & Playtime
+        app.disk_stats = Some(crate::maintenance::DiskStats {
+            total_bytes: 500 * 1024 * 1024,
+            versions_bytes: 300 * 1024 * 1024,
+            assets_bytes: 150 * 1024 * 1024,
+            libraries_bytes: 50 * 1024 * 1024,
+            total_play_time_secs: 3720,
+            total_launches: 7,
+            total_mods: 2,
+            instances: vec![crate::maintenance::InstanceStatRow {
+                id: "1.21.4".into(),
+                base: "1.21.4".into(),
+                loaders: vec!["fabric".into()],
+                total_bytes: 300 * 1024 * 1024,
+                saves_bytes: 20 * 1024 * 1024,
+                mods_enabled: 2,
+                mods_disabled: 0,
+                play_time_secs: 3720,
+                launch_count: 7,
+            }],
+            ..Default::default()
+        });
+        app.tools_cursor = 10;
+        let stats_en = render_at(&mut app, 110, 32);
+        assert!(stats_en.contains("500.0 MiB"), "{stats_en}");
+        assert!(stats_en.contains("TOP INSTANCES"), "{stats_en}");
+
+        // Chinese rendering & narrow stacked layout (60x20, 52x16) across master-detail screens.
+        app.settings.language = "zh".into();
+        let stats_zh: String = render_at(&mut app, 110, 32)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(stats_zh.contains("占用最高的实例"), "{stats_zh}");
+
+        for screen in [
+            Screen::Versions,
+            Screen::Mods,
+            Screen::Content,
+            Screen::Accounts,
+            Screen::Tools,
+            Screen::Logs,
+        ] {
+            app.screen = screen;
+            for (w, h) in [(60, 20), (52, 16)] {
+                let text = render_at(&mut app, w, h);
+                assert!(!text.trim().is_empty(), "{screen:?} at {w}x{h} empty");
+            }
+        }
+    }
+
+    #[test]
+    fn resource_search_tabs_and_detail_page_render_in_en_and_zh_at_all_sizes() {
+        use std::collections::HashMap;
+        let (mut app, _dir) = app_with_data();
+        app.splash_until = None;
+        app.search.open = true;
+        app.search.kind = crate::discover::DiscoverKind::Mods;
+        app.search.focus = SearchFocus::Results;
+        app.search.results = vec![crate::tui::app::SearchHit {
+            slug: "sodium".into(),
+            title: "Sodium".into(),
+            author: "jellysquid3".into(),
+            description: "Modern rendering engine for Minecraft".into(),
+            downloads: 12_500_000,
+            categories: "optimization".into(),
+            loaders: vec!["fabric".into()],
+            installed: false,
+            installed_version: None,
+        }];
+
+        // 1. Discover search overlay renders all 5 resource tabs & registers mouse hitboxes.
+        let search_en = render_at(&mut app, 120, 36);
+        assert!(search_en.contains("Mods"), "{search_en}");
+        assert!(search_en.contains("Resource packs"), "{search_en}");
+        assert!(search_en.contains("Shaders"), "{search_en}");
+        assert!(search_en.contains("Data packs"), "{search_en}");
+        assert!(search_en.contains("Modpacks"), "{search_en}");
+        for tab_idx in 0..5 {
+            assert!(
+                find_action(&mut app, 120, 36, |a| {
+                    matches!(a, MouseAction::SearchKindTab(i) if i == tab_idx)
+                })
+                .is_some(),
+                "missing SearchKindTab({tab_idx})"
+            );
+        }
+
+        // 2. Populate ProjectDetail and open the HMCL/PCL2-style detail page.
+        let project = serde_json::json!({
+            "id": "AANobbMI",
+            "slug": "sodium",
+            "project_type": "mod",
+            "title": "Sodium",
+            "description": "Fast rendering engine with high FPS",
+            "downloads": 12_500_000,
+            "followers": 88_000,
+            "license": { "id": "LGPL-3.0" },
+            "client_side": "required",
+            "server_side": "unsupported"
+        });
+        let versions = vec![
+            serde_json::json!({
+                "id": "v-rec",
+                "name": "Sodium 0.6.0",
+                "version_number": "0.6.0+mc1.21.4",
+                "version_type": "release",
+                "date_published": "2025-02-20T10:00:00Z",
+                "downloads": 250_000,
+                "game_versions": ["1.21.4", "1.21.3"],
+                "loaders": ["fabric", "quilt"],
+                "files": [{ "filename": "sodium-0.6.0.jar", "size": 1_048_576, "primary": true }],
+                "dependencies": [
+                    { "project_id": "P7dR8mSH", "dependency_type": "required" },
+                    { "project_id": "mOgUt4GM", "dependency_type": "optional" }
+                ],
+                "changelog": "- Faster chunk rebuilds\n- Reduced frame spikes"
+            }),
+            serde_json::json!({
+                "id": "v-old",
+                "name": "Sodium 0.5.8",
+                "version_number": "0.5.8+mc1.20.4",
+                "version_type": "release",
+                "date_published": "2024-06-01T10:00:00Z",
+                "downloads": 900_000,
+                "game_versions": ["1.20.4"],
+                "loaders": ["fabric"],
+                "files": [{ "filename": "sodium-0.5.8.jar", "size": 850_000, "primary": true }],
+                "dependencies": []
+            }),
+        ];
+        let mut dep_meta = HashMap::new();
+        dep_meta.insert(
+            "P7dR8mSH".into(),
+            serde_json::json!({ "id": "P7dR8mSH", "slug": "fabric-api", "title": "Fabric API" }),
+        );
+        dep_meta.insert(
+            "mOgUt4GM".into(),
+            serde_json::json!({ "id": "mOgUt4GM", "slug": "modmenu", "title": "Mod Menu" }),
+        );
+        let installed = HashMap::new();
+        let detail = crate::discover::build_project_detail(
+            &project,
+            &versions,
+            &dep_meta,
+            &installed,
+            Some("1.21.4"),
+            Some("fabric"),
+            crate::content::ShaderLoaderStatus::default(),
+        );
+        app.search.detail.open = true;
+        app.search.detail.slug = "sodium".into();
+        app.search.detail.title = "Sodium".into();
+        app.search.detail.compatible_only = false;
+        app.search.detail.detail = Some(detail);
+        app.search.detail.select_recommended_if_visible();
+
+        let en = render_at(&mut app, 120, 40);
+        assert!(en.contains("Sodium"), "{en}");
+        assert!(en.contains("0.6.0+mc1.21.4"), "{en}");
+        assert!(en.contains("★"), "{en}");
+        assert!(en.contains("Fabric API"), "{en}");
+        assert!(en.contains("fabric"), "{en}");
+        assert!(en.contains("1.21.4"), "{en}");
+
+        // Verify clickable detail hitboxes exist.
+        assert!(find_action(&mut app, 120, 40, |a| matches!(a, MouseAction::DetailBack)).is_some());
+        assert!(find_action(&mut app, 120, 40, |a| matches!(
+            a,
+            MouseAction::DetailFilterMc
+        ))
+        .is_some());
+        assert!(find_action(&mut app, 120, 40, |a| matches!(
+            a,
+            MouseAction::DetailFilterLoader
+        ))
+        .is_some());
+        assert!(find_action(&mut app, 120, 40, |a| matches!(
+            a,
+            MouseAction::DetailVersionRow(0)
+        ))
+        .is_some());
+        assert!(find_action(&mut app, 120, 40, |a| matches!(
+            a,
+            MouseAction::DetailInspectDep(0)
+        ))
+        .is_some());
+        assert!(find_action(&mut app, 120, 40, |a| matches!(
+            a,
+            MouseAction::DetailInstallSelected
+        ))
+        .is_some());
+        assert!(find_action(&mut app, 120, 40, |a| matches!(
+            a,
+            MouseAction::DetailInstallRecommended
+        ))
+        .is_some());
+
+        // Chinese localization & responsive narrow/tiny sizes.
+        app.settings.language = "zh".into();
+        let zh: String = render_at(&mut app, 120, 40)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(zh.contains("资源详情"), "{zh}");
+        assert!(zh.contains("智能推荐"), "{zh}");
+        assert!(zh.contains("依赖列表"), "{zh}");
+        assert!(zh.contains("FabricAPI"), "{zh}");
+
+        for (w, h) in [(80, 24), (60, 20), (52, 16)] {
+            let text = render_at(&mut app, w, h);
+            assert!(!text.trim().is_empty(), "detail page empty at {w}x{h}");
+        }
     }
 }

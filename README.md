@@ -47,9 +47,19 @@ hot-rs-launcher config -v 1.21.4 --ram 6G --gc zgc --fullscreen --server play.ex
 hot-rs-launcher config -v 1.21.4 --json
 hot-rs-launcher config -v 1.21.4 --reset
 
-# 镜像测速与服务器状态探测（原生 SLP 协议）
+# 镜像测速、服务器书签与状态探测（原生 SLP 协议）
 hot-rs-launcher speedtest
 hot-rs-launcher ping mc.hypixel.net --json
+hot-rs-launcher add-server play.example.org --name "生存服"
+hot-rs-launcher servers --ping --json
+
+# 实例日志、options.txt 预设、模组元信息与磁盘统计
+hot-rs-launcher logs -v 1.21.4 --lines 80 --errors --filter Mixin
+hot-rs-launcher logs -v 1.21.4 --follow
+hot-rs-launcher options -v 1.21.4 --preset performance renderDistance=12
+hot-rs-launcher list-mods -v 1.21.4 --detail --json
+hot-rs-launcher disable-mod -v 1.21.4 --all
+hot-rs-launcher stats --json
 
 # Microsoft 账号
 hot-rs-launcher login --dir ./minecraft
@@ -103,8 +113,9 @@ hot-rs-launcher tui --mode expert --theme tokyo       # 专家模式 / Tokyo Nig
   - `standard`（标准模式）：清爽均衡的启动台、4 张状态卡、物理内存使用条与快捷操作栏；
   - `expert`（专家模式）：自动跳过开场动画，直接展示高密度遥测卡片与实时等效 CLI 命令栏（`$ hot-rs-launcher play ...`）。
 - **五套现代配色主题（`--theme` 或即时切换）**：`emerald`（翡翠深灰）、`catppuccin`（Catppuccin Mocha）、`tokyo`（Tokyo Night）、`nord`（北欧冰蓝）、`classic`（经典暗色）。
-- **全局命令面板（`Ctrl+P` 或 `:`）**：在任意界面模糊搜索并执行启动、下载、切主题/模式/语言、镜像测速、环境诊断、修复、缓存清理、Java 安装等 30+ 项操作。
-- **全新工具与维护中心（`9` 直达）**：内置环境自检（`Doctor`）、官方/BMCLAPI 镜像测速对比与一键应用（`Speedtest`）、快速/深度 SHA-1 修复（`Repair`）、冗余缓存只读预览与确认清理（`Prune`）、崩溃日志分析（`Diagnose`）及 Java 21/17 一键安装。
+- **全局命令面板（`Ctrl+P` 或 `:`）**：在任意界面模糊搜索并执行启动、下载、切主题/模式/语言、镜像测速、环境诊断、修复、缓存清理、Java 安装、服务器测速、查看游戏日志、磁盘统计、编辑 `options.txt`、批量启停模组、导出活动日志等 35+ 项操作。
+- **全新工具与维护中心（`9` 直达）**：内置环境自检（`Doctor`）、官方/BMCLAPI 镜像测速对比与一键应用（`Speedtest`）、快速/深度 SHA-1 修复（`Repair`）、冗余缓存只读预览与确认清理（`Prune`）、崩溃日志分析（`Diagnose`）、Java 21/17 一键安装、**服务器书签与并发 SLP 测速（`S`）**、**实例游戏日志查看器（`L`）**与**工作区磁盘占用/游玩统计（`u`）**。
+- **响应式排版、CJK 对齐与本地即时筛选**：窄终端（`<76` 列）自动将双栏视图切换为上下堆叠，所有列表使用终端显示宽度对齐汉字与表情；版本页（`f`）、模组页（`f`）与活动日志页（`/`、`e` 切换级别、`w` 导出）支持即时过滤；模组详情解析 JAR 内置元数据（名称/ID/版本/作者/简介），支持 `E`/`D` 批量启停；版本页支持 `o` 编辑 `options.txt` 与一键性能/均衡/画质预设。
 - **升级下载遥测面板**：实时展示阶段步进器、跨阶段平滑进度条、字节进度/文件计数、实时速度与 ETA、活跃并发数、镜像来源与 `CHUNKED` 分片标签、重试次数及实时吞吐 Sparkline。
 - **实例与生态管理**：版本页支持 `K` 编辑实例独立配置（RAM/自动进服/全屏/备注）、`I` 导入 `.mrpack` 或传统 `.zip` 整合包、`B` 备份实例，展示游玩时长与启动次数，完整支持 **Quilt**；设置页按 `a` 可按物理内存一键应用推荐 `-Xmx`。
 - **全局终端拖放导入资产（CLI-ONLY）**：直接从桌面文件管理器将单个或多个文件（传统 `.zip` 整合包、`.mrpack`、`.jar` 模组、世界存档、资源包、光影包、数据包、实例备份）拖放到 TUI 终端窗口，即可通过 Bracketed Paste 自动解析路径（兼容单/双引号、反斜杠转义与 UTF-8 `file://` URI）、自动识别资产类型与元数据，弹出拖放导入确认框一键导入（整合包可自动安装加载器，资源包/光影包可自动启用）。
@@ -160,9 +171,11 @@ hot-rs-launcher play -v 1.21.4 --quilt
 hot-rs-launcher search sodium --loader fabric -v 1.21.4
 hot-rs-launcher search-more sodium
 hot-rs-launcher install-mod sodium --loader fabric -v 1.21.4
-hot-rs-launcher list-mods -v 1.21.4
+hot-rs-launcher list-mods -v 1.21.4 [--detail] [--json]
 hot-rs-launcher disable-mod sodium.jar -v 1.21.4
+hot-rs-launcher disable-mod -v 1.21.4 --all
 hot-rs-launcher enable-mod sodium.jar.disabled -v 1.21.4
+hot-rs-launcher enable-mod -v 1.21.4 --all
 hot-rs-launcher uninstall-mod sodium.jar -v 1.21.4
 ```
 
@@ -274,35 +287,54 @@ hot-rs-launcher delete-resourcepack MyPack.zip -v 1.21.4 --yes
 - 资源包启用状态直接读写实例 `options.txt` 的 `resourcePacks` 列表（启用时置顶，并清理 `incompatibleResourcePacks`），不会重命名文件。`import-resourcepack` 接受 `.zip` 或文件夹并校验根目录 `pack.mcmeta`；删除时同步清理 options.txt 中的引用。
 - `--json` 可用于脚本读取存档/资源包/光影列表，以及 `list-installed`、`list-mods`、`list-java`、`list-backups`、`config`、`speedtest`、`ping`、`doctor`、`prune`、`repair`。
 
-## 资源包、光影包与优化模组
+## 资源搜索、详情页、智能推荐版本与下载
 
-### 浏览与搜索
+### 浏览与搜索（支持 5 类 Modrinth 资源）
 
 ```sh
 hot-rs-launcher search --browse -v 1.21.4
 hot-rs-launcher search sodium --limit 5 --page 2
+hot-rs-launcher search sodium -v 1.21.4 --interactive      # 交互式选中结果直接进入详情页选版本安装
 hot-rs-launcher search --browse --category optimization -v 1.21.4
-hot-rs-launcher search-resourcepacks -v 1.21.4
 hot-rs-launcher search-resourcepacks stay-true -v 1.21.4
-hot-rs-launcher search-shaders -v 1.21.4
-hot-rs-launcher search-shaders complementary --limit 5
+hot-rs-launcher search-shaders complementary -v 1.21.4
+hot-rs-launcher search-datapacks terralith -v 1.21.4
+hot-rs-launcher search-modpacks fabulously-optimized
 ```
 
 - 不提供关键词（或使用 `--browse`）时按下载量浏览热门项目；提供关键词时按相关度搜索。
+- 加上 `-I` / `--interactive`（TTY 下）可在搜索结果后直接输入编号进入详情页，浏览版本并选择安装。
 - `--page` / `--limit` 翻页，`--sort relevance|downloads|newest|updated` 排序，`--category` 过滤 Modrinth 分类（例如 `optimization`），`--json` 输出原始结果。
 - 模组结果会标注已安装版本；光影结果会从 Modrinth 的加载器分类识别 `Iris`、`OptiFine` 或 `Iris + OptiFine`。
+
+### 资源详情页与智能版本推荐（HMCL / PCL2 风格）
+
+```sh
+hot-rs-launcher detail sodium -v 1.21.4 --loader fabric              # 查看项目信息、智能推荐版本、适配 MC/加载器与依赖
+hot-rs-launcher detail sodium -v 1.21.4 --all --channel release      # 显示全部版本并仅看正式版
+hot-rs-launcher detail sodium -v 1.21.4 --filter 0.6 --json          # 筛选版本并输出结构化 JSON
+hot-rs-launcher detail sodium -v 1.21.4 --install                    # TTY 下交互式挑选版本（回车即安装 ★ 智能推荐）
+hot-rs-launcher detail stay-true -v 1.21.4 --install --yes           # 非交互直接安装 ★ 智能推荐版本
+hot-rs-launcher detail bsl -v 1.21.4 --install --mod-version <VID>   # 直接安装指定版本 ID
+```
+
+- `detail`（别名 `project`、`info`、`search-more`）一次性拉取项目完整元数据、全量发布版本，并通过一次批量请求解析所有版本的依赖真实标题与已安装状态（同时结合 Modrinth SHA-1 与本地 JAR `fabric.mod.json` / `mods.toml` / `quilt.mod.json` 元数据识别已安装前置）。
+- **智能推荐引擎（★）**：按当前实例的 Minecraft 版本（精确匹配 > 同次版本分支）、加载器（精确匹配 > Quilt 兼容 Fabric，光影额外感知 Iris / OptiFine 已装状态）、发布通道（正式版 > Beta > Alpha）、必需依赖满足度、不兼容冲突扣分以及发布时间综合打分；没有适配版本时绝不错误推荐不兼容构建。
+- 在 TTY 下运行 `detail <slug> --install`（或 `search ... -I`）支持输入编号直接安装、`d <编号>` 查看该版本的完整 MC 版本/加载器/依赖/更新日志、`a` 切换仅看适配或全部版本、直接回车安装 `★` 智能推荐版本。
 
 ### 下载与安装
 
 ```sh
-hot-rs-launcher download-resourcepack translations-for-sodium -v 1.21.4 --enable
-hot-rs-launcher download-shader bsl-shaders -v 1.21.4 --enable
-hot-rs-launcher download-shader bsl-shaders -v 1.21.4 --enable --install-loader
-hot-rs-launcher install-mod iris -v 1.21.4 --loader fabric --yes
+hot-rs-launcher download-resourcepack translations-for-sodium -v 1.21.4 --enable [--mod-version <VID>]
+hot-rs-launcher download-shader bsl-shaders -v 1.21.4 --enable [--install-loader] [--mod-version <VID>]
+hot-rs-launcher download-datapack terralith -v 1.21.4 [--mod-version <VID>]
+hot-rs-launcher download-modpack fabulously-optimized [--name my-pack] [--install-loader] [--mod-version <VID>]
+hot-rs-launcher install-mod iris -v 1.21.4 --loader fabric --yes [--mod-version <VID>]
 ```
 
-- `download-resourcepack` 下载兼容当前版本的最新资源包到 `resourcepacks/`，`--enable` 立即写入 options.txt。
-- `download-shader` 优先选择同时支持 Iris 和 OptiFine 的版本，下载到 `shaderpacks/` 并记录加载器支持；`--install-loader` 会在 Fabric/NeoForge 上安装 Iris、在 Forge 上安装 Oculus（及其必需依赖）。
+- `download-resourcepack` 下载兼容当前版本或 `--mod-version` 指定的资源包到 `resourcepacks/`，`--enable` 立即写入 `options.txt`。
+- `download-shader` 优先选择同时支持 Iris 和 OptiFine 的版本（或按 `--mod-version` 精确指定），下载到 `shaderpacks/` 并记录加载器支持；`--install-loader` 会在 Fabric/NeoForge 上安装 Iris、在 Forge 上安装 Oculus（及其必需依赖）。
+- `download-datapack` 将数据包下载到当前实例的 `datapacks/` 目录；`download-modpack` 下载 `.mrpack` 整合包并自动导入为新独立实例。
 - 只支持 OptiFine 的光影会提示手动从 optifine.net 安装；启动器不运行 OptiFine 安装器。
 - `install-mod --yes` 自动安装必需依赖，`--no-deps` 跳过依赖处理；TUI 中的模组安装默认使用自动依赖。
 
@@ -335,6 +367,12 @@ hot-rs-launcher optimize-mods -v 1.21.4 --apply --yes
 hot-rs-launcher wizard                 # 交互式 CLI 引导向导（账号/源/内存/下载）
 hot-rs-launcher speedtest [--json]     # 并发对比 Mojang Official 与 BMCLAPI 延迟与吞吐
 hot-rs-launcher ping mc.example.com [--json] # 原生 TCP SLP 协议探测服务器状态与延迟
+hot-rs-launcher servers [-v 1.21.4] [--ping] [--json] # 汇总书签/实例配置/servers.dat 并并发测服
+hot-rs-launcher add-server host:port [--name 名称]    # 保存服务器书签到 launcher_servers.json
+hot-rs-launcher remove-server host:port               # 删除服务器书签
+hot-rs-launcher logs -v 1.21.4 [--lines 80] [--errors] [--crash] [--filter 关键词] [--follow] [--json]
+hot-rs-launcher options -v 1.21.4 [--preset performance|balanced|quality] [key=value ...] [--filter 关键词] [--json]
+hot-rs-launcher stats [--json]         # 别名 disk-usage：统计各目录与实例磁盘占用、模组数与游玩时长
 hot-rs-launcher doctor                 # 平台、物理内存、目录权限、账号、实例、Java、下载源、网络、代理
 hot-rs-launcher doctor --json          # 脚本可读；有 FAIL 时退出码为 1
 hot-rs-launcher prune                  # 列出不被任何实例引用的库和资源（只预览）
@@ -372,6 +410,7 @@ hot-rs-launcher play -v 1.21.4 --dry-run
 minecraft/
   .launcher_verify.json        # 可选：校验结果缓存（可安全删除）
   launcher_accounts.json       # 非敏感账号元数据
+  launcher_servers.json        # 可选：CLI / TUI 共用的服务器书签列表
   launcher_tui.json            # 可选：TUI 偏好（语言、体验模式、主题、内存、限速、分片、源、Java 等）
   launcher_secrets.enc         # 可选：钥匙串不可用时的加密令牌（需用户同意）
   launcher_secrets.key         # 可选：上述加密文件的本地密钥（0600）

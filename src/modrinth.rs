@@ -5,6 +5,14 @@ use std::path::{Path, PathBuf};
 use crate::http;
 
 const MODRINTH_API: &str = "https://api.modrinth.com/v2";
+
+fn api_base() -> String {
+    std::env::var("MC_LAUNCHER_MODRINTH_API")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .unwrap_or_else(|| MODRINTH_API.to_string())
+}
 #[allow(dead_code)]
 const LAUNCHER_NAME: &str = "hot-rs-launcher";
 #[allow(dead_code)]
@@ -19,10 +27,11 @@ pub fn api_get_result(path: &str, params: &[(&str, &str)]) -> Result<serde_json:
     }
     let qs = serializer.finish();
 
+    let base = api_base();
     let url = if qs.is_empty() {
-        format!("{}{}", MODRINTH_API, path)
+        format!("{base}{path}")
     } else {
-        format!("{}{}?{}", MODRINTH_API, path, qs)
+        format!("{base}{path}?{qs}")
     };
 
     let (status, body) = http::http_get(&url).map_err(|e| format!("Modrinth API error: {e}"))?;
@@ -86,24 +95,11 @@ pub fn search_projects_result(
 }
 
 /// Get a single project by slug or ID.
-pub fn get_project(slug_or_id: &str) -> serde_json::Value {
-    get_project_result(slug_or_id).unwrap_or_else(|e| crate::die!(e))
-}
-
 pub fn get_project_result(slug_or_id: &str) -> Result<serde_json::Value, String> {
     api_get_result(&format!("/project/{}", slug_or_id), &[])
 }
 
 /// Get versions for a project.
-pub fn get_project_versions(
-    slug_or_id: &str,
-    loaders: Option<&[String]>,
-    game_versions: Option<&[String]>,
-) -> serde_json::Value {
-    get_project_versions_result(slug_or_id, loaders, game_versions)
-        .unwrap_or_else(|e| crate::die!(e))
-}
-
 pub fn get_project_versions_result(
     slug_or_id: &str,
     loaders: Option<&[String]>,
@@ -130,7 +126,11 @@ pub fn get_project_versions_result(
 /// Get a single version by ID.
 #[allow(dead_code)]
 pub fn get_version(version_id: &str) -> serde_json::Value {
-    api_get(&format!("/version/{}", version_id), &[])
+    get_version_result(version_id).unwrap_or_else(|e| crate::die!(e))
+}
+
+pub fn get_version_result(version_id: &str) -> Result<serde_json::Value, String> {
+    api_get_result(&format!("/version/{}", version_id), &[])
 }
 
 /// Get multiple versions by ID.
@@ -138,6 +138,56 @@ pub fn get_version(version_id: &str) -> serde_json::Value {
 pub fn get_versions(version_ids: &[&str]) -> serde_json::Value {
     let json_str = serde_json::to_string(version_ids).unwrap_or_default();
     api_get("/versions", &[("ids", &json_str)])
+}
+
+/// Batch lookup of Modrinth projects by ID (`GET /projects?ids=[...]`).
+/// Returns a map of project_id -> project object.
+pub fn get_projects_batch(
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
+    let mut map = std::collections::HashMap::new();
+    for chunk in ids.chunks(100) {
+        let ids_json = serde_json::to_string(chunk).unwrap_or_else(|_| "[]".into());
+        let value = api_get_result("/projects", &[("ids", &ids_json)])?;
+        for project in value.as_array().into_iter().flatten() {
+            if let Some(id) = project["id"].as_str() {
+                map.insert(id.to_string(), project.clone());
+            }
+        }
+    }
+    Ok(map)
+}
+
+/// Batch update lookup of Modrinth files by SHA-1 (`POST /version_files/update`).
+/// Returns a map of lower-case hash -> newest compatible version object.
+pub fn lookup_updates_by_sha1(
+    hashes: &[String],
+    loaders: &[String],
+    game_versions: &[String],
+) -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
+    let mut map = std::collections::HashMap::new();
+    for chunk in hashes.chunks(100) {
+        let body = serde_json::json!({
+            "hashes": chunk,
+            "algorithm": "sha1",
+            "loaders": loaders,
+            "game_versions": game_versions,
+        });
+        let (status, bytes) =
+            http::http_post_json(&format!("{}/version_files/update", api_base()), &body)
+                .map_err(|e| format!("Modrinth API error: {e}"))?;
+        if status != 200 {
+            return Err(format!(
+                "Modrinth returned HTTP {status} for version_files/update"
+            ));
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid response: {e}"))?;
+        for (hash, version) in value.as_object().into_iter().flatten() {
+            map.insert(hash.to_ascii_lowercase(), version.clone());
+        }
+    }
+    Ok(map)
 }
 
 /// Batch lookup of Modrinth files by SHA-1 (POST /version_files).
@@ -148,7 +198,7 @@ pub fn lookup_files_by_sha1(
     let mut map = std::collections::HashMap::new();
     for chunk in hashes.chunks(100) {
         let body = serde_json::json!({"hashes": chunk, "algorithm": "sha1"});
-        let (status, bytes) = http::http_post_json(&format!("{MODRINTH_API}/version_files"), &body)
+        let (status, bytes) = http::http_post_json(&format!("{}/version_files", api_base()), &body)
             .map_err(|e| format!("Modrinth API error: {e}"))?;
         if status != 200 {
             return Err(format!("Modrinth returned HTTP {status} for version_files"));

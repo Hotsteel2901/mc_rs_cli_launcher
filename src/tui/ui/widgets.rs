@@ -1,7 +1,8 @@
 //! Shared modern drawing primitives: calm panels, pills, meters, progress bars
 //! and text inputs backed by the active theme palette.
 
-use ratatui::layout::{Alignment, Rect};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
@@ -330,4 +331,56 @@ pub fn account_name(app: &App) -> String {
     app.current_account()
         .map(|account| account.username.clone())
         .unwrap_or_else(|| "no account".into())
+}
+
+/// Softly dim existing terminal cells behind a modal so the user keeps spatial
+/// context of the screen underneath without sacrificing modal contrast.
+pub fn dim_backdrop(buf: &mut Buffer, area: Rect, bg: Color) {
+    let area = area.intersection(buf.area);
+    for y in area.y..area.y.saturating_add(area.height) {
+        for x in area.x..area.x.saturating_add(area.width) {
+            let cell = &mut buf[(x, y)];
+            let fg = match cell.fg {
+                Color::Rgb(..) => theme::mix(cell.fg, bg, 0.72),
+                _ => theme::mix(theme::palette().text_faint, bg, 0.72),
+            };
+            let cell_bg = match cell.bg {
+                Color::Rgb(..) => theme::mix(cell.bg, bg, 0.78),
+                _ => bg,
+            };
+            cell.set_fg(fg).set_bg(cell_bg);
+        }
+    }
+}
+
+/// Responsive master-detail layout: side-by-side on medium/wide terminals
+/// (`>= 76` columns) and cleanly stacked vertically on narrow terminals so
+/// neither pane collapses into unreadable slivers.
+pub fn split_master_detail(area: Rect, left_pct: u16) -> (Rect, Rect) {
+    if area.width >= 76 || area.height < 12 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(left_pct),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .split(area);
+        (cols[0], cols[2])
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(52), Constraint::Min(6)])
+            .split(area);
+        (rows[0], rows[1])
+    }
+}
+
+/// Compact selection position indicator (`3/18`) for scrollable lists.
+pub fn scroll_tag(selected: usize, total: usize) -> String {
+    if total == 0 {
+        "0".to_string()
+    } else {
+        format!("{}/{total}", (selected + 1).min(total))
+    }
 }

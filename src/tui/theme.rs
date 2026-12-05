@@ -436,6 +436,40 @@ pub fn display_width(value: &str) -> usize {
     value.chars().map(char_width).sum()
 }
 
+/// Truncate a string to fit within `max_cells` terminal columns, respecting
+/// double-width CJK/emoji glyphs and appending `…` when trimmed.
+pub fn truncate_width(value: &str, max_cells: usize) -> String {
+    if max_cells == 0 {
+        return String::new();
+    }
+    if display_width(value) <= max_cells {
+        return value.to_string();
+    }
+    if max_cells == 1 {
+        return "…".to_string();
+    }
+    let limit = max_cells - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in value.chars() {
+        let w = char_width(ch);
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Truncate (if wider) and right-pad with spaces so the result occupies
+/// exactly `cells` terminal columns. Safe for mixed ASCII + CJK text.
+pub fn fit_width(value: &str, cells: usize) -> String {
+    let trimmed = truncate_width(value, cells);
+    pad_width(&trimmed, cells)
+}
+
 /// Pad a label to a terminal-cell width. Used for aligned key/value rows where
 /// `format!` width counts chars and would misalign CJK text.
 pub fn pad_width(value: &str, width: usize) -> String {
@@ -541,5 +575,23 @@ mod tests {
         }
         assert!((ease_out_back(0.0) - 0.0).abs() < 1e-9);
         assert!((ease_out_back(1.0) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn width_aware_truncate_and_fit_handle_cjk_and_edges() {
+        assert_eq!(truncate_width("hello", 0), "");
+        assert_eq!(truncate_width("hello", 1), "…");
+        assert_eq!(truncate_width("hello", 5), "hello");
+        assert_eq!(truncate_width("hello", 4), "hel…");
+        // Each CJK char occupies 2 cells: "我的世界" is 8 cells.
+        assert_eq!(display_width("我的世界"), 8);
+        let trimmed = truncate_width("我的世界服务器", 7);
+        assert!(display_width(&trimmed) <= 7, "got {trimmed:?}");
+        assert!(trimmed.ends_with('…'));
+        // fit_width always produces exact cell width for mixed ASCII + CJK.
+        let fitted_cjk = fit_width("生存服", 10);
+        assert_eq!(display_width(&fitted_cjk), 10);
+        let fitted_long = fit_width("超长中文服务器名称测试", 9);
+        assert_eq!(display_width(&fitted_long), 9);
     }
 }

@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Pa
 use ratatui::Frame;
 
 use crate::content::{game_mode_label, ShaderSupport};
-use crate::discover::DiscoverKind;
+use crate::discover::{DiscoverKind, MatchLevel};
 use crate::tui::app::{
     App, ContentKind, MouseAction, QuickAction, Screen, SearchFocus, TOOLS_COUNT,
 };
@@ -21,7 +21,8 @@ use crate::tui::theme;
 use crate::tui::ui::log_line;
 use crate::tui::ui::register_mouse;
 use crate::tui::ui::widgets::{
-    badge, empty_state, input_line, meter_spans, mini_panel, panel, soft_badge, solid_badge,
+    badge, empty_state, input_line, meter_spans, mini_panel, panel, scroll_tag, soft_badge,
+    solid_badge, split_master_detail,
 };
 
 pub fn render_screen(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
@@ -197,6 +198,14 @@ fn hero(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         if current.is_some_and(|row| row.has_overrides) {
             title_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
             title_spans.push(badge(lang.pick("CUSTOM", "独立配置"), p.gold, p.surface));
+        }
+        if let Some(server) = current.and_then(|row| row.server.as_deref()) {
+            title_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+            title_spans.push(soft_badge(
+                format!("@{}", theme::truncate_width(server, 22)),
+                p.cyan,
+                p.surface_alt,
+            ));
         }
         lines.push(Line::from(title_spans));
 
@@ -919,26 +928,29 @@ fn activity(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 // ── versions ──────────────────────────────────────────────────────
 
 fn versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(44),
-            Constraint::Length(1),
-            Constraint::Percentage(55),
-        ])
-        .split(area);
-    list_versions(frame, app, columns[0], t);
-    version_detail(frame, app, columns[2], t);
+    let (left, right) = split_master_detail(area, 44);
+    list_versions(frame, app, left, t);
+    version_detail(frame, app, right, t);
 }
 
 fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     let p = theme::palette();
+    let lang = app.lang();
+    let visible_indices = app.filtered_version_indices();
+    let selected_pos = visible_indices
+        .iter()
+        .position(|idx| *idx == app.version_sel)
+        .unwrap_or(0);
+    let filter_active = app.versions_filtering || !app.versions_filter.value().is_empty();
+    let count_label = if !app.versions_filter.value().is_empty() {
+        format!("{}/{}", visible_indices.len(), app.versions.len())
+    } else if !app.versions.is_empty() {
+        scroll_tag(selected_pos, visible_indices.len())
+    } else {
+        "0".into()
+    };
     let block = panel(
-        format!(
-            "{} · {}",
-            app.lang().pick("INSTALLED", "已安装"),
-            app.versions.len()
-        ),
+        format!("{} · {count_label}", lang.pick("INSTALLED", "已安装")),
         p.cyan,
         true,
         t,
@@ -951,13 +963,13 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
             frame,
             area,
             "▤",
-            app.lang().pick("No versions installed", "尚未安装版本"),
+            lang.pick("No versions installed", "尚未安装版本"),
             &[
-                app.lang().pick(
+                lang.pick(
                     "Press n to browse Minecraft versions, or I to import .mrpack.",
                     "按 n 浏览 Minecraft 版本，或按 I 导入 .mrpack 整合包。",
                 ),
-                app.lang().pick(
+                lang.pick(
                     "Downloads verify SHA-1 inline and cache automatically.",
                     "下载自动流式校验 SHA-1 并智能缓存。",
                 ),
@@ -967,11 +979,63 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         );
         return;
     }
-    let items: Vec<ListItem> = app
-        .versions
+    let list_area = if filter_active && inner.height >= 2 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        let filter_line = Line::from(
+            std::iter::once(Span::styled(
+                " ⌕ ",
+                Style::default()
+                    .fg(if app.versions_filtering {
+                        p.cyan
+                    } else {
+                        p.text_faint
+                    })
+                    .bg(p.surface_alt)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .chain(
+                input_line(
+                    &app.versions_filter,
+                    rows[0].width.saturating_sub(4),
+                    app.versions_filtering,
+                    t,
+                    p.surface_alt,
+                    lang.pick(
+                        "filter instances… (enter done · esc clear)",
+                        "筛选实例…（回车确认 · esc 清除）",
+                    ),
+                )
+                .spans,
+            )
+            .collect::<Vec<_>>(),
+        );
+        frame.render_widget(
+            Paragraph::new(filter_line).style(Style::default().bg(p.surface_alt)),
+            rows[0],
+        );
+        rows[1]
+    } else {
+        inner
+    };
+    if visible_indices.is_empty() {
+        empty_state(
+            frame,
+            list_area,
+            "⌕",
+            lang.pick("No matching instances", "没有匹配的实例"),
+            &[lang.pick("Press esc to clear the filter.", "按 esc 清除筛选条件。")],
+            p.cyan,
+            t,
+        );
+        return;
+    }
+    let items: Vec<ListItem> = visible_indices
         .iter()
-        .enumerate()
-        .map(|(index, row)| {
+        .map(|&index| {
+            let row = &app.versions[index];
             let active = app
                 .settings
                 .active_version
@@ -983,7 +1047,7 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
             } else {
                 p.surface
             };
-            let width = inner.width as usize;
+            let width = list_area.width as usize;
             let marker = if active {
                 "●"
             } else if row.has_overrides {
@@ -1000,13 +1064,14 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 format!(
                     "{}{}",
                     row.mods_enabled + row.mods_disabled,
-                    app.lang().pick("m", "个")
+                    lang.pick("m", "个")
                 )
             } else {
                 String::new()
             };
-            let right = format!("{loader:<4}{mods:>4}");
-            let id_width = width.saturating_sub(right.chars().count() + 4);
+            let right = format!("{}{:>4}", theme::fit_width(&loader, 4), mods);
+            let right_w = theme::display_width(&right);
+            let id_width = width.saturating_sub(right_w + 5);
             let line = Line::from(vec![
                 Span::styled(
                     format!(" {marker} "),
@@ -1021,11 +1086,7 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                         .bg(row_bg),
                 ),
                 Span::styled(
-                    format!(
-                        "{:<width$}",
-                        theme::truncate_chars(&row.id, id_width),
-                        width = id_width
-                    ),
+                    theme::fit_width(&row.id, id_width),
                     Style::default()
                         .fg(if selection { p.text } else { p.text_dim })
                         .bg(row_bg)
@@ -1049,19 +1110,19 @@ fn list_versions(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .highlight_symbol("▌")
         .highlight_style(Style::default().bg(theme::mix(p.surface, p.cyan, 0.16)))
         .style(Style::default().bg(p.surface));
-    let visible = inner.height as usize;
-    let offset = window_offset(app.version_sel, app.versions.len(), visible);
+    let visible = list_area.height as usize;
+    let offset = window_offset(selected_pos, visible_indices.len(), visible);
     let mut state = ListState::default()
         .with_offset(offset)
-        .with_selected(Some(app.version_sel));
-    frame.render_stateful_widget(list, inner, &mut state);
-    let count = visible.min(app.versions.len().saturating_sub(offset));
+        .with_selected(Some(selected_pos));
+    frame.render_stateful_widget(list, list_area, &mut state);
+    let count = visible.min(visible_indices.len().saturating_sub(offset));
     for slot in 0..count {
         register_mouse(
             Rect {
-                x: inner.x,
-                y: inner.y + slot as u16,
-                width: inner.width,
+                x: list_area.x,
+                y: list_area.y + slot as u16,
+                width: list_area.width,
                 height: 1,
             },
             MouseAction::VersionsRow(offset + slot),
@@ -1243,16 +1304,26 @@ fn version_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             lang.pick(" config  ", " 实例配置  "),
             Style::default().fg(p.text_dim).bg(p.surface),
         ),
-        solid_badge("i", p.cyan),
+        solid_badge("o", p.cyan),
         Span::styled(
-            lang.pick(" loader", " 加载器"),
+            lang.pick(" options.txt  ", " 游戏选项  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ),
+        solid_badge("L", p.pink),
+        Span::styled(
+            lang.pick(" logs", " 日志"),
             Style::default().fg(p.text_dim).bg(p.surface),
         ),
     ]));
     lines.push(Line::from(vec![
+        solid_badge("i", p.cyan),
+        Span::styled(
+            lang.pick(" loader  ", " 加载器  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ),
         solid_badge("I", p.purple),
         Span::styled(
-            lang.pick(" import .mrpack  ", " 导入整合包  "),
+            lang.pick(" import  ", " 导入  "),
             Style::default().fg(p.text_dim).bg(p.surface),
         ),
         solid_badge("e", p.purple),
@@ -1272,6 +1343,11 @@ fn version_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             lang.pick(" rename/copy  ", " 重命名/复制  "),
             Style::default().fg(p.text_dim).bg(p.surface),
         ),
+        solid_badge("f", p.text_dim),
+        Span::styled(
+            lang.pick(" filter  ", " 筛选  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ),
         solid_badge("d", p.red),
         Span::styled(
             lang.pick(" delete", " 删除"),
@@ -1289,16 +1365,9 @@ fn version_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 // ── mods ──────────────────────────────────────────────────────────
 
 fn mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(52),
-            Constraint::Length(1),
-            Constraint::Percentage(47),
-        ])
-        .split(area);
-    list_mods(frame, app, columns[0], t);
-    mod_detail(frame, app, columns[2], t);
+    let (left, right) = split_master_detail(area, 52);
+    list_mods(frame, app, left, t);
+    mod_detail(frame, app, right, t);
 }
 
 fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
@@ -1311,6 +1380,12 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .unwrap_or_else(|| lang.pick("no version", "无版本").into());
     let enabled = app.mods.iter().filter(|row| row.enabled).count();
     let disabled = app.mods.len() - enabled;
+    let visible_indices = app.filtered_mod_indices();
+    let selected_pos = visible_indices
+        .iter()
+        .position(|idx| *idx == app.mod_sel)
+        .unwrap_or(0);
+    let filter_active = app.mods_filtering || !app.mods_filter.value().is_empty();
     let checking = if app.updates_loading {
         if lang == Lang::Chinese {
             " · 检查更新…"
@@ -1320,9 +1395,16 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     } else {
         ""
     };
+    let filter_tag = if !app.mods_filter.value().is_empty() {
+        format!(" · {}/{}", visible_indices.len(), app.mods.len())
+    } else if !app.mods.is_empty() {
+        format!(" · {}", scroll_tag(selected_pos, visible_indices.len()))
+    } else {
+        String::new()
+    };
     let block = panel(
         format!(
-            "{} · {version} · {enabled} {} / {disabled} {}{checking}",
+            "{} · {version} · {enabled} {} / {disabled} {}{filter_tag}{checking}",
             lang.pick("MODS", "模组"),
             lang.pick("on", "启用"),
             lang.pick("off", "禁用")
@@ -1367,11 +1449,63 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         );
         return;
     }
-    let items: Vec<ListItem> = app
-        .mods
+    let list_area = if filter_active && inner.height >= 2 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        let filter_line = Line::from(
+            std::iter::once(Span::styled(
+                " ⌕ ",
+                Style::default()
+                    .fg(if app.mods_filtering {
+                        p.purple
+                    } else {
+                        p.text_faint
+                    })
+                    .bg(p.surface_alt)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .chain(
+                input_line(
+                    &app.mods_filter,
+                    rows[0].width.saturating_sub(4),
+                    app.mods_filtering,
+                    t,
+                    p.surface_alt,
+                    lang.pick(
+                        "filter mods (name/id/enabled/disabled/update)…",
+                        "筛选模组（名称/ID/enabled/disabled/update）…",
+                    ),
+                )
+                .spans,
+            )
+            .collect::<Vec<_>>(),
+        );
+        frame.render_widget(
+            Paragraph::new(filter_line).style(Style::default().bg(p.surface_alt)),
+            rows[0],
+        );
+        rows[1]
+    } else {
+        inner
+    };
+    if visible_indices.is_empty() {
+        empty_state(
+            frame,
+            list_area,
+            "⌕",
+            lang.pick("No matching mods", "没有匹配的模组"),
+            &[lang.pick("Press esc to clear the filter.", "按 esc 清除筛选条件。")],
+            p.purple,
+            t,
+        );
+        return;
+    }
+    let items: Vec<ListItem> = visible_indices
         .iter()
-        .enumerate()
-        .map(|(index, row)| {
+        .map(|&index| {
+            let row = &app.mods[index];
             let selection = index == app.mod_sel;
             let bg = if selection {
                 theme::mix(p.surface, p.purple, 0.16)
@@ -1380,15 +1514,11 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
             };
             let status = if row.enabled { "●" } else { "○" };
             let color = if row.enabled { p.green } else { p.text_faint };
-            let max = inner.width.saturating_sub(16) as usize;
+            let max = list_area.width.saturating_sub(14) as usize;
             let line = Line::from(vec![
                 Span::styled(format!(" {status} "), Style::default().fg(color).bg(bg)),
                 Span::styled(
-                    format!(
-                        "{:<max$}",
-                        theme::truncate_chars(&row.display, max),
-                        max = max
-                    ),
+                    theme::fit_width(&row.display, max),
                     Style::default()
                         .fg(if row.enabled { p.text } else { p.text_dim })
                         .bg(bg)
@@ -1419,19 +1549,19 @@ fn list_mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .highlight_symbol("▌")
         .highlight_style(Style::default().bg(theme::mix(p.surface, p.purple, 0.16)))
         .style(Style::default().bg(p.surface));
-    let visible = inner.height as usize;
-    let offset = window_offset(app.mod_sel, app.mods.len(), visible);
+    let visible = list_area.height as usize;
+    let offset = window_offset(selected_pos, visible_indices.len(), visible);
     let mut state = ListState::default()
         .with_offset(offset)
-        .with_selected(Some(app.mod_sel));
-    frame.render_stateful_widget(list, inner, &mut state);
-    let count = visible.min(app.mods.len().saturating_sub(offset));
+        .with_selected(Some(selected_pos));
+    frame.render_stateful_widget(list, list_area, &mut state);
+    let count = visible.min(visible_indices.len().saturating_sub(offset));
     for slot in 0..count {
         register_mouse(
             Rect {
-                x: inner.x,
-                y: inner.y + slot as u16,
-                width: inner.width,
+                x: list_area.x,
+                y: list_area.y + slot as u16,
+                width: list_area.width,
                 height: 1,
             },
             MouseAction::ModsRow(offset + slot),
@@ -1471,93 +1601,127 @@ fn mod_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         .active_version
         .as_deref()
         .map(|version| app.game_dir.join("versions").join(version).join("mods"));
+    let heading = row
+        .meta
+        .as_ref()
+        .and_then(|m| m.name.as_deref())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| row.display.strip_suffix(".jar").unwrap_or(&row.display));
+    let mut status_spans = vec![
+        if row.enabled {
+            badge(lang.pick("ENABLED", "已启用"), p.green, p.surface)
+        } else {
+            badge(lang.pick("DISABLED", "已禁用"), p.gold, p.surface)
+        },
+        Span::styled("  ", Style::default().bg(p.surface)),
+        Span::styled(
+            theme::format_bytes(row.size),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ),
+    ];
+    if let Some(loader) = row.meta.as_ref().and_then(|m| m.loader.as_deref()) {
+        status_spans.push(Span::styled("  ", Style::default().bg(p.surface)));
+        status_spans.push(soft_badge(loader.to_string(), p.purple, p.surface_alt));
+    }
     let mut lines = vec![
         Line::from(vec![Span::styled(
-            theme::truncate_chars(
-                row.display.strip_suffix(".jar").unwrap_or(&row.display),
-                inner.width.saturating_sub(2) as usize,
-            ),
+            theme::truncate_width(heading, inner.width.saturating_sub(2) as usize),
             Style::default()
                 .fg(theme::mix(p.purple, p.text, 0.15))
                 .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         )]),
         Line::from(""),
-        Line::from(vec![
-            if row.enabled {
-                badge(lang.pick("ENABLED", "已启用"), p.green, p.surface)
-            } else {
-                badge(lang.pick("DISABLED", "已禁用"), p.gold, p.surface)
-            },
-            Span::styled("  ", Style::default().bg(p.surface)),
-            Span::styled(
-                theme::format_bytes(row.size),
-                Style::default().fg(p.text_dim).bg(p.surface),
-            ),
-        ]),
+        Line::from(status_spans),
         Line::from(""),
-        kv(
-            lang.pick("File", "文件"),
-            theme::one_line(&row.file, 200),
-            p.text_dim,
-        ),
-        kv(
-            lang.pick("Folder", "目录"),
-            mods_dir
-                .map(|path| {
-                    theme::truncate_chars(
-                        &path.display().to_string(),
-                        inner.width.saturating_sub(14) as usize,
-                    )
-                })
-                .unwrap_or_default(),
-            p.text_faint,
-        ),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("◈ ", Style::default().fg(p.purple).bg(p.surface)),
-            Span::styled(
-                lang.pick(
-                    "Disabled mods are renamed with a .disabled suffix.",
-                    "禁用模组会重命名并加上 .disabled 后缀。",
-                ),
-                Style::default().fg(p.text_faint).bg(p.surface),
-            ),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            solid_badge("space", p.purple),
-            Span::styled(
-                lang.pick(" toggle  ", " 启用/禁用  "),
-                Style::default().fg(p.text_dim).bg(p.surface),
-            ),
-            solid_badge("x", p.red),
-            Span::styled(
-                lang.pick(" uninstall", " 卸载"),
-                Style::default().fg(p.text_dim).bg(p.surface),
-            ),
-        ]),
-        Line::from(vec![
-            solid_badge("s", p.green),
-            Span::styled(
-                lang.pick(" Modrinth  ", " 浏览 Modrinth  "),
-                Style::default().fg(p.text_dim).bg(p.surface),
-            ),
-            solid_badge("u/U", p.gold),
-            Span::styled(
-                lang.pick(" check/apply updates", " 检查/应用更新"),
-                Style::default().fg(p.text_dim).bg(p.surface),
-            ),
-        ]),
     ];
+    if let Some(meta) = row.meta.as_ref() {
+        if let Some(id) = meta.id.as_deref() {
+            lines.push(kv(lang.pick("Mod ID", "模组 ID"), id.to_string(), p.cyan));
+        }
+        if let Some(ver) = meta.version.as_deref() {
+            lines.push(kv(lang.pick("Version", "版本"), ver.to_string(), p.green));
+        }
+        if !meta.authors.is_empty() {
+            lines.push(kv(
+                lang.pick("Authors", "作者"),
+                theme::truncate_width(
+                    &meta.authors.join(", "),
+                    inner.width.saturating_sub(14) as usize,
+                ),
+                p.text_dim,
+            ));
+        }
+        if let Some(desc) = meta.description.as_deref().filter(|d| !d.trim().is_empty()) {
+            lines.push(kv(
+                lang.pick("Summary", "简介"),
+                theme::truncate_width(
+                    &theme::one_line(desc, 160),
+                    inner.width.saturating_sub(14) as usize,
+                ),
+                p.text_faint,
+            ));
+        }
+    }
+    lines.push(kv(
+        lang.pick("File", "文件"),
+        theme::one_line(&row.file, 200),
+        p.text_dim,
+    ));
+    lines.push(kv(
+        lang.pick("Folder", "目录"),
+        mods_dir
+            .map(|path| {
+                theme::truncate_width(
+                    &path.display().to_string(),
+                    inner.width.saturating_sub(14) as usize,
+                )
+            })
+            .unwrap_or_default(),
+        p.text_faint,
+    ));
     if let Some(latest) = row.update.as_ref() {
-        lines.push(Line::from(""));
         lines.push(kv(
             lang.pick("Update", "更新"),
             format!("→ {latest}"),
             p.gold,
         ));
     }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        solid_badge("space", p.purple),
+        Span::styled(
+            lang.pick(" toggle  ", " 启用/禁用  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ),
+        solid_badge("E/D", p.cyan),
+        Span::styled(
+            lang.pick(" all on/off  ", " 全部启停  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ),
+        solid_badge("x", p.red),
+        Span::styled(
+            lang.pick(" uninstall", " 卸载"),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        solid_badge("s", p.green),
+        Span::styled(
+            lang.pick(" Modrinth  ", " 浏览 Modrinth  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ),
+        solid_badge("f", p.text_dim),
+        Span::styled(
+            lang.pick(" filter  ", " 筛选  "),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ),
+        solid_badge("u/U", p.gold),
+        Span::styled(
+            lang.pick(" updates", " 更新"),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ),
+    ]));
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: true })
@@ -1574,16 +1738,9 @@ fn content(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         .constraints([Constraint::Length(1), Constraint::Min(4)])
         .split(area);
     render_content_tabs(frame, app, rows[0]);
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(46),
-            Constraint::Length(1),
-            Constraint::Percentage(54),
-        ])
-        .split(rows[1]);
-    content_list(frame, app, columns[0], t);
-    content_detail(frame, app, columns[2], t);
+    let (left, right) = split_master_detail(rows[1], 46);
+    content_list(frame, app, left, t);
+    content_detail(frame, app, right, t);
 }
 
 fn render_content_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -1724,11 +1881,7 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                     let line = Line::from(vec![
                         Span::styled(format!(" {icon} "), Style::default().fg(icon_color).bg(bg)),
                         Span::styled(
-                            format!(
-                                "{:<width$}",
-                                theme::truncate_chars(&row.name, width),
-                                width = width
-                            ),
+                            theme::fit_width(&row.name, width),
                             Style::default()
                                 .fg(if selection { p.text } else { p.text_dim })
                                 .bg(bg)
@@ -1795,11 +1948,7 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                     let line = Line::from(vec![
                         Span::styled(format!(" {status} "), Style::default().fg(color).bg(bg)),
                         Span::styled(
-                            format!(
-                                "{:<width$}",
-                                theme::truncate_chars(&row.file, width),
-                                width = width
-                            ),
+                            theme::fit_width(&row.file, width),
                             Style::default()
                                 .fg(if selection { p.text } else { p.text_dim })
                                 .bg(bg)
@@ -1872,11 +2021,7 @@ fn content_list(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                     let line = Line::from(vec![
                         Span::styled(format!(" {status} "), Style::default().fg(color).bg(bg)),
                         Span::styled(
-                            format!(
-                                "{:<width$}",
-                                theme::truncate_chars(label, width),
-                                width = width
-                            ),
+                            theme::fit_width(label, width),
                             Style::default()
                                 .fg(if selection { p.text } else { p.text_dim })
                                 .bg(bg)
@@ -2204,8 +2349,7 @@ fn content_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 .map(|support| support.summary(lang == Lang::Chinese))
                 .unwrap_or_else(|| lang.pick("unknown", "未知").to_string());
             let version = app.settings.active_version.clone().unwrap_or_default();
-            let loaders =
-                crate::content::ContentManager::new(&app.game_dir).shader_loader_status(&version);
+            let loaders = app.shader_loaders;
             let path = app
                 .game_dir
                 .join("versions")
@@ -2312,16 +2456,9 @@ fn push_content_hints(lines: &mut Vec<Line<'static>>, hints: &[(&str, &str, Colo
 // ── accounts ──────────────────────────────────────────────────────
 
 fn accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(40),
-            Constraint::Length(1),
-            Constraint::Percentage(59),
-        ])
-        .split(area);
-    list_accounts(frame, app, columns[0], t);
-    account_detail(frame, app, columns[2], t);
+    let (left, right) = split_master_detail(area, 40);
+    list_accounts(frame, app, left, t);
+    account_detail(frame, app, right, t);
 }
 
 fn list_accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
@@ -2371,7 +2508,7 @@ fn list_accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                         .bg(bg),
                 ),
                 Span::styled(
-                    theme::pad_width(&theme::truncate_chars(&row.username, max), max),
+                    theme::fit_width(&row.username, max),
                     Style::default()
                         .fg(p.text)
                         .bg(bg)
@@ -2554,16 +2691,9 @@ fn account_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 // ── tools & maintenance (screen 9) ───────────────────────────────
 
 fn tools(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(38),
-            Constraint::Length(1),
-            Constraint::Percentage(61),
-        ])
-        .split(area);
-    tools_list(frame, app, columns[0], t);
-    tools_detail(frame, app, columns[2], t);
+    let (left, right) = split_master_detail(area, 38);
+    tools_list(frame, app, left, t);
+    tools_detail(frame, app, right, t);
 }
 
 fn tools_list(frame: &mut Frame, app: &App, area: Rect, t: f64) {
@@ -2634,6 +2764,24 @@ fn tools_list(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             "",
             p.gold,
         ),
+        (
+            "◉",
+            lang.pick("Server Ping & Bookmarks", "服务器测速与书签"),
+            "S",
+            p.lime,
+        ),
+        (
+            "≡",
+            lang.pick("Game Log Viewer", "实例游戏日志查看器"),
+            "L",
+            p.pink,
+        ),
+        (
+            "◔",
+            lang.pick("Disk Usage & Playtime", "磁盘占用与游玩统计"),
+            "u",
+            p.cyan,
+        ),
     ];
 
     let items: Vec<ListItem> = entries
@@ -2657,7 +2805,7 @@ fn tools_list(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    theme::pad_width(&theme::truncate_chars(label, width), width),
+                    theme::fit_width(label, width),
                     Style::default()
                         .fg(if selected { p.text } else { p.text_dim })
                         .bg(bg)
@@ -2713,7 +2861,16 @@ fn tools_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         4 => lang.pick("PRUNE · UNUSED CACHE SCANNER", "缓存清理 · PRUNE"),
         5 => lang.pick("DIAGNOSE · CRASH REPORT ANALYZER", "崩溃分析 · DIAGNOSE"),
         6 => lang.pick("RUNTIME · INSTALL JAVA 21", "运行时 · 安装 Java 21"),
-        _ => lang.pick("RUNTIME · INSTALL JAVA 17", "运行时 · 安装 Java 17"),
+        7 => lang.pick("RUNTIME · INSTALL JAVA 17", "运行时 · 安装 Java 17"),
+        8 => lang.pick("SERVERS · SLP PING & BOOKMARKS", "服务器 · SLP 测速与书签"),
+        9 => lang.pick(
+            "GAME LOGS · LATEST.LOG VIEWER",
+            "游戏日志 · LATEST.LOG 查看器",
+        ),
+        _ => lang.pick(
+            "STORAGE · DISK USAGE & PLAYTIME",
+            "存储统计 · 磁盘占用与游玩时长",
+        ),
     };
     let block = panel(title, p.gold, true, t, p.surface);
     let inner = block.inner(area);
@@ -3204,6 +3361,495 @@ fn tools_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             ]));
             register_mouse(inner, MouseAction::ToolsRun);
         }
+        8 => {
+            // Server Ping & Bookmarks
+            let ping_all_txt = lang.pick(" ping all  ", " 全部测速  ");
+            let ping_host_txt = lang.pick(" ping host  ", " 临时测速  ");
+            let bookmark_txt = lang.pick(" bookmark", " 添加书签");
+            lines.push(Line::from(vec![
+                solid_badge("enter/S", p.lime),
+                Span::styled(ping_all_txt, Style::default().fg(p.text_dim).bg(p.surface)),
+                solid_badge("P", p.cyan),
+                Span::styled(ping_host_txt, Style::default().fg(p.text_dim).bg(p.surface)),
+                solid_badge("+", p.green),
+                Span::styled(bookmark_txt, Style::default().fg(p.text_dim).bg(p.surface)),
+            ]));
+            let w_all = (9 + theme::display_width(ping_all_txt)) as u16;
+            let w_host = (3 + theme::display_width(ping_host_txt)) as u16;
+            let w_add = (3 + theme::display_width(bookmark_txt)) as u16;
+            register_mouse(
+                Rect {
+                    x: inner.x,
+                    y: inner.y,
+                    width: w_all.min(inner.width),
+                    height: 1,
+                },
+                MouseAction::ToolsRun,
+            );
+            if w_all < inner.width {
+                register_mouse(
+                    Rect {
+                        x: inner.x + w_all,
+                        y: inner.y,
+                        width: w_host.min(inner.width.saturating_sub(w_all)),
+                        height: 1,
+                    },
+                    MouseAction::ToolsPingInput,
+                );
+            }
+            if w_all + w_host < inner.width {
+                register_mouse(
+                    Rect {
+                        x: inner.x + w_all + w_host,
+                        y: inner.y,
+                        width: w_add.min(inner.width.saturating_sub(w_all + w_host)),
+                        height: 1,
+                    },
+                    MouseAction::ToolsAddServer,
+                );
+            }
+            lines.push(Line::from(""));
+            if app.server_ping_loading {
+                lines.push(Line::from(vec![Span::styled(
+                    format!(
+                        " {} {}",
+                        theme::spinner(app.frame),
+                        lang.pick(
+                            "Probing Minecraft servers via SLP concurrently…",
+                            "正在通过 SLP 协议并发探测服务器状态…"
+                        )
+                    ),
+                    Style::default().fg(p.lime).bg(p.surface),
+                )]));
+            } else if app.server_pings.is_empty() {
+                lines.push(Line::from(vec![Span::styled(
+                    lang.pick(
+                        "Reads launcher bookmarks, instance auto-join servers, and servers.dat (NBT) then pings all of them concurrently.",
+                        "聚合启动器书签、实例自动进服地址及 servers.dat (NBT) 并并发探测在线人数、版本、MOTD 与延迟。",
+                    ),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                )]));
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![Span::styled(
+                    lang.pick(
+                        "Press Enter/S to scan saved servers, + to save a bookmark, or P to ping any host:port.",
+                        "按回车/S 扫描已保存服务器，按 + 添加书签，或按 P 临时探测任意 host:port。",
+                    ),
+                    Style::default().fg(p.text_faint).bg(p.surface),
+                )]));
+                register_mouse(inner, MouseAction::ToolsRun);
+            } else {
+                let row_w = inner.width as usize;
+                let max_rows = inner.height.saturating_sub(5) as usize / 2;
+                let visible_rows = max_rows.max(1);
+                let start = window_offset(app.server_sel, app.server_pings.len(), visible_rows);
+                for (slot, entry) in app
+                    .server_pings
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(visible_rows)
+                {
+                    let selected = slot == app.server_sel;
+                    let row_bg = if selected {
+                        theme::mix(p.surface, p.lime, 0.14)
+                    } else {
+                        p.surface
+                    };
+                    let (dot_color, ping_text, players_text, detail_text) =
+                        if let Some(status) = &entry.status {
+                            let lat_color = if status.latency_ms <= 80 {
+                                p.green
+                            } else if status.latency_ms <= 180 {
+                                p.gold
+                            } else {
+                                p.orange
+                            };
+                            let motd = theme::one_line(&status.motd, 80);
+                            (
+                                lat_color,
+                                format!("{:>4}ms", status.latency_ms),
+                                format!("{}/{}", status.players_online, status.players_max),
+                                if motd.is_empty() {
+                                    status.version_name.clone()
+                                } else {
+                                    format!("{} · {motd}", status.version_name)
+                                },
+                            )
+                        } else {
+                            (
+                                p.red,
+                                lang.pick("DOWN", "离线").to_string(),
+                                String::new(),
+                                entry
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| lang.pick("unreachable", "不可达").into()),
+                            )
+                        };
+                    let name_budget = row_w.saturating_sub(26).max(12);
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            if selected { "▌● " } else { " ● " },
+                            Style::default()
+                                .fg(dot_color)
+                                .bg(row_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            theme::fit_width(&entry.name, name_budget),
+                            Style::default()
+                                .fg(p.text)
+                                .bg(row_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" {:>6}", ping_text),
+                            Style::default()
+                                .fg(dot_color)
+                                .bg(row_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("  {:>9}", players_text),
+                            Style::default().fg(p.cyan).bg(row_bg),
+                        ),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled("   ", Style::default().bg(row_bg)),
+                        Span::styled(
+                            theme::truncate_width(
+                                &format!("{} [{}] · {detail_text}", entry.address, entry.source),
+                                row_w.saturating_sub(4),
+                            ),
+                            Style::default().fg(p.text_faint).bg(row_bg),
+                        ),
+                    ]));
+                    let row_y = inner.y + 2 + ((slot - start) * 2) as u16;
+                    if row_y + 1 < inner.y + inner.height {
+                        register_mouse(
+                            Rect {
+                                x: inner.x,
+                                y: row_y,
+                                width: inner.width,
+                                height: 2,
+                            },
+                            MouseAction::ToolsServerRow(slot),
+                        );
+                    }
+                }
+                lines.push(Line::from(""));
+                let footer_y = inner.y + lines.len() as u16;
+                lines.push(Line::from(vec![
+                    solid_badge("←/→", p.text_dim),
+                    Span::styled(
+                        lang.pick(" select  ", " 选择  "),
+                        Style::default().fg(p.text_dim).bg(p.surface),
+                    ),
+                    solid_badge("s", p.cyan),
+                    Span::styled(
+                        lang.pick(" set auto-join  ", " 设为自动进服  "),
+                        Style::default().fg(p.text_dim).bg(p.surface),
+                    ),
+                    solid_badge("x", p.red),
+                    Span::styled(
+                        lang.pick(" remove", " 删除书签"),
+                        Style::default().fg(p.text_dim).bg(p.surface),
+                    ),
+                ]));
+                if footer_y < inner.y + inner.height {
+                    register_mouse(
+                        Rect {
+                            x: inner.x,
+                            y: footer_y,
+                            width: inner.width,
+                            height: 1,
+                        },
+                        MouseAction::ToolsSetServer,
+                    );
+                }
+            }
+        }
+        9 => {
+            // Game Log Viewer
+            let err_label = if app.game_log_errors_only {
+                lang.pick("ERRORS ONLY", "仅错误/警告")
+            } else {
+                lang.pick("ALL LINES", "全部日志")
+            };
+            let mut header = vec![
+                solid_badge("enter/r", p.pink),
+                Span::styled(
+                    lang.pick(" reload  ", " 刷新  "),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                ),
+                solid_badge(
+                    "e",
+                    if app.game_log_errors_only {
+                        p.red
+                    } else {
+                        p.gold
+                    },
+                ),
+                Span::styled(
+                    format!(" {err_label}  "),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                ),
+                solid_badge("←/→", p.text_dim),
+                Span::styled(
+                    lang.pick(" scroll", " 翻页"),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                ),
+            ];
+            if let Some(snap) = app.game_log.as_ref() {
+                let fname = snap
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| snap.path.display().to_string());
+                header.push(Span::styled(
+                    format!(
+                        "  ·  {} ({}E/{}W)",
+                        theme::truncate_width(&fname, 20),
+                        snap.error_count,
+                        snap.warn_count
+                    ),
+                    Style::default().fg(p.text_faint).bg(p.surface),
+                ));
+            }
+            lines.push(Line::from(header));
+            register_mouse(
+                Rect {
+                    x: inner.x,
+                    y: inner.y,
+                    width: inner.width,
+                    height: 1,
+                },
+                MouseAction::ToolsToggleLogErrors,
+            );
+            lines.push(Line::from(""));
+            if app.game_log_loading {
+                lines.push(Line::from(vec![Span::styled(
+                    format!(
+                        " {} {}",
+                        theme::spinner(app.frame),
+                        lang.pick("Reading instance log…", "正在读取实例日志文件…")
+                    ),
+                    Style::default().fg(p.pink).bg(p.surface),
+                )]));
+            } else if let Some(snap) = app.game_log.as_ref() {
+                if snap.lines.is_empty() {
+                    lines.push(Line::from(vec![Span::styled(
+                        lang.pick(
+                            "No matching lines in this log file.",
+                            "当前日志中没有匹配的记录。",
+                        ),
+                        Style::default().fg(p.text_dim).bg(p.surface),
+                    )]));
+                } else {
+                    let avail = inner.height.saturating_sub(3) as usize;
+                    let max_start = snap.lines.len().saturating_sub(avail);
+                    let start = app.game_log_scroll.min(max_start);
+                    let width = inner.width.saturating_sub(1) as usize;
+                    for raw in snap.lines.iter().skip(start).take(avail) {
+                        let color = if crate::diagnose::is_error_log_line(raw) {
+                            p.red
+                        } else if crate::diagnose::is_warn_log_line(raw) {
+                            p.gold
+                        } else {
+                            p.text_dim
+                        };
+                        lines.push(Line::from(vec![Span::styled(
+                            theme::truncate_width(&theme::one_line(raw, width + 8), width),
+                            Style::default().fg(color).bg(p.surface),
+                        )]));
+                    }
+                    if inner.height >= 4 {
+                        lines.push(Line::from(vec![Span::styled(
+                            format!(
+                                " {}–{} / {} {}",
+                                start + 1,
+                                (start + avail).min(snap.lines.len()),
+                                snap.lines.len(),
+                                lang.pick("lines", "行")
+                            ),
+                            Style::default().fg(p.text_faint).bg(p.surface),
+                        )]));
+                    }
+                }
+            } else {
+                lines.push(Line::from(vec![Span::styled(
+                    lang.pick(
+                        "Inspects the active instance's logs/latest.log or newest crash report directly inside the terminal with error highlighting.",
+                        "直接在终端内查看当前活跃实例的 logs/latest.log 或最新崩溃报告，自动高亮错误与警告行。",
+                    ),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                )]));
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    solid_badge("enter / L", p.pink),
+                    Span::styled(
+                        lang.pick(" Load active instance log", " 加载当前实例游戏日志"),
+                        Style::default().fg(p.text).bg(p.surface),
+                    ),
+                ]));
+                register_mouse(
+                    Rect {
+                        x: inner.x,
+                        y: inner.y + 2,
+                        width: inner.width,
+                        height: inner.height.saturating_sub(2),
+                    },
+                    MouseAction::ToolsRun,
+                );
+            }
+        }
+        10 => {
+            // Disk Usage & Playtime Stats
+            if app.disk_stats_loading {
+                lines.push(Line::from(vec![Span::styled(
+                    format!(
+                        " {} {}",
+                        theme::spinner(app.frame),
+                        lang.pick(
+                            "Calculating storage and playtime breakdown…",
+                            "正在并行计算工作区存储与游玩统计…"
+                        )
+                    ),
+                    Style::default().fg(p.cyan).bg(p.surface),
+                )]));
+            } else if let Some(stats) = app.disk_stats.as_ref() {
+                lines.push(Line::from(vec![
+                    badge(theme::format_bytes(stats.total_bytes), p.cyan, p.surface),
+                    Span::styled("  ", Style::default().bg(p.surface)),
+                    badge(
+                        format!(
+                            "{} · {} {}",
+                            theme::format_playtime(
+                                stats.total_play_time_secs,
+                                lang == Lang::Chinese
+                            ),
+                            stats.total_launches,
+                            lang.pick("launches", "次启动")
+                        ),
+                        p.green,
+                        p.surface,
+                    ),
+                    Span::styled("  ", Style::default().bg(p.surface)),
+                    solid_badge("u", p.gold),
+                    Span::styled(
+                        lang.pick(" rescan", " 重新扫描"),
+                        Style::default().fg(p.text_dim).bg(p.surface),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+                let buckets = [
+                    (
+                        lang.pick("Versions", "实例版本"),
+                        stats.versions_bytes,
+                        p.cyan,
+                    ),
+                    (lang.pick("Assets", "游戏资源"), stats.assets_bytes, p.green),
+                    (
+                        lang.pick("Libraries", "依赖库"),
+                        stats.libraries_bytes,
+                        p.purple,
+                    ),
+                    (lang.pick("Java", "Java 运行时"), stats.java_bytes, p.gold),
+                    (
+                        lang.pick("Backups", "备份归档"),
+                        stats.backups_bytes,
+                        p.blue,
+                    ),
+                    (
+                        lang.pick("Modpacks", "整合包缓存"),
+                        stats.modpacks_bytes,
+                        p.orange,
+                    ),
+                ];
+                let denom = stats.total_bytes.max(1) as f64;
+                let bar_w = inner.width.saturating_sub(28).clamp(6, 26) as usize;
+                for (label, bytes, color) in buckets {
+                    if bytes == 0 && label != lang.pick("Versions", "实例版本") {
+                        continue;
+                    }
+                    let ratio = (bytes as f64 / denom).clamp(0.0, 1.0);
+                    let mut spans = vec![
+                        Span::styled(" ", Style::default().bg(p.surface)),
+                        Span::styled(
+                            theme::fit_width(label, 12),
+                            Style::default().fg(p.text_dim).bg(p.surface),
+                        ),
+                    ];
+                    spans.extend(meter_spans(ratio, bar_w, color, p.surface));
+                    spans.push(Span::styled(
+                        format!("  {:>9}", theme::format_bytes(bytes)),
+                        Style::default().fg(p.text).bg(p.surface),
+                    ));
+                    lines.push(Line::from(spans));
+                }
+                if !stats.instances.is_empty() {
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(vec![Span::styled(
+                        lang.pick(" TOP INSTANCES BY SIZE", " 占用最高的实例"),
+                        Style::default()
+                            .fg(p.text_faint)
+                            .bg(p.surface)
+                            .add_modifier(Modifier::BOLD),
+                    )]));
+                    let id_w = inner.width.saturating_sub(26).max(10) as usize;
+                    for row in stats.instances.iter().take(6) {
+                        lines.push(Line::from(vec![
+                            Span::styled(" ◆ ", Style::default().fg(p.cyan).bg(p.surface)),
+                            Span::styled(
+                                theme::fit_width(&row.id, id_w),
+                                Style::default().fg(p.text).bg(p.surface),
+                            ),
+                            Span::styled(
+                                format!("{:>9}", theme::format_bytes(row.total_bytes)),
+                                Style::default().fg(p.gold).bg(p.surface),
+                            ),
+                            Span::styled(
+                                format!(
+                                    "  {:>9}",
+                                    theme::format_playtime(
+                                        row.play_time_secs,
+                                        lang == Lang::Chinese
+                                    )
+                                ),
+                                Style::default().fg(p.text_faint).bg(p.surface),
+                            ),
+                        ]));
+                    }
+                }
+                register_mouse(
+                    Rect {
+                        x: inner.x,
+                        y: inner.y,
+                        width: inner.width,
+                        height: 2,
+                    },
+                    MouseAction::ToolsRun,
+                );
+            } else {
+                lines.push(Line::from(vec![Span::styled(
+                    lang.pick(
+                        "Concurrently computes storage usage across versions, assets, libraries, private Java runtimes, backups, and total playtime.",
+                        "并行统计实例、游戏资源、依赖库、私有 Java、备份归档的磁盘占用与累计游玩时长。",
+                    ),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                )]));
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    solid_badge("enter / u", p.cyan),
+                    Span::styled(
+                        lang.pick(" Scan workspace disk usage", " 立即扫描磁盘占用"),
+                        Style::default().fg(p.text).bg(p.surface),
+                    ),
+                ]));
+                register_mouse(inner, MouseAction::ToolsRun);
+            }
+        }
         _ => {}
     }
 
@@ -3257,7 +3903,7 @@ fn about(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         )
     };
 
-    let mut lines = vec![
+    let lines = vec![
         Line::from(""),
         Line::from(vec![
             Span::styled(
@@ -3324,7 +3970,6 @@ fn about(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             )),
         ]),
     ];
-    lines.retain(|line| line.width() <= inner.width as usize || line.spans.len() == 1);
     frame.render_widget(
         Paragraph::new(lines)
             .style(Style::default().bg(p.surface))
@@ -3825,11 +4470,21 @@ fn settings_preview(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 fn logs(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let p = theme::palette();
     let lang = app.lang();
+    let visible_indices = app.filtered_log_indices();
+    let level_tag = match app.log_min_level {
+        1 => lang.pick("WARN+", "警告+"),
+        2 => lang.pick("ERROR", "仅错误"),
+        _ => lang.pick("ALL", "全部"),
+    };
+    let count_str = if visible_indices.len() == app.logs.len() {
+        format!("{}", app.logs.len())
+    } else {
+        format!("{}/{}", visible_indices.len(), app.logs.len())
+    };
     let block = panel(
         format!(
-            "{} · {}  ·  {}",
+            "{} · {count_str}  ·  {level_tag}  ·  {}",
             lang.pick("ACTIVITY", "活动"),
-            app.logs.len(),
             if app.log_follow {
                 lang.pick("LIVE", "实时")
             } else {
@@ -3861,21 +4516,78 @@ fn logs(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         );
         return;
     }
-    let visible = inner.height as usize;
-    let end = app.logs.len().saturating_sub(app.log_offset);
+    let filter_active = app.log_filtering || !app.log_filter.value().is_empty();
+    let list_area = if filter_active && inner.height >= 2 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        let filter_line = Line::from(
+            std::iter::once(Span::styled(
+                " ⌕ ",
+                Style::default()
+                    .fg(if app.log_filtering {
+                        p.pink
+                    } else {
+                        p.text_faint
+                    })
+                    .bg(p.surface_alt)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .chain(
+                input_line(
+                    &app.log_filter,
+                    rows[0].width.saturating_sub(4),
+                    app.log_filtering,
+                    t,
+                    p.surface_alt,
+                    lang.pick(
+                        "filter activity log… (enter done · esc clear)",
+                        "筛选活动日志…（回车确认 · esc 清除）",
+                    ),
+                )
+                .spans,
+            )
+            .collect::<Vec<_>>(),
+        );
+        frame.render_widget(
+            Paragraph::new(filter_line).style(Style::default().bg(p.surface_alt)),
+            rows[0],
+        );
+        rows[1]
+    } else {
+        inner
+    };
+    if visible_indices.is_empty() {
+        empty_state(
+            frame,
+            list_area,
+            "⌕",
+            lang.pick("No matching log entries", "没有匹配的日志条目"),
+            &[lang.pick(
+                "Press esc to clear filters or e to change severity level.",
+                "按 esc 清除筛选条件，或按 e 切换日志级别。",
+            )],
+            p.pink,
+            t,
+        );
+        return;
+    }
+    let visible = list_area.height as usize;
+    let end = visible_indices.len().saturating_sub(app.log_offset);
     let start = end.saturating_sub(visible);
-    let lines: Vec<Line> = app.logs[start..end]
+    let lines: Vec<Line> = visible_indices[start..end]
         .iter()
-        .map(|log| log_line(log, inner.width))
+        .map(|&idx| log_line(&app.logs[idx], list_area.width))
         .collect();
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(p.surface)),
-        inner,
+        list_area,
     );
-    if !app.log_follow && inner.width > 3 {
+    if !app.log_follow && list_area.width > 3 {
         let indicator = Rect {
-            x: inner.x + inner.width.saturating_sub(2),
-            y: inner.y,
+            x: list_area.x + list_area.width.saturating_sub(2),
+            y: list_area.y,
             width: 2,
             height: 1,
         };
@@ -3890,40 +4602,115 @@ fn logs(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     }
 }
 
-// ── search overlay ────────────────────────────────────────────────
+// ── search overlay & resource detail page ─────────────────────────
+
+fn discover_accent(kind: DiscoverKind, p: &theme::Palette) -> Color {
+    match kind {
+        DiscoverKind::Mods => p.purple,
+        DiscoverKind::ResourcePacks => p.orange,
+        DiscoverKind::Shaders => p.cyan,
+        DiscoverKind::DataPacks => p.lime,
+        DiscoverKind::Modpacks => p.gold,
+    }
+}
 
 pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    if app.search.detail.open {
+        render_search_detail(frame, app, area, t);
+        return;
+    }
     let p = theme::palette();
     let lang = app.lang();
+    let zh = lang == Lang::Chinese;
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(1),
             Constraint::Length(3),
             Constraint::Length(1),
             Constraint::Min(4),
         ])
         .split(area);
-    let input_focused = app.search.focus == SearchFocus::Input;
-    let accent = match app.search.kind {
-        DiscoverKind::Mods => p.purple,
-        DiscoverKind::ResourcePacks => p.orange,
-        DiscoverKind::Shaders => p.cyan,
+
+    // Row 0: HMCL/PCL2-style resource type tabs (Mods / Resource packs / Shaders / Data packs / Modpacks).
+    let tab_area = rows[0];
+    frame.render_widget(
+        Block::default().style(Style::default().bg(p.surface)),
+        tab_area,
+    );
+    let mut tab_spans: Vec<Span<'static>> = vec![Span::styled(" ", Style::default().bg(p.surface))];
+    let mut cursor_x = tab_area.x.saturating_add(1);
+    for (idx, kind) in DiscoverKind::ALL.iter().enumerate() {
+        let active = *kind == app.search.kind;
+        let kind_color = discover_accent(*kind, p);
+        let label = format!(" {} ", kind.title(zh));
+        let label_w = theme::display_width(&label) as u16;
+        if cursor_x.saturating_add(label_w) > tab_area.x.saturating_add(tab_area.width) {
+            break;
+        }
+        if active {
+            tab_spans.push(Span::styled(
+                label,
+                Style::default()
+                    .fg(p.bg)
+                    .bg(kind_color)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            tab_spans.push(Span::styled(
+                label,
+                Style::default().fg(p.text_dim).bg(p.surface_alt),
+            ));
+        }
+        register_mouse(
+            Rect {
+                x: cursor_x,
+                y: tab_area.y,
+                width: label_w,
+                height: 1,
+            },
+            MouseAction::SearchKindTab(idx),
+        );
+        cursor_x = cursor_x.saturating_add(label_w).saturating_add(1);
+        tab_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+    }
+    let target_pill = match (
+        app.settings.active_version.as_deref(),
+        app.active_loader_id().as_deref(),
+    ) {
+        (Some(mc), Some(loader)) => format!("MC {mc} · {loader}"),
+        (Some(mc), None) => format!("MC {mc}"),
+        _ => lang.pick("Any MC", "任意 MC").to_string(),
     };
+    let pill_w = theme::display_width(&target_pill) as u16 + 3;
+    if cursor_x.saturating_add(pill_w) < tab_area.x.saturating_add(tab_area.width) {
+        tab_spans.push(Span::styled(
+            format!(" {target_pill} "),
+            Style::default().fg(p.cyan).bg(p.surface),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(tab_spans)).style(Style::default().bg(p.surface)),
+        tab_area,
+    );
+
+    let input_focused = app.search.focus == SearchFocus::Input;
+    let accent = discover_accent(app.search.kind, p);
     let mode = if app.search.browse {
         lang.pick("BROWSE", "浏览")
     } else {
         lang.pick("SEARCH", "搜索")
     };
     let input_block = panel(
-        format!("{mode} · {}", app.search.kind.title(lang == Lang::Chinese)),
+        format!("{mode} · {}", app.search.kind.title(zh)),
         accent,
         input_focused,
         t,
         p.surface,
     );
-    let input_inner = input_block.inner(rows[0]);
-    frame.render_widget(input_block, rows[0]);
-    register_mouse(rows[0], MouseAction::SearchInput);
+    let input_inner = input_block.inner(rows[1]);
+    frame.render_widget(input_block, rows[1]);
+    register_mouse(rows[1], MouseAction::SearchInput);
     if input_inner.height > 0 {
         let mut spans = vec![Span::styled(
             " ⌕  ",
@@ -3971,17 +4758,17 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         );
     }
 
-    let page_label = if lang == Lang::Chinese {
+    let page_label = if zh {
         format!("第 {} 页", app.search.page + 1)
     } else {
         format!("page {}", app.search.page + 1)
     };
-    let sort_label = if lang == Lang::Chinese {
+    let sort_label = if zh {
         format!("排序 {}", app.search.sort)
     } else {
         format!("sort {}", app.search.sort)
     };
-    let category_label = if lang == Lang::Chinese {
+    let category_label = if zh {
         format!("分类 {}", app.search.category.as_deref().unwrap_or("all"))
     } else {
         format!(
@@ -3989,39 +4776,39 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
             app.search.category.as_deref().unwrap_or("all")
         )
     };
-    let total_label = if lang == Lang::Chinese {
+    let total_label = if zh {
         format!("共 {} 个", app.search.total_hits)
     } else {
         format!("{} total", app.search.total_hits)
     };
     let hints = lang.pick(
-        "[ ] page · b browse · c category · tab focus",
-        "[ ] 翻页 · b 浏览 · c 分类 · tab 切换焦点",
+        "enter detail · I install · t type · [ ] page · b browse · c cat",
+        "回车详情 · I 快捷安装 · t 切类型 · [ ] 翻页 · b 热门 · c 分类",
     );
     let info =
         format!(" ◆ {page_label} · {sort_label} · {category_label} · {total_label} · {hints}");
     frame.render_widget(
         Paragraph::new(Line::from(vec![Span::styled(
-            theme::truncate_chars(&info, area.width as usize),
+            theme::truncate_width(&info, area.width as usize),
             Style::default().fg(p.text_faint).bg(p.surface),
         )]))
         .style(Style::default().bg(p.surface)),
-        rows[1],
+        rows[2],
     );
 
     let results = panel(
         format!(
             "{} · {}",
             lang.pick("RESULTS", "结果"),
-            app.search.kind.title(lang == Lang::Chinese)
+            app.search.kind.title(zh)
         ),
         accent,
         !input_focused,
         t,
         p.surface,
     );
-    let results_inner = results.inner(rows[2]);
-    frame.render_widget(results, rows[2]);
+    let results_inner = results.inner(rows[3]);
+    frame.render_widget(results, rows[3]);
     if results_inner.height == 0 {
         return;
     }
@@ -4037,7 +4824,7 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 )]),
                 Line::from(""),
                 Line::from(vec![Span::styled(
-                    theme::truncate_chars(error, results_inner.width as usize),
+                    theme::truncate_width(error, results_inner.width as usize),
                     Style::default().fg(p.text_dim).bg(p.surface),
                 )]),
                 Line::from(""),
@@ -4083,7 +4870,7 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     if app.search.results.is_empty() {
         empty_state(
             frame,
-            rows[2],
+            rows[3],
             "⌕",
             lang.pick("Nothing to show", "没有内容"),
             &[
@@ -4092,8 +4879,8 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                     "按 b 浏览热门项目，或输入关键词搜索。",
                 ),
                 lang.pick(
-                    "Facets use the active version and loader.",
-                    "筛选条件使用当前版本与加载器。",
+                    "Press t to switch between mods, packs, shaders, data packs & modpacks.",
+                    "按 t 在模组、资源包、光影、数据包、整合包之间切换。",
                 ),
             ],
             accent,
@@ -4123,11 +4910,21 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
             } else {
                 String::new()
             };
+            let detail_hint = if selection {
+                if zh {
+                    "  › 回车进入详情"
+                } else {
+                    "  › enter detail"
+                }
+            } else {
+                ""
+            };
+            let title_max = (results_inner.width as usize).saturating_sub(24).max(16);
             let title = format!(
-                "{} {}{}",
-                theme::truncate_chars(&hit.title, 32),
+                "{}{}{}",
+                theme::truncate_width(&hit.title, title_max),
                 installed,
-                if selection { " ›" } else { "" }
+                detail_hint,
             );
             let author = if hit.author == "unknown" {
                 lang.pick("unknown", "未知")
@@ -4138,7 +4935,7 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 let support = ShaderSupport::from_labels(hit.loaders.iter().map(String::as_str));
                 if support.is_empty() {
                     String::new()
-                } else if lang == Lang::Chinese {
+                } else if zh {
                     format!(" · 光影加载器 {}", support.summary(true))
                 } else {
                     format!(" · shader loaders {}", support.label())
@@ -4146,7 +4943,7 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
             } else {
                 String::new()
             };
-            let meta = if lang == Lang::Chinese {
+            let meta = if zh {
                 format!(
                     "作者 {} · {} 次下载{}{}",
                     author,
@@ -4171,13 +4968,13 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                     }
                 )
             };
-            let description = theme::truncate_chars(
+            let description = theme::truncate_width(
                 if hit.description.is_empty() {
                     lang.pick("No description", "无描述")
                 } else {
                     &hit.description
                 },
-                results_inner.width.saturating_sub(4) as usize,
+                results_inner.width.saturating_sub(5) as usize,
             );
             ListItem::new(vec![
                 Line::from(vec![
@@ -4197,17 +4994,17 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 ]),
                 Line::from(vec![
                     Span::styled("   ", Style::default().bg(bg)),
-                    Span::styled(
-                        theme::truncate_chars(
-                            &description,
-                            results_inner.width.saturating_sub(5) as usize,
-                        ),
-                        Style::default().fg(p.text_dim).bg(bg),
-                    ),
+                    Span::styled(description, Style::default().fg(p.text_dim).bg(bg)),
                 ]),
                 Line::from(vec![
                     Span::styled("   ", Style::default().bg(bg)),
-                    Span::styled(meta, Style::default().fg(p.text_faint).bg(bg)),
+                    Span::styled(
+                        theme::truncate_width(
+                            &meta,
+                            results_inner.width.saturating_sub(5) as usize,
+                        ),
+                        Style::default().fg(p.text_faint).bg(bg),
+                    ),
                 ]),
                 Line::from(""),
             ])
@@ -4238,6 +5035,1006 @@ pub fn render_search(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
                 height,
             },
             MouseAction::SearchRow(offset + slot),
+        );
+    }
+}
+
+fn render_search_detail(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let p = theme::palette();
+    let lang = app.lang();
+    let zh = lang == Lang::Chinese;
+    let detail_kind = app
+        .search
+        .detail
+        .detail
+        .as_ref()
+        .and_then(|d| d.kind())
+        .unwrap_or(app.search.kind);
+    let accent = discover_accent(detail_kind, p);
+    let banner_h = if area.height >= 20 { 5 } else { 4 };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(banner_h),
+            Constraint::Length(1),
+            Constraint::Min(6),
+        ])
+        .split(area);
+
+    // ── 1. Project Header Banner ───────────────────────────────────
+    let banner_title = if zh {
+        format!("资源详情 · {}", detail_kind.title(true))
+    } else {
+        format!("DETAIL · {}", detail_kind.title(false).to_uppercase())
+    };
+    let banner_block = panel(banner_title, accent, true, t, p.surface);
+    let banner_inner = banner_block.inner(rows[0]);
+    frame.render_widget(banner_block, rows[0]);
+
+    if banner_inner.height > 0 {
+        let back_label = if app.search.detail.history.is_empty() {
+            lang.pick(" ← Back ", " ← 返回 ")
+        } else if zh {
+            " ← 上一级 "
+        } else {
+            " ← Parent "
+        };
+        let back_w = theme::display_width(back_label) as u16;
+        register_mouse(
+            Rect {
+                x: banner_inner.x,
+                y: banner_inner.y,
+                width: back_w.min(banner_inner.width),
+                height: 1,
+            },
+            MouseAction::DetailBack,
+        );
+        let project_title = app
+            .search
+            .detail
+            .detail
+            .as_ref()
+            .map(|d| d.title.as_str())
+            .unwrap_or(app.search.detail.title.as_str());
+        let mut row0_spans: Vec<Span<'static>> = vec![
+            Span::styled(
+                back_label.to_string(),
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", Style::default().bg(p.surface)),
+        ];
+        let mut cur_x = banner_inner.x.saturating_add(back_w).saturating_add(1);
+        let title_budget = (banner_inner.width as usize)
+            .saturating_sub(back_w as usize + 26)
+            .max(12);
+        let shown_title = theme::truncate_width(project_title, title_budget);
+        cur_x = cur_x.saturating_add(theme::display_width(&shown_title) as u16);
+        row0_spans.push(Span::styled(
+            shown_title,
+            Style::default()
+                .fg(p.text)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if let Some(detail) = app.search.detail.detail.as_ref() {
+            if let Some(rec) = detail.recommended_version() {
+                let rec_label = if zh {
+                    format!(
+                        " ★ 推荐 {} ",
+                        theme::truncate_width(&rec.version_number, 18)
+                    )
+                } else {
+                    format!(" ★ Rec {} ", theme::truncate_width(&rec.version_number, 18))
+                };
+                let rec_w = theme::display_width(&rec_label) as u16;
+                if cur_x.saturating_add(rec_w + 2)
+                    <= banner_inner.x.saturating_add(banner_inner.width)
+                {
+                    row0_spans.push(Span::styled("  ", Style::default().bg(p.surface)));
+                    cur_x = cur_x.saturating_add(2);
+                    row0_spans.push(Span::styled(
+                        rec_label,
+                        Style::default()
+                            .fg(p.bg)
+                            .bg(p.gold)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    register_mouse(
+                        Rect {
+                            x: cur_x,
+                            y: banner_inner.y,
+                            width: rec_w,
+                            height: 1,
+                        },
+                        MouseAction::DetailInstallRecommended,
+                    );
+                    cur_x = cur_x.saturating_add(rec_w);
+                }
+            }
+            if let Some(inst) = detail.installed_version.as_deref() {
+                let inst_label = if zh {
+                    format!(" ✓ 已安装 {inst} ")
+                } else {
+                    format!(" ✓ Installed {inst} ")
+                };
+                let inst_w = theme::display_width(&inst_label) as u16;
+                if cur_x.saturating_add(inst_w + 1)
+                    <= banner_inner.x.saturating_add(banner_inner.width)
+                {
+                    row0_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+                    row0_spans.push(soft_badge(inst_label.trim(), p.green, p.surface));
+                }
+            }
+        }
+        let mut banner_lines = vec![Line::from(row0_spans)];
+        if banner_inner.height >= 2 {
+            if let Some(detail) = app.search.detail.detail.as_ref() {
+                let loaders_str = if detail.supported_loaders.is_empty() {
+                    "-".to_string()
+                } else {
+                    detail.supported_loaders.join("/")
+                };
+                let stats = if zh {
+                    format!(
+                        "↓ {} 次下载 · ♥ {} 收藏 · {} · 加载器 {} · 共 {} 个版本",
+                        format_num(detail.downloads),
+                        format_num(detail.followers),
+                        detail.license,
+                        loaders_str,
+                        detail.versions.len()
+                    )
+                } else {
+                    format!(
+                        "↓ {} downloads · ♥ {} followers · {} · loaders {} · {} versions",
+                        format_num(detail.downloads),
+                        format_num(detail.followers),
+                        detail.license,
+                        loaders_str,
+                        detail.versions.len()
+                    )
+                };
+                banner_lines.push(Line::from(vec![Span::styled(
+                    theme::truncate_width(&stats, banner_inner.width as usize),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                )]));
+            } else if app.search.detail.loading {
+                banner_lines.push(Line::from(vec![Span::styled(
+                    format!(
+                        "{} {}",
+                        theme::spinner(app.frame),
+                        lang.pick(
+                            "Fetching project metadata, versions & dependencies from Modrinth…",
+                            "正在从 Modrinth 加载项目信息、版本列表与依赖关系…",
+                        )
+                    ),
+                    Style::default().fg(p.gold).bg(p.surface),
+                )]));
+            } else if let Some(err) = app.search.detail.error.as_deref() {
+                banner_lines.push(Line::from(vec![Span::styled(
+                    theme::truncate_width(err, banner_inner.width as usize),
+                    Style::default().fg(p.red).bg(p.surface),
+                )]));
+            }
+        }
+        if banner_inner.height >= 3 {
+            if let Some(detail) = app.search.detail.detail.as_ref() {
+                let desc = if detail.description.is_empty() {
+                    lang.pick("No description", "无简介")
+                } else {
+                    detail.description.as_str()
+                };
+                banner_lines.push(Line::from(vec![Span::styled(
+                    theme::truncate_width(desc, banner_inner.width as usize),
+                    Style::default().fg(p.text_faint).bg(p.surface),
+                )]));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(banner_lines).style(Style::default().bg(p.surface)),
+            banner_inner,
+        );
+    }
+
+    // ── 2. Interactive Filter Strip ────────────────────────────────
+    let filter_area = rows[1];
+    frame.render_widget(
+        Block::default().style(Style::default().bg(p.surface)),
+        filter_area,
+    );
+    let mc_text = app
+        .search
+        .detail
+        .mc_filter
+        .as_deref()
+        .unwrap_or_else(|| lang.pick("All", "全部"));
+    let loader_text = app
+        .search
+        .detail
+        .loader_filter
+        .as_deref()
+        .unwrap_or_else(|| lang.pick("All", "全部"));
+    let compat_label = if app.search.detail.compatible_only {
+        lang.pick("[a] Compat only", "[a] 仅适配当前")
+    } else {
+        lang.pick("[a] All builds", "[a] 显示全部版本")
+    };
+    let pills: Vec<(String, Color, bool, MouseAction)> = vec![
+        (
+            format!(" [m] MC:{mc_text} "),
+            p.cyan,
+            app.search.detail.mc_filter.is_some(),
+            MouseAction::DetailFilterMc,
+        ),
+        (
+            format!(" [l] {}:{loader_text} ", lang.pick("Loader", "加载器")),
+            p.purple,
+            app.search.detail.loader_filter.is_some(),
+            MouseAction::DetailFilterLoader,
+        ),
+        (
+            format!(" [c] {} ", app.search.detail.channel.label(zh)),
+            p.blue,
+            app.search.detail.channel != crate::discover::ChannelFilter::All,
+            MouseAction::DetailFilterChannel,
+        ),
+        (
+            format!(" [s] {} ", app.search.detail.sort.label(zh)),
+            p.gold,
+            true,
+            MouseAction::DetailFilterSort,
+        ),
+        (
+            format!(" {compat_label} "),
+            p.green,
+            app.search.detail.compatible_only,
+            MouseAction::DetailFilterCompat,
+        ),
+    ];
+    let mut filter_spans: Vec<Span<'static>> =
+        vec![Span::styled(" ", Style::default().bg(p.surface))];
+    let mut fx = filter_area.x.saturating_add(1);
+    for (text, color, active, action) in pills {
+        let w = theme::display_width(&text) as u16;
+        if fx.saturating_add(w) > filter_area.x.saturating_add(filter_area.width) {
+            break;
+        }
+        let style = if active {
+            Style::default()
+                .fg(color)
+                .bg(theme::mix(p.surface, color, 0.20))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.text_dim).bg(p.surface_alt)
+        };
+        filter_spans.push(Span::styled(text, style));
+        register_mouse(
+            Rect {
+                x: fx,
+                y: filter_area.y,
+                width: w,
+                height: 1,
+            },
+            action,
+        );
+        fx = fx.saturating_add(w).saturating_add(1);
+        filter_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(filter_spans)).style(Style::default().bg(p.surface)),
+        filter_area,
+    );
+
+    // ── 3. Master-Detail Body ──────────────────────────────────────
+    let body = rows[2];
+    if app.search.detail.loading && app.search.detail.detail.is_none() {
+        let loading_block = panel(
+            lang.pick("VERSIONS", "版本列表"),
+            accent,
+            false,
+            t,
+            p.surface,
+        );
+        let inner = loading_block.inner(body);
+        frame.render_widget(loading_block, body);
+        let mut lines = Vec::new();
+        for idx in 0..(inner.height as usize / 2).min(6) {
+            let shimmer = theme::pulse(t * 1.4 + idx as f64 * 0.5, 2.5);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {} ", theme::spinner(app.frame + idx as u64 * 3)),
+                    Style::default().fg(accent).bg(p.surface),
+                ),
+                Span::styled(
+                    "░".repeat((inner.width as usize).saturating_sub(6)),
+                    Style::default()
+                        .fg(theme::mix(p.surface, accent, 0.14 + shimmer * 0.25))
+                        .bg(p.surface),
+                ),
+            ]));
+            lines.push(Line::from(""));
+        }
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(p.surface)),
+            inner,
+        );
+        return;
+    }
+
+    if let Some(err) = app.search.detail.error.as_deref() {
+        if app.search.detail.detail.is_none() {
+            let err_block = panel(
+                lang.pick("DETAIL ERROR", "加载失败"),
+                p.red,
+                true,
+                t,
+                p.surface,
+            );
+            let inner = err_block.inner(body);
+            frame.render_widget(err_block, body);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(vec![Span::styled(
+                        lang.pick("✕  Could not load project detail", "✕  无法加载项目详情"),
+                        Style::default()
+                            .fg(p.red)
+                            .bg(p.surface)
+                            .add_modifier(Modifier::BOLD),
+                    )]),
+                    Line::from(""),
+                    Line::from(vec![Span::styled(
+                        err.to_string(),
+                        Style::default().fg(p.text_dim).bg(p.surface),
+                    )]),
+                    Line::from(""),
+                    Line::from(vec![Span::styled(
+                        lang.pick(
+                            "Press r to retry, or Esc to go back to search results.",
+                            "按 r 重试，或按 Esc 返回搜索结果。",
+                        ),
+                        Style::default().fg(p.text_faint).bg(p.surface),
+                    )]),
+                ])
+                .wrap(Wrap { trim: true })
+                .style(Style::default().bg(p.surface)),
+                inner,
+            );
+            return;
+        }
+    }
+
+    let Some(detail) = app.search.detail.detail.as_ref() else {
+        return;
+    };
+    let filtered = app.search.detail.filtered_indices();
+    let (left_area, right_area) = split_master_detail(body, 46);
+
+    // ── Left Pane: Version List ────────────────────────────────────
+    let list_title = if filtered.is_empty() {
+        format!(
+            "{} · 0/{}",
+            lang.pick("VERSIONS", "版本列表"),
+            detail.versions.len()
+        )
+    } else {
+        format!(
+            "{} · {}/{} ({})",
+            lang.pick("VERSIONS", "版本列表"),
+            app.search.detail.selected + 1,
+            filtered.len(),
+            detail.versions.len()
+        )
+    };
+    let left_block = panel(list_title, accent, true, t, p.surface);
+    let left_inner = left_block.inner(left_area);
+    frame.render_widget(left_block, left_area);
+
+    if left_inner.height > 0 {
+        if filtered.is_empty() {
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(vec![Span::styled(
+                        lang.pick(
+                            "No versions match current filters.",
+                            "当前筛选条件下没有匹配的版本。",
+                        ),
+                        Style::default()
+                            .fg(p.gold)
+                            .bg(p.surface)
+                            .add_modifier(Modifier::BOLD),
+                    )]),
+                    Line::from(""),
+                    Line::from(vec![Span::styled(
+                        lang.pick(
+                            "Press a to show all versions, or m / l / c to adjust filters.",
+                            "按 a 显示全部版本，或按 m / l / c 调整筛选条件。",
+                        ),
+                        Style::default().fg(p.text_dim).bg(p.surface),
+                    )]),
+                ])
+                .wrap(Wrap { trim: true })
+                .style(Style::default().bg(p.surface)),
+                left_inner,
+            );
+        } else {
+            let item_height = if left_inner.height >= 8 {
+                2usize
+            } else {
+                1usize
+            };
+            let visible_items = (left_inner.height as usize / item_height).max(1);
+            let offset = window_offset(app.search.detail.selected, filtered.len(), visible_items);
+            let row_w = left_inner.width.saturating_sub(2) as usize;
+
+            let items: Vec<ListItem> = filtered
+                .iter()
+                .enumerate()
+                .map(|(slot, &vidx)| {
+                    let ver = &detail.versions[vidx];
+                    let is_sel = slot == app.search.detail.selected;
+                    let bg = if is_sel {
+                        theme::mix(p.surface, accent, 0.16)
+                    } else {
+                        p.surface
+                    };
+                    let (ch_tag, ch_color) = match ver.version_type.as_str() {
+                        "release" => ("[R]", p.green),
+                        "beta" => ("[B]", p.gold),
+                        _ => ("[A]", p.red),
+                    };
+                    let (match_dot, match_color) = if ver.recommended {
+                        ("★", p.gold)
+                    } else if ver.mc_match == MatchLevel::Mismatch
+                        || ver.loader_match == MatchLevel::Mismatch
+                    {
+                        ("✕", p.red)
+                    } else if ver.mc_match == MatchLevel::Exact
+                        && ver.loader_match != MatchLevel::Compatible
+                    {
+                        ("●", p.green)
+                    } else {
+                        ("◐", p.cyan)
+                    };
+                    let ver_label = theme::truncate_width(
+                        &ver.version_number,
+                        row_w.saturating_sub(14).max(10),
+                    );
+                    let line1 = Line::from(vec![
+                        Span::styled(
+                            format!(" {match_dot} "),
+                            Style::default()
+                                .fg(match_color)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{ch_tag} "),
+                            Style::default()
+                                .fg(ch_color)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            ver_label,
+                            Style::default()
+                                .fg(if is_sel { p.text } else { p.text_dim })
+                                .bg(bg)
+                                .add_modifier(if is_sel || ver.recommended {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::styled(
+                            format!("  {}", short_bytes(ver.file_size)),
+                            Style::default().fg(p.text_faint).bg(bg),
+                        ),
+                    ]);
+                    if item_height == 1 {
+                        ListItem::new(vec![line1])
+                    } else {
+                        let loaders = if ver.loaders.is_empty() {
+                            "-".to_string()
+                        } else {
+                            ver.loaders
+                                .iter()
+                                .take(2)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("/")
+                        };
+                        let mc_short = if ver.game_versions.is_empty() {
+                            "-".to_string()
+                        } else if ver.game_versions.len() > 2 {
+                            format!(
+                                "{},{} +{}",
+                                ver.game_versions[0],
+                                ver.game_versions[1],
+                                ver.game_versions.len() - 2
+                            )
+                        } else {
+                            ver.game_versions.join(",")
+                        };
+                        let mc_color = match ver.mc_match {
+                            MatchLevel::Exact => p.green,
+                            MatchLevel::Compatible => p.gold,
+                            MatchLevel::Mismatch => p.red,
+                            MatchLevel::Any => p.text_dim,
+                        };
+                        let line2_meta = format!("   {loaders} · ");
+                        let date_part = if ver.date_published.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", ver.date_published)
+                        };
+                        let mc_budget = row_w
+                            .saturating_sub(
+                                theme::display_width(&line2_meta)
+                                    + theme::display_width(&date_part)
+                                    + 1,
+                            )
+                            .max(8);
+                        let line2 = Line::from(vec![
+                            Span::styled(line2_meta, Style::default().fg(p.purple).bg(bg)),
+                            Span::styled(
+                                theme::truncate_width(&mc_short, mc_budget),
+                                Style::default().fg(mc_color).bg(bg),
+                            ),
+                            Span::styled(date_part, Style::default().fg(p.text_faint).bg(bg)),
+                        ]);
+                        ListItem::new(vec![line1, line2])
+                    }
+                })
+                .collect();
+
+            let list = List::new(items)
+                .highlight_symbol("▌")
+                .highlight_style(Style::default().bg(theme::mix(p.surface, accent, 0.16)))
+                .style(Style::default().bg(p.surface));
+            let mut state = ListState::default()
+                .with_offset(offset)
+                .with_selected(Some(app.search.detail.selected));
+            frame.render_stateful_widget(list, left_inner, &mut state);
+
+            let visible_count = visible_items.min(filtered.len().saturating_sub(offset));
+            for slot in 0..visible_count {
+                let y = left_inner.y + (slot * item_height) as u16;
+                let h = item_height
+                    .min((left_inner.y + left_inner.height).saturating_sub(y) as usize)
+                    as u16;
+                register_mouse(
+                    Rect {
+                        x: left_inner.x,
+                        y,
+                        width: left_inner.width,
+                        height: h,
+                    },
+                    MouseAction::DetailVersionRow(offset + slot),
+                );
+            }
+        }
+    }
+
+    // ── Right Pane: Selected Version Inspector ─────────────────────
+    let right_block = panel(
+        lang.pick("VERSION INSPECTOR", "版本详情与依赖"),
+        p.cyan,
+        false,
+        t,
+        p.surface,
+    );
+    let right_inner = right_block.inner(right_area);
+    frame.render_widget(right_block, right_area);
+
+    if right_inner.height == 0 {
+        return;
+    }
+    let Some(ver) = app.search.detail.selected_version() else {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![Span::styled(
+                lang.pick(
+                    "Select a version on the left to inspect compatibility & dependencies.",
+                    "在左侧选择一个版本以查看适配信息与依赖列表。",
+                ),
+                Style::default().fg(p.text_faint).bg(p.surface),
+            )]))
+            .wrap(Wrap { trim: true })
+            .style(Style::default().bg(p.surface)),
+            right_inner,
+        );
+        return;
+    };
+
+    // Place the clickable action bar at the top of the inspector pane so it is
+    // immediately visible and never obscured by bottom-right toast popups.
+    let (action_area, info_area) = if right_inner.height >= 5 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(right_inner);
+        (Some(split[0]), split[1])
+    } else {
+        (None, right_inner)
+    };
+
+    let w = info_area.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut dep_mouse_rows: Vec<(u16, usize)> = Vec::new();
+
+    // 1. Version title + channel + size + date
+    let ch_color = match ver.version_type.as_str() {
+        "release" => p.green,
+        "beta" => p.gold,
+        _ => p.red,
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            theme::truncate_width(&ver.version_number, w.saturating_sub(24).max(12)),
+            Style::default()
+                .fg(p.text)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" ", Style::default().bg(p.surface)),
+        soft_badge(ver.version_type.to_uppercase(), ch_color, p.surface),
+        Span::styled(
+            format!(
+                "  {} · {}",
+                theme::format_bytes(ver.file_size),
+                if ver.date_published.is_empty() {
+                    "-"
+                } else {
+                    &ver.date_published
+                }
+            ),
+            Style::default().fg(p.text_faint).bg(p.surface),
+        ),
+    ]));
+
+    // 2. Smart Recommendation / Compatibility Verdict
+    let reasons_text = ver.reasons(zh).join(" · ");
+    let (verdict_tag, verdict_color) = if ver.recommended {
+        (lang.pick("★ SMART RECOMMEND", "★ 智能推荐"), p.gold)
+    } else if ver.is_compatible_for_target() {
+        (lang.pick("✓ COMPATIBLE", "✓ 兼容当前实例"), p.green)
+    } else {
+        (lang.pick("⚠ MISMATCH", "⚠ 不兼容警告"), p.red)
+    };
+    lines.push(Line::from(vec![
+        solid_badge(verdict_tag, verdict_color),
+        Span::styled(" ", Style::default().bg(p.surface)),
+        Span::styled(
+            theme::truncate_width(
+                &reasons_text,
+                w.saturating_sub(theme::display_width(verdict_tag) + 4),
+            ),
+            Style::default().fg(verdict_color).bg(p.surface),
+        ),
+    ]));
+
+    // 3. Supported MC versions (highlighting active target_mc)
+    let mut mc_spans: Vec<Span<'static>> = vec![Span::styled(
+        format!("{} ", lang.pick("MC:", "适配 MC:")),
+        Style::default()
+            .fg(p.text_faint)
+            .bg(p.surface)
+            .add_modifier(Modifier::BOLD),
+    )];
+    let mut used_w = theme::display_width(lang.pick("MC: ", "适配 MC: "));
+    for (shown_mc, gv) in ver.game_versions.iter().enumerate() {
+        let token = if shown_mc == 0 {
+            gv.clone()
+        } else {
+            format!(", {gv}")
+        };
+        let tw = theme::display_width(&token);
+        if used_w + tw + 6 > w && shown_mc > 0 {
+            let rem = ver.game_versions.len() - shown_mc;
+            mc_spans.push(Span::styled(
+                format!(" +{rem}"),
+                Style::default().fg(p.text_faint).bg(p.surface),
+            ));
+            break;
+        }
+        let is_target = detail
+            .target_mc
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(gv));
+        mc_spans.push(Span::styled(
+            token,
+            if is_target {
+                Style::default()
+                    .fg(p.green)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.text_dim).bg(p.surface)
+            },
+        ));
+        used_w += tw;
+    }
+    if ver.game_versions.is_empty() {
+        mc_spans.push(Span::styled(
+            "-",
+            Style::default().fg(p.text_faint).bg(p.surface),
+        ));
+    }
+    lines.push(Line::from(mc_spans));
+
+    // 4. Supported Loaders
+    let mut loader_spans: Vec<Span<'static>> = vec![Span::styled(
+        format!("{} ", lang.pick("Loaders:", "加载器:")),
+        Style::default()
+            .fg(p.text_faint)
+            .bg(p.surface)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if ver.loaders.is_empty() {
+        loader_spans.push(Span::styled(
+            "-",
+            Style::default().fg(p.text_faint).bg(p.surface),
+        ));
+    } else {
+        for loader in ver.loaders.iter().take(6) {
+            let is_target = detail
+                .target_loader
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(loader));
+            let color = if is_target {
+                p.green
+            } else {
+                match loader.to_ascii_lowercase().as_str() {
+                    "fabric" => p.purple,
+                    "quilt" => p.pink,
+                    "neoforge" => p.orange,
+                    "forge" => p.blue,
+                    "iris" => p.cyan,
+                    "optifine" => p.gold,
+                    _ => p.lime,
+                }
+            };
+            loader_spans.push(soft_badge(loader, color, p.surface));
+            loader_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+        }
+    }
+    lines.push(Line::from(loader_spans));
+
+    // 5. Dependencies (clickable / `g` drill-down)
+    let missing_req = ver.missing_required_count();
+    let dep_header = if zh {
+        if missing_req > 0 {
+            format!(
+                "依赖列表 ({} · 缺 {} 必需) · d 切换 · g 查看依赖",
+                ver.dependencies.len(),
+                missing_req
+            )
+        } else {
+            format!(
+                "依赖列表 ({}) · d 切换 · g 进入依赖详情",
+                ver.dependencies.len()
+            )
+        }
+    } else if missing_req > 0 {
+        format!(
+            "Dependencies ({} · {} missing req) · d cycle · g open",
+            ver.dependencies.len(),
+            missing_req
+        )
+    } else {
+        format!(
+            "Dependencies ({}) · d cycle · g open dep",
+            ver.dependencies.len()
+        )
+    };
+    lines.push(Line::from(vec![Span::styled(
+        theme::truncate_width(&dep_header, w),
+        Style::default()
+            .fg(p.cyan)
+            .bg(p.surface)
+            .add_modifier(Modifier::BOLD),
+    )]));
+
+    if ver.dependencies.is_empty() {
+        lines.push(Line::from(vec![Span::styled(
+            lang.pick("  None", "  无外部依赖"),
+            Style::default().fg(p.text_faint).bg(p.surface),
+        )]));
+    } else {
+        let mut inspect_idx = 0usize;
+        let max_dep_rows = (info_area.height as usize)
+            .saturating_sub(lines.len())
+            .min(8);
+        for dep in ver.dependencies.iter().take(max_dep_rows) {
+            let inspectable = dep.slug.is_some() || dep.project_id.is_some();
+            let is_focused = inspectable && inspect_idx == app.search.detail.dep_cursor;
+            let row_bg = if is_focused {
+                theme::mix(p.surface, p.cyan, 0.16)
+            } else {
+                p.surface
+            };
+            let (tag, tag_color) = match dep.dependency_type.as_str() {
+                "required" => (lang.pick("REQ", "必需"), p.orange),
+                "optional" => (lang.pick("OPT", "可选"), p.cyan),
+                "incompatible" => (lang.pick("CONFLICT", "冲突"), p.red),
+                "embedded" => (lang.pick("EMB", "内置"), p.text_faint),
+                _ => (lang.pick("DEP", "依赖"), p.text_dim),
+            };
+            let (status_str, status_color) = if dep.dependency_type == "incompatible" {
+                if dep.installed {
+                    (lang.pick(" ⚠ INSTALLED", " ⚠ 已安装冲突"), p.red)
+                } else {
+                    (lang.pick(" ✓ ok", " ✓ 无冲突"), p.green)
+                }
+            } else if dep.installed {
+                (lang.pick(" ✓ installed", " ✓ 已安装"), p.green)
+            } else if dep.dependency_type == "required" {
+                (lang.pick(" missing", " 缺少"), p.gold)
+            } else {
+                ("", p.text_faint)
+            };
+            let row_y = info_area.y.saturating_add(lines.len() as u16);
+            if inspectable {
+                dep_mouse_rows.push((row_y, inspect_idx));
+                inspect_idx += 1;
+            }
+            let name_budget = w.saturating_sub(24).max(10);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if is_focused { " ▸ " } else { "   " },
+                    Style::default()
+                        .fg(if is_focused { p.cyan } else { p.text_faint })
+                        .bg(row_bg),
+                ),
+                Span::styled(
+                    format!("[{tag}] "),
+                    Style::default()
+                        .fg(tag_color)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    theme::truncate_width(&dep.title, name_budget),
+                    Style::default()
+                        .fg(if is_focused { p.text } else { p.text_dim })
+                        .bg(row_bg)
+                        .add_modifier(if is_focused {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(status_str, Style::default().fg(status_color).bg(row_bg)),
+            ]));
+        }
+        if ver.dependencies.len() > max_dep_rows {
+            lines.push(Line::from(vec![Span::styled(
+                if zh {
+                    format!(
+                        "   … 另有 {} 个依赖项",
+                        ver.dependencies.len() - max_dep_rows
+                    )
+                } else {
+                    format!(
+                        "   … +{} more dependencies",
+                        ver.dependencies.len() - max_dep_rows
+                    )
+                },
+                Style::default().fg(p.text_faint).bg(p.surface),
+            )]));
+        }
+    }
+
+    // 6. Changelog preview (if vertical space permits)
+    let remaining = (info_area.height as usize).saturating_sub(lines.len());
+    if remaining >= 2 && !ver.changelog.trim().is_empty() {
+        lines.push(Line::from(vec![Span::styled(
+            lang.pick("Changelog:", "更新日志:"),
+            Style::default()
+                .fg(p.text_faint)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        )]));
+        for cl in ver
+            .changelog
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(remaining.saturating_sub(1).min(3))
+        {
+            lines.push(Line::from(vec![Span::styled(
+                format!("  {}", theme::truncate_width(cl, w.saturating_sub(2))),
+                Style::default().fg(p.text_dim).bg(p.surface),
+            )]));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(p.surface)),
+        info_area,
+    );
+    for (row_y, slot) in dep_mouse_rows {
+        if row_y < info_area.y.saturating_add(info_area.height) {
+            register_mouse(
+                Rect {
+                    x: info_area.x,
+                    y: row_y,
+                    width: info_area.width,
+                    height: 1,
+                },
+                MouseAction::DetailInspectDep(slot),
+            );
+        }
+    }
+
+    // 7. Bottom clickable Action Bar
+    if let Some(bar) = action_area {
+        frame.render_widget(Block::default().style(Style::default().bg(p.surface)), bar);
+        let mut bar_spans: Vec<Span<'static>> = Vec::new();
+        let mut bx = bar.x;
+
+        let install_lbl = lang.pick(" Enter Install selected ", " 回车 安装所选 ");
+        let install_w = theme::display_width(install_lbl) as u16;
+        if bx.saturating_add(install_w) <= bar.x.saturating_add(bar.width) {
+            bar_spans.push(Span::styled(
+                install_lbl.to_string(),
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.green)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            register_mouse(
+                Rect {
+                    x: bx,
+                    y: bar.y,
+                    width: install_w,
+                    height: 1,
+                },
+                MouseAction::DetailInstallSelected,
+            );
+            bx = bx.saturating_add(install_w).saturating_add(1);
+            bar_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+        }
+
+        if detail.recommended_version_id.is_some() {
+            let rec_lbl = lang.pick(" R ★ Recommend ", " R ★ 智能推荐 ");
+            let rec_w = theme::display_width(rec_lbl) as u16;
+            if bx.saturating_add(rec_w) <= bar.x.saturating_add(bar.width) {
+                bar_spans.push(Span::styled(
+                    rec_lbl.to_string(),
+                    Style::default()
+                        .fg(p.bg)
+                        .bg(p.gold)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                register_mouse(
+                    Rect {
+                        x: bx,
+                        y: bar.y,
+                        width: rec_w,
+                        height: 1,
+                    },
+                    MouseAction::DetailInstallRecommended,
+                );
+                bx = bx.saturating_add(rec_w).saturating_add(1);
+                bar_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+            }
+        }
+
+        let extra_hint = lang.pick("o web · r reload", "o 网页 · r 刷新");
+        if bx.saturating_add(theme::display_width(extra_hint) as u16)
+            <= bar.x.saturating_add(bar.width)
+        {
+            bar_spans.push(Span::styled(
+                extra_hint.to_string(),
+                Style::default().fg(p.text_faint).bg(p.surface),
+            ));
+        }
+
+        frame.render_widget(
+            Paragraph::new(Line::from(bar_spans)).style(Style::default().bg(p.surface)),
+            bar,
         );
     }
 }

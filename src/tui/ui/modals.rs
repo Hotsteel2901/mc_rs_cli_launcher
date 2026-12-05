@@ -15,16 +15,15 @@ use crate::tui::app::{
 use crate::tui::i18n::Lang;
 use crate::tui::theme;
 use crate::tui::ui::register_mouse;
-use crate::tui::ui::widgets::{badge, centered_rect, input_line, panel};
+use crate::tui::ui::widgets::{badge, centered_rect, dim_backdrop, input_line, panel};
 
 pub fn render(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let Some(modal) = app.modal.as_ref() else {
         return;
     };
     let p = theme::palette();
-    // A solid backdrop keeps dialogs readable over any screen.
-    frame.render_widget(Clear, area);
-    frame.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
+    // Dim the screen beneath the modal so dialogs pop while keeping spatial context.
+    dim_backdrop(frame.buffer_mut(), area, p.bg);
     register_mouse(area, MouseAction::CloseModal);
     let lang = app.lang();
     match modal {
@@ -139,7 +138,7 @@ fn drop_import(frame: &mut Frame, lang: Lang, state: &DropImportState, area: Rec
                 ),
                 Span::styled(" ", Style::default().bg(row_bg)),
                 Span::styled(
-                    theme::truncate_chars(
+                    theme::truncate_width(
                         &format!("{}{size_text}", asset.display_name),
                         title_budget,
                     ),
@@ -156,7 +155,7 @@ fn drop_import(frame: &mut Frame, lang: Lang, state: &DropImportState, area: Rec
             let line2 = Line::from(vec![
                 Span::styled("              ", Style::default().bg(row_bg)),
                 Span::styled(
-                    theme::truncate_chars(&detail, row_width.saturating_sub(15).max(12)),
+                    theme::truncate_width(&detail, row_width.saturating_sub(15).max(12)),
                     Style::default()
                         .fg(if asset.kind.is_supported() {
                             p.text_faint
@@ -497,7 +496,7 @@ fn command_palette(
                     badge(theme::pad_width(cmd.category, 6), cat_color, row_bg),
                     Span::styled(" ", Style::default().bg(row_bg)),
                     Span::styled(
-                        theme::truncate_chars(cmd.title, title_budget),
+                        theme::truncate_width(cmd.title, title_budget),
                         Style::default()
                             .fg(if selected { p.text } else { p.text_dim })
                             .bg(row_bg)
@@ -561,7 +560,7 @@ fn command_palette(
         });
     frame.render_widget(
         Paragraph::new(Line::from(vec![Span::styled(
-            theme::truncate_chars(&detail_hint, rows[3].width as usize),
+            theme::truncate_width(&detail_hint, rows[3].width as usize),
             Style::default().fg(p.text_faint).bg(p.surface),
         )]))
         .style(Style::default().bg(p.surface)),
@@ -718,11 +717,22 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
         ]),
         Line::from(vec![key("s"), desc(tr("search Modrinth", "搜索 Modrinth"))]),
         Line::from(vec![key("a"), desc(tr("accounts", "账号"))]),
+        Line::from(vec![
+            key("t / d"),
+            desc(tr("mirror speedtest / environment doctor", "镜像测速 / 环境诊断")),
+        ]),
+        Line::from(vec![
+            key("P / L / U"),
+            desc(tr("server ping / game logs / disk stats", "服务器测速 / 游戏日志 / 磁盘统计")),
+        ]),
         Line::from(""),
         section(tr("VERSIONS", "版本与实例")),
         Line::from(vec![key("↑ / ↓"), desc(tr("choose a version", "选择版本"))]),
+        Line::from(vec![key("f"), desc(tr("inline filter instances by name/loader", "本地即时筛选实例"))]),
         Line::from(vec![key("enter"), desc(tr("play the selected version", "启动所选版本"))]),
         Line::from(vec![key("v"), desc(tr("make it the active instance", "设为活跃实例"))]),
+        Line::from(vec![key("o"), desc(tr("edit Minecraft options.txt / apply FPS presets", "编辑 options.txt / 一键性能画质预设"))]),
+        Line::from(vec![key("L"), desc(tr("view latest.log for selected instance", "查看所选实例游戏日志"))]),
         Line::from(vec![key("i"), desc(tr("select or install a mod loader", "选择或安装加载器"))]),
         Line::from(vec![key("n"), desc(tr("download another version", "下载其他版本"))]),
         Line::from(vec![
@@ -742,10 +752,24 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
         Line::from(""),
         section(tr("MODS", "模组")),
         Line::from(vec![key("space"), desc(tr("enable / disable the selected jar", "启用/禁用所选 JAR"))]),
+        Line::from(vec![key("f"), desc(tr("inline filter local mods by name/id/author", "本地即时筛选模组"))]),
+        Line::from(vec![key("E / D"), desc(tr("enable all / disable all mods in active instance", "批量启用 / 禁用当前实例全部模组"))]),
         Line::from(vec![key("x"), desc(tr("uninstall after confirmation", "确认后卸载"))]),
         Line::from(vec![key("s / /"), desc(tr("browse or search Modrinth", "浏览或搜索 Modrinth"))]),
         Line::from(vec![key("O"), desc(tr("install recommended optimization mods", "安装推荐优化模组"))]),
         Line::from(vec![key("u / U"), desc(tr("check / apply Modrinth updates", "检查 / 应用 Modrinth 更新"))]),
+        Line::from(""),
+        section(tr("RESOURCE SEARCH & DETAIL PAGE", "资源搜索与详情页")),
+        Line::from(vec![key("t / T"), desc(tr("switch Mods / Resource Packs / Shaders / Data Packs / Modpacks", "切换模组 / 资源包 / 光影 / 数据包 / 整合包"))]),
+        Line::from(vec![key("enter / →"), desc(tr("open project detail page with version picker & smart recommend", "进入资源详情页（版本选择、依赖列出与智能推荐）"))]),
+        Line::from(vec![key("I"), desc(tr("quick install latest compatible version from search list", "在搜索列表中直接快捷安装"))]),
+        Line::from(vec![key("m / l / c / s / a"), desc(tr("inside detail: filter MC / loader / channel / sort / compat-only", "详情页内：筛选 MC / 加载器 / 发布通道 / 排序 / 仅适配"))]),
+        Line::from(vec![key("enter / R"), desc(tr("inside detail: install selected / ★ smart-recommended version", "详情页内：安装所选版本 / ★ 智能推荐版本"))]),
+        Line::from(vec![key("d / g / esc"), desc(tr("inside detail: cycle dep / drill into dep detail / go back", "详情页内：切换依赖 / 跳转依赖详情页 / 返回上一级"))]),
+        Line::from(""),
+        section(tr("ACTIVITY LOG (7)", "活动日志 (7)")),
+        Line::from(vec![key("/ / e"), desc(tr("filter text / cycle severity (All / Warn+ / Error)", "文本筛选 / 切换级别（全部 / 警告+ / 仅错误）"))]),
+        Line::from(vec![key("f / w"), desc(tr("pause-follow / export to launcher_activity.log", "暂停跟随 / 导出日志到文件"))]),
         Line::from(""),
         section(tr("TOOLS & MAINTENANCE (9)", "工具与维护 (9)")),
         Line::from(vec![key("enter"), desc(tr("run selected tool", "运行当前选中的工具"))]),
@@ -754,6 +778,9 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
         Line::from(vec![key("r / R"), desc(tr("quick repair / deep SHA-1 repair", "快速修复 / 深度 SHA-1 校验修复"))]),
         Line::from(vec![key("p / y"), desc(tr("scan unused cache / confirm prune", "扫描冗余缓存 / 确认清理"))]),
         Line::from(vec![key("c"), desc(tr("analyze latest crash report", "分析最近一次崩溃报告"))]),
+        Line::from(vec![key("S / P / +"), desc(tr("ping all servers / ad-hoc ping / add bookmark", "并发测服 / 临时测服 / 添加书签"))]),
+        Line::from(vec![key("L / e"), desc(tr("view instance latest.log / toggle errors only", "查看实例游戏日志 / 仅看错误"))]),
+        Line::from(vec![key("u"), desc(tr("scan disk usage & playtime stats", "扫描磁盘占用与游玩统计"))]),
         Line::from(""),
         section(tr("SETTINGS", "设置")),
         Line::from(vec![key("↑ / ↓"), desc(tr("choose a preference", "选择偏好项"))]),
@@ -1111,9 +1138,9 @@ fn picker_modal(frame: &mut Frame, lang: Lang, picker: &PickerState, area: Rect,
             .filter_map(|index| picker.items.get(*index))
             .map(|item| {
                 let tag_color = match item.tag.as_str() {
-                    "release" => p.green,
-                    "snapshot" | "custom" => p.gold,
-                    "installed" | "active" => p.cyan,
+                    "release" | "preset" => p.green,
+                    "snapshot" | "custom" | "toggle" => p.gold,
+                    "installed" | "active" | "edit" => p.cyan,
                     _ => p.text_faint,
                 };
                 let tag_text = match item.tag.as_str() {
@@ -1123,31 +1150,25 @@ fn picker_modal(frame: &mut Frame, lang: Lang, picker: &PickerState, area: Rect,
                     "active" => lang.pick("active", "当前"),
                     "new" => lang.pick("install new", "安装"),
                     "custom" => lang.pick("custom", "自定义"),
+                    "preset" => lang.pick("preset", "预设"),
+                    "edit" => lang.pick("edit", "编辑"),
+                    "toggle" => lang.pick("toggle", "切换"),
                     other => other,
                 };
                 let inner_width = rows[2].width as usize;
-                let label_width = if inner_width < 60 { 14 } else { 22 };
+                let label_width = if inner_width < 60 { 16 } else { 24 };
                 let meta_width = inner_width.saturating_sub(27 + label_width).clamp(6, 36);
                 let mut spans = vec![
                     Span::styled(" ◆ ", Style::default().fg(tag_color).bg(p.surface)),
                     Span::styled(
-                        theme::pad_width(
-                            &theme::truncate_chars(&item.label, label_width),
-                            label_width,
-                        ),
+                        theme::fit_width(&item.label, label_width),
                         Style::default()
                             .fg(p.text)
                             .bg(p.surface)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!(
-                            " {}",
-                            theme::pad_width(
-                                &theme::truncate_chars(&item.meta, meta_width),
-                                meta_width
-                            )
-                        ),
+                        format!(" {}", theme::fit_width(&item.meta, meta_width)),
                         Style::default().fg(p.text_faint).bg(p.surface),
                     ),
                 ];
@@ -1229,7 +1250,7 @@ fn window_offset(selected: usize, len: usize, visible: usize) -> usize {
 
 fn login(frame: &mut Frame, lang: Lang, selected: usize, area: Rect, t: f64) {
     let p = theme::palette();
-    let rect = centered_rect(area, 92, 70, 14);
+    let rect = centered_rect(area, 92, 72, 16);
     frame.render_widget(Clear, rect);
     let block = panel(
         lang.pick("MICROSOFT LOGIN", "Microsoft 登录"),
@@ -1265,14 +1286,16 @@ fn login(frame: &mut Frame, lang: Lang, selected: usize, area: Rect, t: f64) {
             ),
         ),
     ];
+    let card_h = if inner.height >= 12 { 4 } else { 3 };
+    let gap_h = if inner.height >= 13 { 1 } else { 0 };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
-            Constraint::Length(3),
-            Constraint::Length(1),
-            Constraint::Length(3),
-            Constraint::Min(1),
+            Constraint::Length(card_h),
+            Constraint::Length(gap_h),
+            Constraint::Length(card_h),
+            Constraint::Min(0),
             Constraint::Length(1),
         ])
         .split(inner);
@@ -1329,7 +1352,10 @@ fn login(frame: &mut Frame, lang: Lang, selected: usize, area: Rect, t: f64) {
             ),
         ]);
         let description = Line::from(vec![Span::styled(
-            theme::truncate_chars(option.1, inner.width.saturating_sub(3) as usize),
+            format!(
+                "  {}",
+                theme::truncate_width(option.1, inner.width.saturating_sub(3) as usize)
+            ),
             Style::default().fg(p.text_faint).bg(bg),
         )]);
         frame.render_widget(

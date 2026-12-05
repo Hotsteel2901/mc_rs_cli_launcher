@@ -56,6 +56,11 @@ pub enum BackendEvent {
         query: String,
         result: Result<serde_json::Value, String>,
     },
+    ProjectDetail {
+        request: u64,
+        slug: String,
+        result: Result<Box<crate::discover::ProjectDetail>, String>,
+    },
     Manifest {
         request: u64,
         result: Result<serde_json::Value, String>,
@@ -77,6 +82,17 @@ pub enum BackendEvent {
     },
     PrunePlan {
         plan: Result<crate::maintenance::PrunePlan, String>,
+    },
+    ServerPings {
+        entries: Vec<crate::servers::ServerPingEntry>,
+        ad_hoc: bool,
+    },
+    DiskStats {
+        stats: crate::maintenance::DiskStats,
+    },
+    GameLog {
+        instance: String,
+        snapshot: Option<crate::diagnose::InstanceLogSnapshot>,
     },
 }
 
@@ -401,6 +417,7 @@ pub fn start_install_resourcepack(
     instance: String,
     slug: String,
     title: String,
+    version_id: Option<String>,
 ) {
     spawn_job(
         tx,
@@ -408,8 +425,14 @@ pub fn start_install_resourcepack(
         format!("Install resource pack {title}"),
         move |tx, id| {
             phase(tx, id, 1, 2, "Resolve Modrinth project");
-            let report = crate::discover::install_resourcepack(&game_dir, &instance, &slug, true)
-                .map_err(|error| error.to_string())?;
+            let report = crate::discover::install_resourcepack_version(
+                &game_dir,
+                &instance,
+                &slug,
+                version_id.as_deref(),
+                true,
+            )
+            .map_err(|error| error.to_string())?;
             phase(tx, id, 2, 2, "Enable resource pack");
             Ok(format!(
                 "Installed resource pack '{}' ({})",
@@ -426,11 +449,18 @@ pub fn start_install_shader(
     instance: String,
     slug: String,
     title: String,
+    version_id: Option<String>,
 ) {
     spawn_job(tx, id, format!("Install shader {title}"), move |tx, id| {
         phase(tx, id, 1, 2, "Resolve Modrinth project");
-        let report = crate::discover::install_shader(&game_dir, &instance, &slug, true)
-            .map_err(|error| error.to_string())?;
+        let report = crate::discover::install_shader_version(
+            &game_dir,
+            &instance,
+            &slug,
+            version_id.as_deref(),
+            true,
+        )
+        .map_err(|error| error.to_string())?;
         phase(tx, id, 2, 2, "Enable shader pack");
         Ok(format!(
             "Installed shader '{}' ({}) · {}",
@@ -439,6 +469,95 @@ pub fn start_install_shader(
             report.support.summary(false)
         ))
     });
+}
+
+pub fn start_install_datapack(
+    tx: EventSender,
+    id: u64,
+    game_dir: std::path::PathBuf,
+    instance: String,
+    slug: String,
+    title: String,
+    version_id: Option<String>,
+) {
+    spawn_job(
+        tx,
+        id,
+        format!("Install data pack {title}"),
+        move |tx, id| {
+            phase(tx, id, 1, 2, "Resolve Modrinth project");
+            let report = crate::discover::install_datapack_version(
+                &game_dir,
+                &instance,
+                &slug,
+                version_id.as_deref(),
+            )
+            .map_err(|error| error.to_string())?;
+            phase(tx, id, 2, 2, "Save data pack");
+            Ok(format!(
+                "Installed data pack '{}' ({})",
+                report.title, report.file
+            ))
+        },
+    );
+}
+
+pub fn start_install_modpack_remote(
+    tx: EventSender,
+    id: u64,
+    game_dir: std::path::PathBuf,
+    slug: String,
+    title: String,
+    version_id: Option<String>,
+) {
+    spawn_job(tx, id, format!("Install modpack {title}"), move |tx, id| {
+        phase(tx, id, 1, 2, "Download .mrpack");
+        let report =
+            crate::discover::install_modpack_version(&game_dir, &slug, version_id.as_deref(), None)
+                .map_err(|error| error.to_string())?;
+        phase(tx, id, 2, 2, "Import modpack files");
+        Ok(format!(
+            "Imported modpack '{}' as instance '{}' (MC {})",
+            title, report.id, report.base
+        ))
+    });
+}
+
+pub fn start_project_detail(
+    tx: EventSender,
+    request: u64,
+    game_dir: std::path::PathBuf,
+    slug: String,
+    instance: Option<String>,
+    loader: Option<String>,
+) {
+    let failure_tx = tx.clone();
+    let failure_slug = slug.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-tui-detail".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::discover::fetch_project_detail(
+                    &game_dir,
+                    &slug,
+                    instance.as_deref(),
+                    loader.as_deref(),
+                )
+            }))
+            .unwrap_or_else(|_| Err("Project detail task panicked".into()));
+            let _ = tx.send(BackendEvent::ProjectDetail {
+                request,
+                slug,
+                result: result.map(Box::new),
+            });
+        });
+    if let Err(error) = spawned {
+        let _ = failure_tx.send(BackendEvent::ProjectDetail {
+            request,
+            slug: failure_slug,
+            result: Err(format!("Cannot load project detail: {error}")),
+        });
+    }
 }
 
 pub fn start_import_shader(
@@ -546,13 +665,18 @@ pub fn start_search(
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                 || -> Result<serde_json::Value, String> {
+                    // Resolve base Minecraft version for renamed/modpack
+                    // instances so Modrinth facets still match real MC versions.
+                    let base_mc = mc_version
+                        .as_deref()
+                        .map(|ver| crate::instance::instance_base(&game_dir, ver));
                     let mut value = crate::discover::search(
                         kind,
                         &query,
                         &sort,
                         page,
                         crate::discover::PAGE_SIZE,
-                        mc_version.as_deref(),
+                        base_mc.as_deref(),
                         loader.as_deref(),
                         category.as_deref(),
                     )?;
@@ -789,6 +913,112 @@ pub fn start_prune_preview(tx: EventSender, game_dir: std::path::PathBuf) {
     if let Err(error) = spawned {
         let _ = failure_tx.send(BackendEvent::PrunePlan {
             plan: Err(format!("Cannot start cache scan: {error}")),
+        });
+    }
+}
+
+pub fn start_server_pings(
+    tx: EventSender,
+    game_dir: std::path::PathBuf,
+    active_instance: Option<String>,
+) {
+    let failure_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-tui-server-ping".into())
+        .spawn(move || {
+            let entries = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let servers =
+                    crate::servers::list_all_servers(&game_dir, active_instance.as_deref());
+                crate::servers::ping_servers(&servers, Duration::from_secs(4))
+            }))
+            .unwrap_or_default();
+            let _ = tx.send(BackendEvent::ServerPings {
+                entries,
+                ad_hoc: false,
+            });
+        });
+    if spawned.is_err() {
+        let _ = failure_tx.send(BackendEvent::ServerPings {
+            entries: Vec::new(),
+            ad_hoc: false,
+        });
+    }
+}
+
+pub fn start_single_ping(tx: EventSender, address: String) {
+    let failure_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-tui-single-ping".into())
+        .spawn(move || {
+            let entry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let server = crate::servers::SavedServer {
+                    name: address.clone(),
+                    address: address.clone(),
+                    source: "ad-hoc".into(),
+                };
+                crate::servers::ping_servers(&[server], Duration::from_secs(4))
+            }))
+            .unwrap_or_default();
+            let _ = tx.send(BackendEvent::ServerPings {
+                entries: entry,
+                ad_hoc: true,
+            });
+        });
+    if spawned.is_err() {
+        let _ = failure_tx.send(BackendEvent::ServerPings {
+            entries: Vec::new(),
+            ad_hoc: true,
+        });
+    }
+}
+
+pub fn start_disk_stats(tx: EventSender, game_dir: std::path::PathBuf) {
+    let failure_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-tui-disk-stats".into())
+        .spawn(move || {
+            let stats = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::maintenance::collect_disk_stats(&game_dir)
+            }))
+            .unwrap_or_default();
+            let _ = tx.send(BackendEvent::DiskStats { stats });
+        });
+    if spawned.is_err() {
+        let _ = failure_tx.send(BackendEvent::DiskStats {
+            stats: crate::maintenance::DiskStats::default(),
+        });
+    }
+}
+
+pub fn start_load_game_log(
+    tx: EventSender,
+    game_dir: std::path::PathBuf,
+    instance: String,
+    errors_only: bool,
+    crash_first: bool,
+) {
+    let failure_tx = tx.clone();
+    let instance_fallback = instance.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-tui-game-log".into())
+        .spawn(move || {
+            let snapshot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::diagnose::read_instance_log(
+                    &game_dir,
+                    &instance,
+                    240,
+                    errors_only,
+                    None,
+                    crash_first,
+                )
+            }))
+            .unwrap_or(None);
+            let _ = tx.send(BackendEvent::GameLog { instance, snapshot });
+        });
+    if spawned.is_err() {
+        let _ = failure_tx.send(BackendEvent::GameLog {
+            instance: instance_fallback,
+            snapshot: None,
         });
     }
 }
