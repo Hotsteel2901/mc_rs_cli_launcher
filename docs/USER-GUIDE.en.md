@@ -51,7 +51,18 @@ hot-rs-launcher offline Pixel --dir ./minecraft
 hot-rs-launcher accounts --json --dir ./minecraft
 ```
 
-**Microsoft for Java Edition.** Use an entitled personal account and an approved application. The application owner must support personal Microsoft accounts in [Entra registration](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration), enable **Allow public client flows**, and meet Xbox and [Minecraft API review](https://help.minecraft.net/hc/en-us/articles/16254801392141-New-Java-Edition-Game-Service-API-Review-or-Application-Process) requirements. For browser login register the exact mobile/desktop redirect `https://login.microsoftonline.com/common/oauth2/nativeclient`. Set `MC_LAUNCHER_CLIENT_ID` to the approved application’s client UUID, or build with `HOT_RS_MICROSOFT_CLIENT_ID`. Do not use an object ID, a client secret, or another launcher’s identity.
+**Microsoft for Java Edition.** Use an entitled personal account and an approved application. The application owner must support personal Microsoft accounts in [Entra registration](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration), enable **Allow public client flows**, and meet Xbox and [Minecraft API review](https://help.minecraft.net/hc/en-us/articles/16254801392141-New-Java-Edition-Game-Service-API-Review-or-Application-Process) requirements. For browser login register the exact mobile/desktop redirect `https://login.microsoftonline.com/common/oauth2/nativeclient`. Copy **Application (client) ID** from the registration’s Overview in the [Entra admin center](https://entra.microsoft.com/). Never use an email, object ID, tenant ID, password, client secret or another launcher’s application. Reinstalling Forge or deleting accounts cannot resolve a missing or unapproved application.
+
+**Fix a missing ID in the TUI.** Press **5 → m** to see setup if required, or **5 → i** at any time. Use ↑↓ or End to read the guide. Press Enter, paste the UUID and press Enter to save. Ctrl+U clears the masked field. Esc cancels. Replacing an existing ID requires confirmation. Saving does not sign you in; press m to select a method. Use 5 → i → x and confirm to clear only the local ID. For an expired session restore the original ID or sign in again after changing apps. Press a to create a local offline profile explicitly. It becomes the default without deleting the Microsoft account. For a new profile `wizard` offers 2 browser, 4 device code, 5 setup only, and defaults to 3 skip.
+
+**Equivalent CLI.** Replace `CLIENT_UUID` with the approved value. Use the same `--dir` as the TUI. If the TUI uses its default, omit `--dir` throughout; the default is `minecraft` beside the executable. The first command saves, the second reports the source only. Replacing a saved ID requires `--yes`. Use `microsoft-client --reset` only to clear it.
+
+```sh
+hot-rs-launcher microsoft-client CLIENT_UUID --dir ./minecraft
+hot-rs-launcher microsoft-client --json --dir ./minecraft
+```
+
+**Priority:** runtime `MC_LAUNCHER_CLIENT_ID` > `launcher_microsoft_client_id.txt` under this game directory > build-time `HOT_RS_MICROSOFT_CLIENT_ID`. An empty or invalid override blocks fallback. For a temporary Fish override use `set -gx MC_LAUNCHER_CLIENT_ID 'CLIENT_UUID'`. To save locally instead, run `set -e MC_LAUNCHER_CLIENT_ID` and reopen the launcher first. This prevents silently writing a shadowed setting. Check, sign in and verify with the following commands.
 
 ```sh
 hot-rs-launcher login --device-code --check --json --dir ./minecraft

@@ -10,3 +10,4 @@ launcher_secrets.enc
 launcher_secrets.key
 /dist/
 /tools/__pycache__/
+launcher_microsoft_client_id.txt

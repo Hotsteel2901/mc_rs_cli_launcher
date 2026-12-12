@@ -29,7 +29,7 @@
 
 ## 新入口与兼容性
 
-- **Microsoft**：先读 [注册、设备码与排错](docs/MICROSOFT.md)。本项目不再借用历史客户端 ID。登录前可用 `login --device-code --check --json` 在本机检查配置。
+- **Microsoft**：先读 [注册、设备码与排错](docs/MICROSOFT.md)。账号页按 **5 → m**，缺少配置时会打开引导；**5 → i** 可随时管理当前游戏目录的客户端 ID。保存后按 **m** 再选设备码或浏览器。没有获批应用时，可用 **5 → a** 明确创建本地离线档案；它不授予正版权益。
 - **外置登录和 CurseForge**：[使用手册](docs/SERVICES.md)。TUI 账号页按 `y` 绑定、`Y` 解绑；首页、模组或内容页按大写 `C` 搜索 CurseForge。只通过终端交互，不新增 GUI。
 - **脚本迁移**：`remove-version` 与 `delete-version` 建议先预览；实际删除均须明确传入 `--yes`。旧的不带确认参数的删除脚本会报错，不会删除。
 - **验证与复现**：[平台构建与基准](docs/REPRODUCE.md)。本地模拟通过不等于线上账号授权、实际游戏兼容性或公网提速保证。
@@ -81,8 +81,10 @@ hot-rs-launcher list-mods -v 1.21.4 --detail --json
 hot-rs-launcher disable-mod -v 1.21.4 --all
 hot-rs-launcher stats --json
 
-# Microsoft 账号（先设置获准的公共客户端 UUID）
-hot-rs-launcher login --device-code --check --json
+# Microsoft 账号：把 CLIENT_UUID 替换成获准的应用程序（客户端）ID，不是密钥
+hot-rs-launcher microsoft-client CLIENT_UUID --dir ./minecraft
+hot-rs-launcher microsoft-client --json --dir ./minecraft
+hot-rs-launcher login --device-code --check --json --dir ./minecraft
 hot-rs-launcher login --dir ./minecraft
 hot-rs-launcher login --device-code --dir ./minecraft
 hot-rs-launcher accounts --dir ./minecraft
@@ -158,7 +160,7 @@ TUI 是可选的便利层：所有自动化、脚本与服务器场景都可以�
 - 旧版明文账号文件会在读取时迁移；安全存储写入失败时保留原文件并报错，不静默丢失账号，也不写回明文。迁移前存在的备份仍可能包含敏感信息，请自行妥善保管。
 - `logout` 清理本启动器本地记录与相应钥匙串条目，不等于在 Microsoft 服务端撤销授权。
 - 浏览器登录校验返回地址和随机 OAuth `state`。不要分享回调 URL、设备验证码或账号文件。
-- 使用 `MC_LAUNCHER_CLIENT_ID` 配置获准的 Microsoft 公共客户端 UUID，也可以在编译时配置 `HOT_RS_MICROSOFT_CLIENT_ID`。详见 [Microsoft 登录](docs/MICROSOFT.md)。
+- 优先级：运行时 `MC_LAUNCHER_CLIENT_ID` > `--dir` 下保存的公开 ID > 编译时 `HOT_RS_MICROSOFT_CLIENT_ID`。显式空值或非法值阻止回退。Fish 用户可运行 `set -e MC_LAUNCHER_CLIENT_ID` 后重启，再按 **5 → i**。清除本目录配置用 `microsoft-client --reset`，不删除账号。`--check` 只验格式，不代替 Xbox、Minecraft API 审核或游戏权益校验。详见 [Microsoft 登录](docs/MICROSOFT.md)。
 
 > 兼容性说明：`MC_LAUNCHER_*` 环境变量和 `launcher_accounts.json` / `launcher_tui.json` / `launcher_secrets.*` 文件名保持不变，升级不需要迁移游戏目录。
 
@@ -446,6 +448,7 @@ hot-rs-launcher play -v 1.21.4 --dry-run
 minecraft/
   .launcher_verify.json        # 可选：校验结果缓存（可安全删除）
   launcher_accounts.json       # 非敏感账号元数据
+  launcher_microsoft_client_id.txt  # 可选：此目录的公开应用 ID，不含密钥
   launcher_servers.json        # 可选：CLI / TUI 共用的服务器书签列表
   launcher_tui.json            # 可选：TUI 偏好（语言、体验模式、主题、内存、限速、分片、源、Java 等）
   launcher_secrets.enc         # 可选：钥匙串不可用时的加密令牌（需用户同意）

@@ -1863,3 +1863,101 @@ fn instance_removal_aliases_require_explicit_confirmation_and_dry_run_wins() {
     );
     assert!(!dir.path().join("versions/keep").exists());
 }
+
+#[test]
+fn public_client_settings_are_local_redacted_and_never_replace_an_account() {
+    use std::fs;
+    const APP: &str = "10000000-0203-4531-9012-300000000012";
+    const OTHER: &str = "20000000-0203-4531-9012-300000000012";
+    const ENV: &str = "MC_LAUNCHER_CLIENT_ID";
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("游戏");
+    let file = game.join("launcher_microsoft_client_id.txt");
+    let exec = |args: &[&str], env: Option<&str>, ok: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hot-rs-launcher"));
+        cmd.env_remove(ENV);
+        if let Some(value) = env {
+            cmd.env(ENV, value);
+        }
+        let out = cmd
+            .args(args)
+            .args(["--json", "--dir"])
+            .arg(&game)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        for raw in [APP, OTHER, "private-mistake"] {
+            assert!(!String::from_utf8_lossy(&out.stdout).contains(raw));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains(raw));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["network"], false);
+        assert_eq!(value["registration_verified"], false);
+        value
+    };
+    let original = exec(&["microsoft-client"], None, true);
+    assert_eq!(original["saved_client"], false);
+    assert!(!game.exists());
+    let bad = exec(&["microsoft-client", "private-mistake"], None, false);
+    assert_eq!(bad["ok"], false);
+    assert!(!file.exists());
+    assert!(run(&game, &["offline", "Pixel"]).status.success());
+    let account = game.join("launcher_accounts.json");
+    let before = fs::read(&account).unwrap();
+    let saved = exec(&["microsoft-client", APP], None, true);
+    assert_eq!(saved["client_id_source"], "saved");
+    assert_eq!(fs::read_to_string(&file).unwrap(), APP);
+    for mode in [
+        &["login", "--check"][..],
+        &["login", "--device-code", "--check"],
+    ] {
+        let status = exec(mode, None, true);
+        assert_eq!(status["client_id_source"], "saved");
+        for raw in ["", "private-mistake", OTHER] {
+            let status = exec(mode, Some(raw), raw == OTHER);
+            assert_eq!(status["client_id_source"], "environment");
+            assert_eq!(status["saved_client"], true);
+        }
+    }
+    exec(&["microsoft-client", OTHER], None, false);
+    exec(&["microsoft-client", OTHER, "--yes"], Some(APP), false);
+    assert_eq!(fs::read_to_string(&file).unwrap(), APP);
+    exec(&["microsoft-client", OTHER, "--yes"], None, true);
+    assert_eq!(fs::read_to_string(&file).unwrap(), OTHER);
+    for args in [
+        vec!["microsoft-client", "--reset", APP],
+        vec!["microsoft-client", "--dry-run", APP],
+        vec!["microsoft-client", APP, "extra"],
+    ] {
+        assert!(!run(&game, &args).status.success());
+        assert_eq!(fs::read_to_string(&file).unwrap(), OTHER);
+    }
+    exec(&["microsoft-client", "--reset"], None, true);
+    assert!(!file.exists());
+    assert_eq!(exec(&["microsoft-client"], None, true), original);
+    assert_eq!(fs::read(account).unwrap(), before);
+}
+
+#[test]
+fn invalid_environment_blocks_login_before_creating_files_or_opening_a_browser() {
+    let root = tempfile::tempdir().unwrap();
+    let game = root.path().join("nonexistent");
+    for args in [vec!["login"], vec!["login", "--device-code"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_hot-rs-launcher"))
+            .args(args)
+            .args(["--lang", "zh", "--dir"])
+            .arg(&game)
+            .env("MC_LAUNCHER_CLIENT_ID", "invalid-input-must-remain-hidden")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success());
+        assert!(text.contains("环境变量无效") && text.contains("https://entra.microsoft.com/"));
+        assert!(
+            text.contains("set -e MC_LAUNCHER_CLIENT_ID")
+                && !text.contains("invalid-input-must-remain-hidden")
+        );
+        assert!(!text.contains("A browser window will open") && !text.contains("/authorize?"));
+        assert!(!game.exists());
+    }
+}

@@ -16,6 +16,10 @@ fn replay_flow(
     fail: Option<&'static str>,
     rotate: bool,
 ) -> AppResult<MicrosoftAuth> {
+    const APP: &str = "30000000-0203-4531-9012-300000000012";
+    let game = tempfile::tempdir()?;
+    std::fs::write(game.path().join(client::FILE), APP)?;
+    let app = client::Client::resolve(game.path(), None, None).into_id()?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let service = Service {
         local: Some(format!("http://{}", listener.local_addr()?)),
@@ -50,12 +54,12 @@ fn replay_flow(
             let mut payload = vec![0; len];
             buf.read_exact(&mut payload).unwrap();
             let payload = String::from_utf8(payload).unwrap();
+            if matches!(stage, "device" | "browser" | "poll" | "refresh") {
+                assert!(payload.contains(&format!("client_id={APP}")));
+            }
             let mut reply = match stage {
                 "device" => {
-                    assert!(
-                        payload.contains("client_id=synthetic-id")
-                            && payload.contains("scope=XboxLive.signin+XboxLive.offline_access")
-                    );
+                    assert!(payload.contains("scope=XboxLive.signin+XboxLive.offline_access"));
                     json!({"verification_uri":"https://www.microsoft.com/link","user_code":"DEMO-ONLY","device_code":"synthetic+opaque","expires_in":900,"interval":7})
                 }
                 "poll" => {
@@ -162,19 +166,22 @@ fn replay_flow(
                 shown: false,
                 delays: vec![],
             };
-            let result = device::authorize_with(&service, "synthetic-id", &mut screen)
-                .and_then(|token| service.finish(token, None));
+            let result = device::authorize_with(&service, &app, &mut screen)
+                .and_then(|token| service.finish(token, None, &app));
             if fail.is_none() {
                 assert_eq!(screen.delays, [7, 7])
             }
             result
         }
         "browser" => service
-            .exchange("synthetic-id", "test+code", "synthetic-verifier")
-            .and_then(|token| service.finish(token, None)),
-        _ => service.refresh("synthetic-id", "old+value"),
+            .exchange(&app, "test+code", "synthetic-verifier")
+            .and_then(|token| service.finish(token, None, &app)),
+        _ => service.refresh(&app, "old+value"),
     };
     thread.join().unwrap();
+    if let Ok(session) = &result {
+        assert_eq!(session.client_id, APP);
+    }
     result
 }
 

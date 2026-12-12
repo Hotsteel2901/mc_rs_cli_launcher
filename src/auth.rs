@@ -7,16 +7,18 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, IsTerminal, Read, Write},
+    path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+pub mod client;
 mod device;
 #[cfg(test)]
 mod fixtures;
 
 const AUTHORITY: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0";
 const MS_SCOPE: &str = "XboxLive.signin XboxLive.offline_access";
-const MS_REDIRECT: &str = "https://login.microsoftonline.com/common/oauth2/nativeclient";
-fn validate_client(id: &str) -> AppResult<&str> {
+pub const MS_REDIRECT: &str = "https://login.microsoftonline.com/common/oauth2/nativeclient";
+pub fn validate_client(id: &str) -> AppResult<&str> {
     let id = id.trim();
     if id.len() != 36
         || !id.bytes().enumerate().all(|(i, c)| {
@@ -28,27 +30,16 @@ fn validate_client(id: &str) -> AppResult<&str> {
         })
         || id.bytes().all(|c| matches!(c, b'-' | b'0'))
     {
-        return Err("[config] Set MC_LAUNCHER_CLIENT_ID to your own Entra application UUID. Personal Microsoft accounts and public client flows must be enabled. See docs/MICROSOFT.md.".into());
+        return Err("[config] Enter a nonzero Application (client) ID in UUID format, not a secret. See docs/MICROSOFT.md.".into());
     }
     Ok(id)
 }
-fn client_id() -> AppResult<String> {
-    let id = std::env::var("MC_LAUNCHER_CLIENT_ID").unwrap_or_else(|_| {
-        option_env!("HOT_RS_MICROSOFT_CLIENT_ID")
-            .unwrap_or_default()
-            .into()
-    });
-    validate_client(&id).map(String::from)
-}
-pub fn configured() -> bool {
-    client_id().is_ok()
-}
-pub fn preflight(device: bool) -> Value {
-    let result = client_id();
+pub fn preflight(dir: &Path, device: bool) -> Value {
+    let client = client::Client::load(dir);
     json!({"mode":if device{"device"}else{"browser"},"authority":AUTHORITY,"scope":MS_SCOPE,
-        "client_id_format_valid":result.is_ok(),"registration_verified":false,"network":false,
-        "redirect_uri":if device{None}else{Some(MS_REDIRECT)},
-        "hint":result.err().map(|e|e.to_string()).unwrap_or_else(||"UUID format only. Confirm personal accounts, public client flows and Minecraft API approval before signing in.".into())})
+        "client_id_format_valid":client.valid(),"registration_verified":false,"network":false,
+        "client_id_source":client.source.key(),"saved_client":client.saved,
+        "redirect_uri":if device{None}else{Some(MS_REDIRECT)},"hint":client.hint()})
 }
 fn random() -> AppResult<[u8; 32]> {
     let mut bytes = [0; 32];
@@ -332,9 +323,14 @@ impl Service {
                 ("scope", MS_SCOPE),
             ]),
         )?;
-        self.finish(token, Some(previous))
+        self.finish(token, Some(previous), client)
     }
-    fn finish(&self, token: Value, previous: Option<&str>) -> AppResult<MicrosoftAuth> {
+    fn finish(
+        &self,
+        token: Value,
+        previous: Option<&str>,
+        client: &str,
+    ) -> AppResult<MicrosoftAuth> {
         let access = required(&token, "access_token", "token")?;
         let refresh = token["refresh_token"]
             .as_str()
@@ -393,6 +389,7 @@ impl Service {
             return Err("[profile] Invalid Java profile".into());
         }
         Ok(MicrosoftAuth {
+            client_id: client.to_string(),
             uuid: uuid.into(),
             username: username.into(),
             mc_token: mc.into(),
@@ -405,6 +402,7 @@ impl Service {
 
 #[derive(Default)]
 pub struct MicrosoftAuth {
+    pub client_id: String,
     pub username: String,
     pub uuid: String,
     pub mc_token: String,
@@ -415,15 +413,15 @@ impl MicrosoftAuth {
     pub fn new() -> Self {
         Self::default()
     }
-    fn interactive() -> AppResult<String> {
-        let id = client_id()?;
+    fn interactive(dir: &Path) -> AppResult<String> {
+        let id = client::Client::load(dir).into_id()?;
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err("[config] Login requires an interactive terminal. Run login --check --json instead.".into());
         }
         Ok(id)
     }
-    pub fn login(&mut self) -> AppResult<()> {
-        let id = Self::interactive()?;
+    pub fn login(&mut self, dir: &Path) -> AppResult<()> {
+        let id = Self::interactive(dir)?;
         let state = hex::encode(random()?);
         let verifier = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.encode(random()?));
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -448,18 +446,24 @@ impl MicrosoftAuth {
         let code = zeroize::Zeroizing::new(parse_redirect(redirect.trim(), &state)?);
         let service = Service::default();
         let token = service.exchange(&id, &code, &verifier)?;
-        *self = service.finish(token, None)?;
+        *self = service.finish(token, None, &id)?;
         Ok(())
     }
-    pub fn device_code_login(&mut self) -> AppResult<()> {
-        let id = Self::interactive()?;
+    pub fn device_code_login(&mut self, dir: &Path) -> AppResult<()> {
+        let id = Self::interactive(dir)?;
         let service = Service::default();
         let token = device::authorize(&service, &id)?;
-        *self = service.finish(token, None)?;
+        *self = service.finish(token, None, &id)?;
         Ok(())
     }
-    pub fn try_refresh(&mut self, previous: &str) -> AppResult<()> {
-        *self = Service::default().refresh(&client_id()?, previous)?;
+    pub fn try_refresh(
+        &mut self,
+        dir: &Path,
+        previous: &str,
+        issued_for: Option<&str>,
+    ) -> AppResult<()> {
+        let id = client::Client::load(dir).refresh_id(issued_for)?;
+        *self = Service::default().refresh(&id, previous)?;
         Ok(())
     }
 }

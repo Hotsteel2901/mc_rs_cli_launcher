@@ -12,7 +12,10 @@ use ratatui::style::Color;
 use ratatui::widgets::ListState;
 
 use crate::account::AccountManager;
-use crate::auth::MicrosoftAuth;
+use crate::auth::{
+    client::{self, Client, Source},
+    MicrosoftAuth,
+};
 use crate::content::{ShaderEntry, ShaderSupport};
 use crate::discover::DiscoverKind;
 use crate::http::{self, SourceMode};
@@ -198,6 +201,16 @@ pub struct AccountRow {
     pub default: bool,
 }
 
+impl AccountRow {
+    pub fn needs_microsoft_refresh(&self) -> bool {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        self.kind == "msa" && self.expires_at.unwrap_or_default() <= now + 60.0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RemoteVersion {
     pub id: String,
@@ -226,6 +239,7 @@ pub enum PickerKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputAction {
+    MicrosoftClient,
     OfflineName,
     JavaPath,
     JvmArgs,
@@ -247,6 +261,7 @@ pub enum InputAction {
 
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
+    ChangeClient(Option<String>),
     Quit,
     UninstallMod(String),
     Logout,
@@ -375,6 +390,8 @@ pub enum MouseAction {
     DetailInspectDep(usize),
     PickerRow(usize),
     LoginRow(usize),
+    AccountKey(char),
+    ClientKey(KeyCode),
     ConfirmYes,
     ConfirmNo,
     CloseModal,
@@ -1050,6 +1067,10 @@ impl DropImportState {
 }
 
 pub enum Modal {
+    ClientSetup {
+        client: Client,
+        scroll: usize,
+    },
     Help {
         scroll: usize,
     },
@@ -3214,6 +3235,24 @@ impl App {
             return AppCommand::None;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if matches!(
+                self.modal,
+                Some(
+                    Modal::ClientSetup { .. }
+                        | Modal::Login { .. }
+                        | Modal::Input {
+                            action: InputAction::MicrosoftClient,
+                            ..
+                        }
+                        | Modal::Confirm {
+                            action: ConfirmAction::ChangeClient(_),
+                            ..
+                        }
+                )
+            ) {
+                self.modal = None;
+                return AppCommand::None;
+            }
             self.request_quit();
             return AppCommand::None;
         }
@@ -3670,6 +3709,13 @@ impl App {
                     return self.apply_pick(kind, &id);
                 }
             }
+            MouseAction::AccountKey(key) => {
+                return self
+                    .handle_accounts_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::empty()))
+            }
+            MouseAction::ClientKey(key) => {
+                return self.handle_modal_key(KeyEvent::new(key, KeyModifiers::empty()))
+            }
             MouseAction::LoginRow(index) => {
                 let mut chosen = None;
                 if let Some(Modal::Login { selected }) = self.modal.as_mut() {
@@ -3685,7 +3731,7 @@ impl App {
                 }
                 if let Some(mode) = chosen {
                     self.modal = None;
-                    return AppCommand::Suspend(SuspendTask::Login(mode));
+                    return self.request_login(mode);
                 }
             }
             MouseAction::ConfirmYes => {
@@ -3726,7 +3772,7 @@ impl App {
     fn scroll_mouse(&mut self, up: bool) {
         if let Some(modal) = self.modal.as_mut() {
             match modal {
-                Modal::Help { scroll } => {
+                Modal::Help { scroll } | Modal::ClientSetup { scroll, .. } => {
                     if up {
                         *scroll = scroll.saturating_sub(3);
                     } else {
@@ -4981,6 +5027,72 @@ impl App {
         }
     }
 
+    fn open_client_setup(&mut self) {
+        self.screen = Screen::Accounts;
+        self.modal = Some(Modal::ClientSetup {
+            client: Client::load(&self.game_dir),
+            scroll: 0,
+        });
+    }
+
+    fn show_login_choices(&mut self) {
+        if Client::load(&self.game_dir).valid() {
+            self.modal = Some(Modal::Login { selected: 0 });
+        } else {
+            self.open_client_setup();
+        }
+    }
+
+    // Recheck at dispatch as the game directory may have changed since
+    // rendering the chooser. Mouse and keyboard go through the same gate.
+    fn request_login(&mut self, mode: LoginMode) -> AppCommand {
+        if !Client::load(&self.game_dir).valid() {
+            self.open_client_setup();
+            return AppCommand::None;
+        }
+        AppCommand::Suspend(SuspendTask::Login(mode))
+    }
+
+    fn change_client(&mut self, value: Option<String>) {
+        let lang = self.lang();
+        let result = if let Some(value) = value {
+            client::save(&self.game_dir, &value, true)
+        } else {
+            client::clear(&self.game_dir)
+        };
+        match result {
+            Ok(()) => self.open_client_setup(),
+            Err(e) => self.log_and_toast(
+                LogLevel::Error,
+                format!("{}: {e}", lang.pick("Setting unchanged", "设置未更改")),
+            ),
+        }
+    }
+
+    fn confirm_client(&mut self, value: Option<String>) {
+        let lang = self.lang();
+        let title = if value.is_some() {
+            lang.pick("Replace saved client ID?", "替换本目录的客户端 ID？")
+        } else {
+            lang.pick("Clear saved client ID?", "清除本目录的客户端 ID？")
+        };
+        self.modal = Some(Modal::Confirm {
+            title: title.into(),
+            lines: vec![
+                lang.pick("Accounts will not be deleted.", "不会删除账号。")
+                    .into(),
+                lang.pick("New app? Sign in again.", "更换应用后请重新登录。")
+                    .into(),
+                lang.pick(
+                    "Environment > saved > build.",
+                    "环境变量 > 本目录 > 编译值。",
+                )
+                .into(),
+            ],
+            action: ConfirmAction::ChangeClient(value),
+            danger: true,
+        });
+    }
     fn handle_accounts_key(&mut self, key: KeyEvent) -> AppCommand {
         match key.code {
             KeyCode::Char(c @ ('y' | 'Y')) => {
@@ -5016,15 +5128,17 @@ impl App {
                 self.open_offline_input();
                 AppCommand::None
             }
-            KeyCode::Char('m') => {
+            KeyCode::Char('m' | 'i') => {
                 if self.job.as_ref().is_some_and(JobView::is_running) {
                     self.toast(
                         LogLevel::Warn,
                         self.lang()
                             .pick("Wait for the current task to finish", "请等待当前任务完成"),
                     );
+                } else if key.code == KeyCode::Char('i') {
+                    self.open_client_setup();
                 } else {
-                    self.modal = Some(Modal::Login { selected: 0 });
+                    self.show_login_choices();
                 }
                 AppCommand::None
             }
@@ -5698,7 +5812,51 @@ impl App {
                 }
                 _ => {}
             },
+            Modal::ClientSetup { client, scroll } => match key.code {
+                KeyCode::Esc => close = true,
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down => *scroll = scroll.saturating_add(1),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(6),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(6),
+                KeyCode::Home => *scroll = 0,
+                KeyCode::End => *scroll = usize::MAX,
+                KeyCode::Char('a') => {
+                    self.open_offline_input();
+                    return AppCommand::None;
+                }
+                KeyCode::Char('m') if client.valid() => {
+                    self.show_login_choices();
+                    return AppCommand::None;
+                }
+                KeyCode::Char('x') if client.saved => {
+                    self.confirm_client(None);
+                    return AppCommand::None;
+                }
+                KeyCode::Enter if client.source != Source::Environment => {
+                    let lang = self.lang();
+                    self.modal = Some(Modal::Input {
+                        title: lang
+                            .pick("Application (client) ID", "应用程序（客户端）ID")
+                            .into(),
+                        hint: lang
+                            .pick(
+                                "UUID only · never a secret · Ctrl+U clear",
+                                "只填 UUID，勿填密钥 · Ctrl+U 清空",
+                            )
+                            .into(),
+                        input: TextInput::new("").with_max_chars(64),
+                        action: InputAction::MicrosoftClient,
+                        error: None,
+                    });
+                    return AppCommand::None;
+                }
+                _ => {}
+            },
             Modal::Login { selected } => match key.code {
+                KeyCode::Char('i') => {
+                    self.open_client_setup();
+                    return AppCommand::None;
+                }
                 KeyCode::Esc => close = true,
                 KeyCode::Up | KeyCode::Left => *selected = selected.saturating_sub(1),
                 KeyCode::Down | KeyCode::Right => *selected = (*selected + 1).min(1),
@@ -5844,7 +6002,7 @@ impl App {
                 self.request_manifest(true);
             }
             Some(ModalRequest::Login(mode)) => {
-                return AppCommand::Suspend(SuspendTask::Login(mode));
+                return self.request_login(mode);
             }
             None => {}
         }
@@ -6147,12 +6305,42 @@ impl App {
                 }
                 AppCommand::None
             }
+            ConfirmAction::ChangeClient(value) => {
+                self.change_client(value);
+                AppCommand::None
+            }
             ConfirmAction::Dismiss => AppCommand::None,
         }
     }
 
     fn apply_input(&mut self, action: InputAction, value: &str) -> Result<(), String> {
         match action {
+            InputAction::MicrosoftClient => {
+                let lang = self.lang();
+                let id = crate::auth::validate_client(value).map_err(|_| {
+                    lang.pick(
+                        "Invalid UUID · Ctrl+U to clear",
+                        "UUID 格式错误 · Ctrl+U 清空",
+                    )
+                    .to_string()
+                })?;
+                let current = Client::load(&self.game_dir);
+                if current.source == Source::Environment {
+                    self.open_client_setup();
+                } else if current.saved {
+                    self.confirm_client(Some(id.to_owned()));
+                } else {
+                    client::save(&self.game_dir, id, false).map_err(|_| {
+                        lang.pick(
+                            "Not saved · check directory access",
+                            "未保存 · 请检查目录权限",
+                        )
+                        .to_string()
+                    })?;
+                    self.open_client_setup();
+                }
+                Ok(())
+            }
             InputAction::OfflineName => {
                 let name = value.trim();
                 AccountManager::set_offline_metadata(&self.game_dir, name)
@@ -6935,8 +7123,8 @@ impl App {
             title: lang.pick("Add offline account", "添加离线账号").into(),
             hint: lang
                 .pick(
-                    "1–16 ASCII letters, digits or underscores",
-                    "1–16 位 ASCII 字母、数字或下划线",
+                    "1–16 A-Z, a-z, 0-9, _ · sets default",
+                    "1–16 位字母、数字或下划线 · 设为默认",
                 )
                 .into(),
             input: TextInput::new("").with_max_chars(16),
@@ -7142,15 +7330,6 @@ impl App {
             );
             return AppCommand::None;
         }
-        if self.current_account().is_none() {
-            self.screen = Screen::Accounts;
-            self.toast(
-                LogLevel::Warn,
-                self.lang()
-                    .pick("Add an account before launching", "请先添加账号再启动"),
-            );
-            return AppCommand::None;
-        }
         let Some(version) = self.settings.active_version.clone() else {
             self.toast(
                 LogLevel::Warn,
@@ -7170,13 +7349,23 @@ impl App {
             );
             return AppCommand::None;
         }
-        if self.account_for(Some(&version)).is_none() {
+        let Some(account) = self.account_for(Some(&version)) else {
             self.screen = Screen::Accounts;
-            self.toast(
-                LogLevel::Warn,
-                self.lang()
-                    .pick("Add an account before launching", "请先添加账号再启动"),
-            );
+            // The empty-state choices are already actionable; a toast would
+            // obscure the last choice at the minimum terminal height.
+            if !self.accounts.is_empty() {
+                self.toast(
+                    LogLevel::Warn,
+                    self.lang().pick(
+                        "No profile for this instance · m / a / y",
+                        "此实例尚无账号 · m 微软 / a 离线 / y 外置",
+                    ),
+                );
+            }
+            return AppCommand::None;
+        };
+        if account.needs_microsoft_refresh() && !Client::load(&self.game_dir).valid() {
+            self.open_client_setup();
             return AppCommand::None;
         }
         self.settings.active_version = Some(version);
@@ -10283,9 +10472,11 @@ impl App {
             }
         };
         match mode {
-            LoginMode::Browser => auth.login().map_err(|e| login_error(e.to_string()))?,
+            LoginMode::Browser => auth
+                .login(&self.game_dir)
+                .map_err(|e| login_error(e.to_string()))?,
             LoginMode::DeviceCode => auth
-                .device_code_login()
+                .device_code_login(&self.game_dir)
                 .map_err(|e| login_error(e.to_string()))?,
         };
         let uid = crate::util::format_uuid(&auth.uuid);
@@ -10303,6 +10494,7 @@ impl App {
                 &auth.mc_token,
                 &auth.refresh_token,
                 auth.expires_at,
+                &auth.client_id,
             )
             .map_err(|e| {
                 if lang == Lang::Chinese {
@@ -10330,6 +10522,33 @@ impl App {
                 if task == SuspendTask::Launch {
                     self.spawn_particles(theme::palette().gold, 26);
                 }
+            }
+            Err(error) if task == SuspendTask::Launch && error.contains("[client]") => {
+                self.screen = Screen::Accounts;
+                self.log_and_toast(
+                    LogLevel::Warn,
+                    self.lang().pick(
+                        "App changed · m to sign in again",
+                        "应用已更换 · 按 m 重新登录",
+                    ),
+                );
+            }
+            Err(error)
+                if matches!(task, SuspendTask::Login(_) | SuspendTask::Launch)
+                    && error.contains("[config]")
+                    && !Client::load(&self.game_dir).valid() =>
+            {
+                self.open_client_setup();
+            }
+            Err(error)
+                if matches!(task, SuspendTask::Login(_))
+                    && (error.contains("[input] Cancelled")
+                        || error.contains("[poll] Cancelled")) =>
+            {
+                self.toast(
+                    LogLevel::Info,
+                    self.lang().pick("Sign-in cancelled", "已取消登录"),
+                );
             }
             Err(error) => {
                 self.log_and_toast(LogLevel::Error, error);

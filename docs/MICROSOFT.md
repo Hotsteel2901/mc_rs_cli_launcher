@@ -6,10 +6,40 @@
 
 ## 1. 先检查客户端
 
-- 应用所有者在 Microsoft Entra 管理中心 → 应用注册 → 新注册，选择支持 **个人 Microsoft 账号** 的受众（Personal Microsoft accounts，或包含个人账号的多租户受众）。使用 **应用程序（客户端）ID**，不是对象 ID、租户 ID 或密钥。
+- 应用所有者在 [Microsoft Entra 管理中心](https://entra.microsoft.com/) → 应用注册 → [新注册](https://learn.microsoft.com/graph/auth-register-app-v2)，选择支持 **个人 Microsoft 账号** 的受众（Personal Microsoft accounts，或包含个人账号的多租户受众）。使用 **应用程序（客户端）ID**，不是对象 ID、租户 ID 或密钥。
 - 在“身份验证”中打开 **允许公共客户端流 / Allow public client flows**，保存设置。浏览器流程还要在“移动和桌面应用程序 / Mobile and desktop applications”中登记精确回调 <https://login.microsoftonline.com/common/oauth2/nativeclient>；设备流本身不需要回调。
 - 这是公开桌面应用，不创建、收集或打包 client secret。应用所有者应根据 [Minecraft Java Edition Game Service API 申请与审核](https://help.minecraft.net/hc/en-us/articles/16254801392141-New-Java-Edition-Game-Service-API-Review-or-Application-Process) 及 Xbox 要求确认应用获准。**UUID 格式合法不代表注册、授权、审核或持有游戏已通过**。无法替其他应用借用 ID 或通过本地设置绕过审核。
-- 玩家使用启动器维护者获准并公开的客户端 ID，或自己合法注册并获准的应用 ID。运行期变量 MC_LAUNCHER_CLIENT_ID 优先于编译时 HOT_RS_MICROSOFT_CLIENT_ID；显式空值会阻止意外回落。两者都未配置时只会在本地提示。已保存账号不因配置缺失被清空；旧客户端颁发的刷新令牌不能跨应用迁移，切换应用后需要重新登录。
+- 仅使用应用所有者批准供本启动器使用的客户端 ID。玩家没有获准的应用 ID 时，不必反复点登录或删除账号；请联系启动器维护者。登录配置与 Java、Forge、下载源无关。
+
+### 在终端里设置，不必每次导出环境变量
+
+1. 进入 **5 账号 → m**。配置缺失或格式不正确时先显示本地设置，不会打开浏览器、申请设备码或修改账号。直接按 **5 → i** 也可查看当前来源。小窗口用 ↑↓、PgUp/PgDn、Home/End 或滚轮阅读。
+2. 按 **Enter**，粘贴“应用程序（客户端）ID”的 36 位 UUID，再按 **Enter** 保存。输入已遮蔽，Ctrl+U 清空。已有本地 ID 时会再次确认。按 **Esc** 取消当前操作；如需切换成离线档案，明确按 **a** 并输入名称，它会成为默认账号但不删除微软账号，不可替代正版登录。
+3. 保存以后仍不会联网。按 **m**，选择“设备码”或“浏览器”再回车。**目前已有账号的会话需要刷新**时，如果找不到 ID，也会回到设置。恢复原 ID 后可以重试启动。切换应用后请重新登录，不能跨应用使用刷新令牌。
+4. **5 → i → x** 确认后只移除本地 ID。不会退出账号，也不会修改环境变量或编译值。
+
+等效 CLI（将 `CLIENT_UUID` 替换为获准值）。每条命令必须指向**同一个游戏目录**。原来不带 `--dir` 启动 TUI 时，下列命令也省略它，默认位置在可执行文件旁边的 `minecraft`，不是当前工作目录。
+
+```sh
+hot-rs-launcher microsoft-client CLIENT_UUID --dir ./minecraft
+hot-rs-launcher microsoft-client --json --dir ./minecraft
+hot-rs-launcher login --device-code --check --json --dir ./minecraft
+```
+
+`microsoft-client` 不带值只显示来源与帮助。替换旧值需显式添加 `--yes`。仅在确实要清除时执行 `hot-rs-launcher microsoft-client --reset --dir ./minecraft`。配置是游戏目录的 `launcher_microsoft_client_id.txt`，只写公开 ID，不接受密钥。建议在信任的游戏目录里运行，授权时仍要核对应用发布者。`wizard --lang zh` 的新用户账号步骤提供 2 浏览器、4 设备码、5 只配置 ID，回车默认跳过。新填 ID 后还会单独询问是否开始授权。
+
+### 配置优先级
+
+`MC_LAUNCHER_CLIENT_ID`（运行时）> 当前游戏目录的保存值 > `HOT_RS_MICROSOFT_CLIENT_ID`（编译时）。`client_id_source` 可能是 `environment`、`saved`、`build` 或 `missing`。`saved_client` 只表示本地配置文件存在，不保证其有效。显式空值、无效值或不可读文件阻止回退；设置了运行时变量时不能再保存另一个被遮蔽的值。清除本地值后，仍可能有环境变量或编译值生效。
+
+Fish（以下是**临时覆盖**的替代方案）：
+
+```fish
+set -gx MC_LAUNCHER_CLIENT_ID 'CLIENT_UUID'
+hot-rs-launcher login --device-code --check --json --dir ./minecraft
+```
+
+要改用本地保存值，先用 `set -e MC_LAUNCHER_CLIENT_ID` 清除覆盖，再从该终端重新启动。如果启动脚本每次设置变量，请同步修改该脚本。
 
 Bash / zsh：
 

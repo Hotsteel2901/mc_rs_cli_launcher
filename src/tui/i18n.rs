@@ -1,7 +1,7 @@
 //! Lightweight, dependency-free UI localisation for the TUI.
 //!
-//! English is the default. Only the full-screen frontend is translated; CLI
-//! output remains English so scripts and error messages stay stable.
+//! English is the default. The full-screen UI and interactive Microsoft setup share these strings.
+//! Machine-readable fields remain stable regardless of the language.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Lang {

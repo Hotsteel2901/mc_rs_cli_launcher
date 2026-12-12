@@ -7,7 +7,7 @@
 
 pub mod app;
 pub mod config;
-mod i18n;
+pub(crate) mod i18n;
 mod input;
 mod jobs;
 pub mod theme;

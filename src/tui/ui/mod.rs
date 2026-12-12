@@ -832,11 +832,13 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             },
             Screen::Accounts if app.accounts.is_empty() => vec![
                 ("m", lang.pick("MS", "微软")),
+                ("i", lang.pick("ID", "应用ID")),
                 ("a", lang.pick("offline", "离线")),
                 ("y", lang.pick("external", "外置")),
             ],
             Screen::Accounts => vec![
                 ("m", lang.pick("MS", "微软")),
+                ("i", lang.pick("ID", "应用ID")),
                 ("y/Y", lang.pick("ext.", "外置")),
                 ("a", lang.pick("offline", "离线")),
                 ("d", lang.pick("default", "默认")),
@@ -1861,6 +1863,55 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(frame, app)).unwrap();
         dump_terminal(&terminal)
+    }
+
+    #[test]
+    fn microsoft_settings_wrap_navigation_mask_and_cancel_at_minimum_size() {
+        use crate::auth::client::Client;
+        use crate::tui::app::{AppCommand, InputAction};
+        let (mut app, _tmp) = app_with_data();
+        let before = std::fs::read(app.game_dir.join("launcher_accounts.json")).unwrap();
+        app.settings.language = "zh".into();
+        app.screen = Screen::Accounts;
+        app.modal = Some(Modal::ClientSetup {
+            client: Client::resolve(&app.game_dir, None, None),
+            scroll: 0,
+        });
+        let key = |code| KeyEvent::new(code, KeyModifiers::empty());
+        let compact = |t: String| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let first = compact(render_at(&mut app, 52, 16));
+        assert!(
+            first.contains("尚未设置应用程序") && first.contains("https://entra.microsoft.com/"),
+            "{first}"
+        );
+        assert_eq!(app.handle_key(key(KeyCode::End)), AppCommand::None);
+        let last = compact(render_at(&mut app, 52, 16));
+        assert!(
+            last.contains("set-gxMC_LAUNCHER_CLIENT_ID") && last.contains("docs/MICROSOFT.md"),
+            "{last}"
+        );
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), AppCommand::None);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Input {
+                action: InputAction::MicrosoftClient,
+                ..
+            })
+        ));
+        app.handle_paste("private-error");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), AppCommand::None);
+        let invalid = compact(render_at(&mut app, 52, 16));
+        assert!(
+            invalid.contains("UUID格式错误") && !invalid.contains("private-error"),
+            "{invalid}"
+        );
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert!(!app.game_dir.join(crate::auth::client::FILE).exists());
+        assert_eq!(
+            std::fs::read(app.game_dir.join("launcher_accounts.json")).unwrap(),
+            before
+        );
     }
 
     #[test]

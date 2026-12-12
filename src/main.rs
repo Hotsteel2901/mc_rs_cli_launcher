@@ -23,6 +23,7 @@ mod maintenance;
 mod mod_manager;
 mod modpack;
 mod modrinth;
+mod ms_setup;
 mod neoforge;
 mod ping;
 mod progress;
@@ -216,6 +217,8 @@ fn build_cli() -> Command {
             "Examples:\n  \
              hot-rs-launcher tui --lang en --mode guided --no-splash\n  \
              hot-rs-launcher tui --lang zh --reduced-motion\n  \
+             hot-rs-launcher microsoft-client CLIENT_UUID # Save approved public ID in this --dir\n  \
+             hot-rs-launcher microsoft-client --json     # Local source only; --reset clears saved ID\n  \
              hot-rs-launcher login --device-code --check --json  # Offline client check, NOT a sign-in\n  \
              hot-rs-launcher login-yggdrasil -v 1.21.4    # Trusted provider; instance only\n  \
              hot-rs-launcher cf-search sodium -v 1.21.4 --loader fabric --json\n  \
@@ -338,10 +341,10 @@ fn build_cli() -> Command {
             arg!(--theme <THEME> "TUI color theme: emerald, catppuccin, tokyo, nord, classic")
                 .value_parser(["emerald", "catppuccin", "tokyo", "nord", "classic"]),
         )
-        .arg(arg!(--lang <LANG> "TUI language: English or simplified Chinese").value_parser(["en", "zh"]))
+        .arg(arg!(--lang <LANG> "TUI and Microsoft setup language: English or simplified Chinese").value_parser(["en", "zh"]))
         .arg(arg!(--"no-splash" "Skip the TUI intro for this session").action(ArgAction::SetTrue))
         .arg(arg!(--"reduced-motion" "Reduce TUI animation and skip the intro").action(ArgAction::SetTrue))
-        .arg(arg!(--reset "Reset per-instance launch overrides (config)").action(ArgAction::SetTrue))
+        .arg(arg!(--reset "Reset instance overrides (config) or local app ID (microsoft-client)").action(ArgAction::SetTrue))
         .arg(arg!(--notes <TEXT> "Optional note saved on the instance (config)"))
         .arg(arg!(--check "Validate Microsoft client settings offline").action(ArgAction::SetTrue))
         .arg(arg!(--"device-code" "Microsoft device flow (requires an approved public client)").action(ArgAction::SetTrue))
@@ -459,6 +462,7 @@ fn build_cli() -> Command {
                     "cf-search","cf-detail",
                     "login-yggdrasil","logout-yggdrasil","install-injector",
                     "login",
+                    "microsoft-client",
                     "offline",
                     "play",
                     "launch",
@@ -540,7 +544,7 @@ fn build_cli() -> Command {
                 ]),
         )
         // Positional: query & optional extra paths (for `import`)
-        .arg(arg!([QUERY] "Username (offline), server address (ping), asset path (import), or mod search query / slug"))
+        .arg(arg!([QUERY] "Offline name, public UUID (microsoft-client), server, asset path, search query / slug"))
         .arg(
             arg!([EXTRA]... "Additional asset paths to import (drag-and-drop multiple files)")
                 .num_args(0..),
@@ -699,6 +703,30 @@ fn main() {
         .cloned()
         .unwrap_or_else(|| "all".into());
 
+    let setup_lang = matches
+        .get_one::<String>("lang")
+        .map(|s| tui::i18n::Lang::from_code(s));
+    if action == "microsoft-client" {
+        if !extra_queries.is_empty()
+            || dry_run
+            || device_code
+            || matches.get_flag("check")
+            || matches.get_flag("revoke")
+            || reset_flag && query.is_some()
+            || assume_yes && query.is_none()
+        {
+            crate::die!("Use microsoft-client [CLIENT_UUID [--yes] | --reset] [--dir PATH] [--json]. No login is started.")
+        }
+        ms_setup::configure(
+            &game_dir,
+            query.as_deref(),
+            reset_flag,
+            assume_yes,
+            json_output,
+            setup_lang.unwrap_or_default(),
+        );
+        return;
+    }
     if matches!(action.as_str(), "cf-search" | "cf-detail") {
         if !extra_queries.is_empty()
             || dry_run
@@ -756,9 +784,19 @@ fn main() {
         if action != "login" {
             crate::die!("--check applies to login only")
         }
-        let report = auth::preflight(device_code);
+        let report = auth::preflight(&game_dir, device_code);
         if json_output {
             println!("{report}")
+        } else if setup_lang == Some(tui::i18n::Lang::Chinese) {
+            let client = auth::client::Client::load(&game_dir);
+            if client.valid() {
+                println!(
+                    "Microsoft · {}。仅检查 UUID 格式，不代表授权或登录成功。",
+                    ms_setup::status(&client, tui::i18n::Lang::Chinese)
+                );
+            } else {
+                ms_setup::print_guide(&client, tui::i18n::Lang::Chinese);
+            }
         } else {
             println!(
                 "Microsoft · offline check only: {}",
@@ -774,6 +812,13 @@ fn main() {
         crate::die!(
             "Run login --check --json for a local check. Interactive login does not emit JSON."
         )
+    }
+    if action == "login" {
+        let client = auth::client::Client::load(&game_dir);
+        if !client.valid() {
+            ms_setup::print_guide(&client, setup_lang.unwrap_or_default());
+            crate::die!(client.hint())
+        }
     }
     if matches!(action.as_str(), "remove-version" | "delete-version") {
         if query.is_some() && mc_version.is_some() && query != mc_version
@@ -1399,7 +1444,7 @@ fn main() {
             );
         }
         "stats" | "disk-usage" => cmd_stats(&game_dir, json_output),
-        "wizard" | "init" => cmd_wizard(&mut launcher, &game_dir),
+        "wizard" | "init" => cmd_wizard(&mut launcher, &game_dir, setup_lang),
         "completions" => cmd_completions(query.as_deref()),
         "tui" => {
             let explicit_ram = matches.value_source("ram") == Some(ValueSource::CommandLine);
@@ -3164,15 +3209,16 @@ fn cmd_login(launcher: &mut MinecraftLauncher, device_code: bool) {
     let mut auth = MicrosoftAuth::new();
 
     if device_code {
-        auth.device_code_login().unwrap_or_else(|e| {
-            crate::die!(format!("Login failed: {}", e));
-        });
+        auth.device_code_login(&launcher.game_dir)
+            .unwrap_or_else(|e| {
+                crate::die!(format!("Login failed: {}", e));
+            });
     } else {
         crate::log::header("Microsoft Login (Browser)");
         crate::info!("A browser window will open. Log in with your Microsoft account.");
         crate::info!("Make sure your Microsoft account owns Minecraft!\n");
         crate::info!("Tip: use --device-code for device code login.\n");
-        auth.login().unwrap_or_else(|e| {
+        auth.login(&launcher.game_dir).unwrap_or_else(|e| {
             crate::die!(format!("Login failed: {}", e));
         });
     }
@@ -3186,6 +3232,7 @@ fn cmd_login(launcher: &mut MinecraftLauncher, device_code: bool) {
             &auth.mc_token,
             &auth.refresh_token,
             auth.expires_at,
+            &auth.client_id,
         )
         .unwrap_or_else(|e| crate::die!(e));
 
@@ -5016,7 +5063,11 @@ fn prompt_line(prompt: &str, default: &str) -> String {
 }
 
 /// Interactive CLI-only guided setup wizard for first-time users.
-fn cmd_wizard(launcher: &mut MinecraftLauncher, game_dir: &std::path::Path) {
+fn cmd_wizard(
+    launcher: &mut MinecraftLauncher,
+    game_dir: &std::path::Path,
+    setup_lang: Option<tui::i18n::Lang>,
+) {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         crate::die!(
@@ -5070,23 +5121,65 @@ fn cmd_wizard(launcher: &mut MinecraftLauncher, game_dir: &std::path::Path) {
     };
     http::set_source_mode(source_mode);
 
-    // Step 2: Account
+    // Step 2: account creation is always explicit, including offline mode.
+    let cfg_path = tui::config::Settings::path(game_dir);
+    let (mut settings, _) = tui::config::Settings::load(&cfg_path);
+    let lang = setup_lang.unwrap_or_else(|| tui::i18n::Lang::from_code(&settings.language));
     if launcher.accounts.get_default().is_none() {
         println!();
-        let acc_choice = prompt_line(
-            "Account setup: [1] Offline username, [2] Microsoft browser login, [3] Skip",
-            "1",
-        );
-        match acc_choice.as_str() {
-            "2" => cmd_login(launcher, false),
-            "3" => crate::info!("Skipped account setup."),
-            _ => {
-                let name = prompt_line("Offline username (1-16 ASCII chars)", "Steve");
+        let choice=prompt_line(lang.pick(
+            "Account setup: [1] Offline username, [2] Microsoft browser, [3] Skip, [4] Device code, [5] Client ID only",
+            "设置账号：[1] 离线档案 [2] 微软浏览器 [3] 跳过 [4] 设备码 [5] 仅配置客户端 ID"),"3");
+        match choice.as_str() {
+            "1" => {
+                println!(
+                    "{}",
+                    lang.pick(
+                        "Local play only. No Microsoft ownership or online identity.",
+                        "仅供本地游玩，不授予正版权益或在线身份。"
+                    )
+                );
+                let name = prompt_line(
+                    lang.pick(
+                        "Offline username (1-16 ASCII chars)",
+                        "离线名称（1 到 16 位英文字母、数字或下划线）",
+                    ),
+                    "Steve",
+                );
                 cmd_offline(launcher, &name);
             }
+            "2" | "4" => {
+                let configured = auth::client::Client::load(game_dir).valid();
+                if configured
+                    || (ms_setup::wizard_client(game_dir, lang)
+                        && prompt_line(
+                            lang.pick(
+                                "Start Microsoft sign-in now? (y/N)",
+                                "现在发起 Microsoft 登录？(y/N)",
+                            ),
+                            "n",
+                        )
+                        .eq_ignore_ascii_case("y"))
+                {
+                    cmd_login(launcher, choice == "4");
+                }
+            }
+            "5" => {
+                ms_setup::wizard_client(game_dir, lang);
+            }
+            _ => crate::info!(
+                "{}",
+                lang.pick("Skipped account setup.", "已跳过账号设置。")
+            ),
         }
     } else {
-        crate::success!("Account already configured.");
+        crate::success!(
+            "{}",
+            lang.pick(
+                "Account already configured. Use microsoft-client to manage the application ID.",
+                "已有账号。可用 microsoft-client 管理应用 ID。"
+            )
+        );
     }
 
     // Step 3: RAM & settings persistence
@@ -5094,8 +5187,6 @@ fn cmd_wizard(launcher: &mut MinecraftLauncher, game_dir: &std::path::Path) {
     let ram_input = prompt_line("Memory allocation (-Xmx, e.g. 4G)", &format!("{rec_ram}M"));
     let chosen_ram = parse_ram(&ram_input).unwrap_or(rec_ram);
 
-    let cfg_path = tui::config::Settings::path(game_dir);
-    let (mut settings, _) = tui::config::Settings::load(&cfg_path);
     settings.ram_mb = chosen_ram;
     settings.set_source_mode(source_mode);
     settings.ux_mode = ux_mode.into();

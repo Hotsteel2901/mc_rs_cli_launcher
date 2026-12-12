@@ -2519,8 +2519,8 @@ fn account_onboarding(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             "m",
             "Microsoft",
             lang.pick(
-                "Browser or device code · approved client required",
-                "浏览器或设备码 · 需要获批的客户端",
+                "Browser / device code · i to set client ID",
+                "浏览器或设备码 · 按 i 配置客户端 ID",
             ),
             p.cyan,
         ),
@@ -2553,6 +2553,18 @@ fn account_onboarding(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let spacious = inner.height >= 8;
     let mut lines = vec![];
     for (key, title, help, color) in choices {
+        let y = inner.y + lines.len() as u16;
+        if y < inner.bottom() {
+            register_mouse(
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: if inner.height >= 6 { 2 } else { 1 },
+                },
+                MouseAction::AccountKey(key.chars().next().unwrap()),
+            );
+        }
         lines.push(Line::from(vec![
             Span::styled(
                 format!(" {key} "),

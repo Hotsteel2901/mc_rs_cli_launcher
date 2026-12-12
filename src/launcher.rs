@@ -409,7 +409,7 @@ impl MinecraftLauncher {
                     .unwrap_or("")
                     .to_string();
 
-                auth.try_refresh(&refresh)?;
+                auth.try_refresh(&self.game_dir, &refresh, account_data["client_id"].as_str())?;
                 if !user_uuid.replace('-', "").eq_ignore_ascii_case(&auth.uuid) {
                     return Err("[refresh] Player identity changed. Sign in again.".into());
                 }
@@ -426,6 +426,7 @@ impl MinecraftLauncher {
                     &auth.mc_token,
                     &auth.refresh_token,
                     auth.expires_at,
+                    &auth.client_id,
                 )?;
                 username = auth.username.clone();
                 user_uuid = uid;

@@ -51,7 +51,18 @@ hot-rs-launcher offline Pixel --dir ./minecraft
 hot-rs-launcher accounts --json --dir ./minecraft
 ```
 
-**Microsoft Java 版。** 需要本人有权使用的账号和获准的应用。应用所有者在 [Entra 注册](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration) 中开放个人 Microsoft 账号，开启“允许公共客户端流”，核对 [Minecraft API 审核](https://help.minecraft.net/hc/en-us/articles/16254801392141-New-Java-Edition-Game-Service-API-Review-or-Application-Process) 和 Xbox 要求。浏览器模式另登记移动/桌面应用回调 `https://login.microsoftonline.com/common/oauth2/nativeclient`。设置运行环境变量 `MC_LAUNCHER_CLIENT_ID` 为已获准的应用程序 UUID；也可由维护者用 `HOT_RS_MICROSOFT_CLIENT_ID` 构建。不要填对象 ID、密钥或借用其他启动器的身份。
+**Microsoft Java 版。** 需要本人有权使用的账号和获准的应用。应用所有者在 [Entra 注册](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration) 中开放个人 Microsoft 账号，开启“允许公共客户端流”，核对 [Minecraft API 审核](https://help.minecraft.net/hc/en-us/articles/16254801392141-New-Java-Edition-Game-Service-API-Review-or-Application-Process) 和 Xbox 要求。浏览器模式另登记移动/桌面应用回调 `https://login.microsoftonline.com/common/oauth2/nativeclient`。在 [Entra 管理中心](https://entra.microsoft.com/) 的“应用注册 → 概述”复制“应用程序（客户端）ID”。不要填写邮箱、对象 ID、租户 ID、密码或密钥，也不要借用别的启动器的应用。没有获批应用时，反复尝试设备码、卸载 Forge 或删除账号都不能解决此问题。
+
+**在 TUI 修复缺少 ID 的提示。** 按 **5 → m** 会在缺配置时打开设置。也可直接按 **5 → i**。用 ↑↓ 或 End 查看完整说明，按 Enter，粘贴 UUID，再按 Enter 保存；Ctrl+U 清空输入，Esc 取消。替换已有 ID 会再次确认。保存不会自动登录；按 m 再选登录方式。5 → i → x 确认后只清除本目录 ID，不会退出账号。已登录会话需要刷新时，请恢复原先的 ID，或更换应用后重新登录。要本地游玩，按 a 并明确创建离线档案（会成为默认，不删除微软账号）。首次运行 `wizard` 时可选 2 浏览器、4 设备码、5 只设置 ID，默认 3 跳过。
+
+**等效命令。** 将 `CLIENT_UUID` 换成获准值，所有操作使用和 TUI 相同的 `--dir`。TUI 原本没有指定目录时，命令也不加 `--dir`，使用可执行文件旁的 `minecraft`。第一条保存，第二条只显示来源，替换已保存的值需加 `--yes`。仅在需要清除时用 `microsoft-client --reset`。
+
+```sh
+hot-rs-launcher microsoft-client CLIENT_UUID --dir ./minecraft
+hot-rs-launcher microsoft-client --json --dir ./minecraft
+```
+
+**优先级：** 运行时 `MC_LAUNCHER_CLIENT_ID` > 本目录的 `launcher_microsoft_client_id.txt` > 编译时 `HOT_RS_MICROSOFT_CLIENT_ID`。显式空值或非法覆盖会阻止回退。Fish 临时覆盖用 `set -gx MC_LAUNCHER_CLIENT_ID 'CLIENT_UUID'`。要写本地配置，先执行 `set -e MC_LAUNCHER_CLIENT_ID` 并重新打开启动器，避免写入被环境变量遮蔽的设置。用下面三条命令依次检查、登录、核对。
 
 ```sh
 hot-rs-launcher login --device-code --check --json --dir ./minecraft

@@ -40,7 +40,7 @@ The download needs network access. Review the Java requirement and preview befor
 
 |Goal|Where to start|
 |---|---|
-|Microsoft|Use an approved public app for personal accounts. Set `MC_LAUNCHER_CLIENT_ID`; `login --device-code --check --json` validates syntax offline, not approval or ownership. See the [registration and device steps](docs/USER-GUIDE.en.md).|
+|Microsoft|Press **5 → m** for setup if needed, or **5 → i** to manage the ID. Save an approved public application UUID with `microsoft-client CLIENT_UUID --dir ./minecraft`. Runtime `MC_LAUNCHER_CLIENT_ID` overrides the saved ID, then the build default. Invalid overrides block fallback. `login --device-code --check --json --dir ./minecraft` is a local syntax check, not approval or ownership. See [setup, Fish and recovery](docs/USER-GUIDE.en.md).|
 |External identities|On 2 select an instance with v. Use 5 → y to bind, Y to unbind. Only use a trusted compatible provider. A pinned, verified authlib-injector is required; no Microsoft identity is created.|
 |Java and instances|Select a Java executable in Settings (6) or manage runtimes in Tools (9). On Versions use K for overrides, B for backups and i for Fabric, Quilt, Forge or NeoForge.|
 |Content|s browses Modrinth. Uppercase C on Dashboard, Mods or Content opens the terminal CurseForge selector. Provide an authorized API key via `MC_LAUNCHER_CF_API_KEY` at runtime. No guessed CDN URLs. Check dependencies manually for CurseForge.|

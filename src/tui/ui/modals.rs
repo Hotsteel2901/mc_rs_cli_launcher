@@ -1,6 +1,7 @@
 //! Modal dialogs: Command Palette, help, confirmations, text input,
 //! version/loader/instance pickers and the Microsoft login chooser.
 
+use crossterm::event::KeyCode;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -27,6 +28,12 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     register_mouse(area, MouseAction::CloseModal);
     let lang = app.lang();
     match modal {
+        Modal::ClientSetup { client, scroll } => {
+            let offset = client_setup(frame, app, client, area, *scroll, t);
+            if let Some(Modal::ClientSetup { scroll, .. }) = app.modal.as_mut() {
+                *scroll = offset;
+            }
+        }
         Modal::Help { scroll } => {
             let visible_offset = help(frame, app, area, *scroll, t);
             if let Some(Modal::Help { scroll }) = app.modal.as_mut() {
@@ -812,6 +819,11 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
         Line::from(vec![key("enter / R"), desc(tr("inside detail: install selected / ★ smart-recommended version", "详情页内：安装所选版本 / ★ 智能推荐版本"))]),
         Line::from(vec![key("d / g / esc"), desc(tr("inside detail: cycle dep / drill into dep detail / go back", "详情页内：切换依赖 / 跳转依赖详情页 / 返回上一级"))]),
         Line::from(""),
+        section(tr("ACCOUNTS (5)","账号 (5)")),
+        Line::from(vec![key("m / i"),desc(tr("Microsoft sign-in / local client ID setup","Microsoft 登录 / 配置本目录的客户端 ID"))]),
+        Line::from(vec![key("a / d"),desc(tr("add an offline profile / set default","添加离线档案 / 设为默认"))]),
+        Line::from(vec![key("y / Y"),desc(tr("bind / unbind an external account for this instance","为当前实例绑定 / 解绑外置账号"))]),
+        Line::from(""),
         section(tr("ACTIVITY LOG (7)", "活动日志 (7)")),
         Line::from(vec![key("/ / e"), desc(tr("filter text / cycle severity (All / Warn+ / Error)", "文本筛选 / 切换级别（全部 / 警告+ / 仅错误）"))]),
         Line::from(vec![key("f / w"), desc(tr("pause-follow / export to launcher_activity.log", "暂停跟随 / 导出日志到文件"))]),
@@ -962,7 +974,7 @@ fn input_modal(frame: &mut Frame, lang: Lang, modal: &Modal, area: Rect, t: f64)
         hint,
         input,
         error,
-        ..
+        action,
     } = modal
     else {
         return;
@@ -992,8 +1004,15 @@ fn input_modal(frame: &mut Frame, lang: Lang, modal: &Modal, area: Rect, t: f64)
     let input_inner = input_block.inner(input_rect);
     frame.render_widget(input_block, input_rect);
     if input_inner.height > 0 {
+        let masked;
+        let shown = if *action == crate::tui::app::InputAction::MicrosoftClient {
+            masked = input.masked();
+            &masked
+        } else {
+            input
+        };
         let line = input_line(
-            input,
+            shown,
             input_inner.width.saturating_sub(2),
             true,
             t,
@@ -1011,14 +1030,14 @@ fn input_modal(frame: &mut Frame, lang: Lang, modal: &Modal, area: Rect, t: f64)
         );
     }
     let mut footer = vec![Line::from(vec![Span::styled(
-        theme::truncate_chars(hint, inner.width as usize),
+        theme::truncate_width(hint, inner.width as usize),
         Style::default().fg(p.text_faint).bg(p.surface),
     )])];
     if let Some(error) = error {
         footer.push(Line::from(vec![Span::styled(
             format!(
                 "✕ {}",
-                theme::truncate_chars(error, inner.width.saturating_sub(3) as usize)
+                theme::truncate_width(error, inner.width.saturating_sub(3) as usize)
             ),
             Style::default().fg(p.red).bg(p.surface),
         )]));
@@ -1293,6 +1312,153 @@ fn window_offset(selected: usize, len: usize, visible: usize) -> usize {
     }
 }
 
+fn client_setup(
+    frame: &mut Frame,
+    app: &App,
+    client: &crate::auth::client::Client,
+    area: Rect,
+    scroll: usize,
+    t: f64,
+) -> usize {
+    use crate::{auth::client::Source, ms_setup};
+    let lang = app.lang();
+    let p = theme::palette();
+    let rect = centered_rect(area, 96, 76, area.height.saturating_sub(2).min(26));
+    frame.render_widget(Clear, rect);
+    let block = panel(
+        lang.pick("Microsoft · client setup", "Microsoft · 客户端设置"),
+        p.cyan,
+        true,
+        t,
+        p.surface,
+    );
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    register_mouse(rect, MouseAction::Noop);
+    if inner.height < 5 {
+        return 0;
+    }
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+    let accent = if client.valid() { p.green } else { p.gold };
+    frame.render_widget(
+        Paragraph::new(ms_setup::status(client, lang))
+            .style(Style::default().fg(accent).add_modifier(Modifier::BOLD)),
+        rows[0],
+    );
+    let mut guide = ms_setup::guide(client, lang);
+    if app
+        .current_account()
+        .is_some_and(|a| a.needs_microsoft_refresh())
+    {
+        guide.insert(
+            0,
+            lang.pick(
+                "Session renewal: restore the original app ID.",
+                "会话需续期，请恢复原应用 ID 后重试启动。",
+            ),
+        );
+        guide.insert(
+            1,
+            lang.pick(
+                "Changed apps? Press m to sign in again.",
+                "若已更换应用，请配置后按 m 重新登录。",
+            ),
+        );
+    }
+    let raw = guide
+        .into_iter()
+        .map(|txt| {
+            let fg = if txt.starts_with("https://")
+                || txt.starts_with("set ")
+                || txt.starts_with("hot-rs")
+            {
+                p.cyan
+            } else {
+                p.text
+            };
+            Line::styled(txt, Style::default().fg(fg))
+        })
+        .collect();
+    let lines = wrap_help(raw, inner.width as usize);
+    let height = rows[1].height as usize;
+    let total = lines.len();
+    let start = scroll.min(total.saturating_sub(height));
+    let shown = lines
+        .into_iter()
+        .skip(start)
+        .take(height)
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(shown), rows[1]);
+    let mut actions = vec![];
+    if client.valid() {
+        actions.push((KeyCode::Char('m'), lang.pick("m Sign in", "m 登录")));
+    }
+    if client.source != Source::Environment {
+        actions.push((KeyCode::Enter, lang.pick("Enter Set ID", "回车 设置 ID")));
+    }
+    if client.saved {
+        actions.push((KeyCode::Char('x'), lang.pick("x Clear local", "x 清本地")));
+    }
+    if actions.is_empty() {
+        frame.render_widget(
+            Paragraph::new(lang.pick(
+                "Edit the environment and restart.",
+                "请先修改环境变量并重启。",
+            ))
+            .style(Style::default().fg(p.gold)),
+            rows[2],
+        );
+    }
+    for (row, choices) in [
+        (rows[2], actions),
+        (
+            rows[3],
+            vec![
+                (KeyCode::Char('a'), lang.pick("a Offline", "a 离线档案")),
+                (KeyCode::Esc, lang.pick("Esc Close", "Esc 关闭")),
+            ],
+        ),
+    ] {
+        let mut x = row.x;
+        for (key, label) in choices {
+            let width = theme::display_width(label) as u16;
+            let hit = Rect { x, width, ..row }.intersection(row);
+            frame.render_widget(
+                Paragraph::new(label).style(
+                    Style::default()
+                        .fg(p.cyan)
+                        .bg(p.surface_hi)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                hit,
+            );
+            register_mouse(hit, MouseAction::ClientKey(key));
+            x = x.saturating_add(width + 2);
+        }
+    }
+    let footer = format!(
+        "{}–{} / {}  ↑↓ {}  Home/End",
+        start + 1,
+        (start + height).min(total),
+        total,
+        lang.pick("scroll", "滚动")
+    );
+    frame.render_widget(
+        Paragraph::new(footer).style(Style::default().fg(p.text_dim)),
+        rows[4],
+    );
+    start
+}
+
 fn login(frame: &mut Frame, lang: Lang, selected: usize, area: Rect, t: f64) {
     let p = theme::palette();
     let rect = centered_rect(area, 92, 72, 16);
@@ -1347,24 +1513,11 @@ fn login(frame: &mut Frame, lang: Lang, selected: usize, area: Rect, t: f64) {
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![Span::styled(
-                if crate::auth::configured() {
-                    lang.pick(
-                        "Personal account · public client · Esc cancels",
-                        "个人账号 · 公共客户端 · Esc 取消",
-                    )
-                } else {
-                    lang.pick(
-                        "Set MC_LAUNCHER_CLIENT_ID · see docs/MICROSOFT.md",
-                        "需设置 MC_LAUNCHER_CLIENT_ID · 见 docs/MICROSOFT.md",
-                    )
-                },
-                Style::default()
-                    .fg(if crate::auth::configured() {
-                        p.text_dim
-                    } else {
-                        p.gold
-                    })
-                    .bg(p.surface),
+                lang.pick(
+                    "i Client ID · personal accounts only",
+                    "i 客户端 ID · 仅限个人 Microsoft 账号",
+                ),
+                Style::default().fg(p.cyan).bg(p.surface),
             )]),
             Line::from(vec![Span::styled(
                 lang.pick(
@@ -1425,8 +1578,8 @@ fn login(frame: &mut Frame, lang: Lang, selected: usize, area: Rect, t: f64) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![Span::styled(
             lang.pick(
-                "↑↓ choose · enter continue · esc cancel",
-                "↑↓ 选择 · 回车继续 · esc 取消",
+                "↑↓ choose · Enter sign in · i ID · Esc",
+                "↑↓ 选择 · 回车登录 · i 配置 ID · Esc 取消",
             ),
             Style::default().fg(p.text_faint).bg(p.surface),
         )]))

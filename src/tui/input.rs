@@ -32,6 +32,14 @@ impl TextInput {
         self
     }
 
+    pub fn masked(&self) -> Self {
+        Self {
+            value: "*".repeat(self.value.graphemes(true).count()),
+            cursor: self.cursor,
+            max_chars: self.max_chars,
+        }
+    }
+
     pub fn value(&self) -> &str {
         &self.value
     }

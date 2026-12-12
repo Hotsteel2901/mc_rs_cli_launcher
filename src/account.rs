@@ -678,12 +678,12 @@ impl AccountManager {
         access_token: &str,
         refresh_token: &str,
         expires_at: f64,
+        client_id: &str,
     ) -> AppResult<()> {
         if access_token.is_empty() || refresh_token.is_empty() {
             return Err("Authentication returned empty credentials".into());
         }
-        let credentials =
-            serde_json::json!({"access_token":access_token,"refresh_token":refresh_token});
+        let credentials = serde_json::json!({"access_token":access_token,"refresh_token":refresh_token,"client_id":client_id});
         let mut next = self.data.clone();
         next["accounts"]["msa"] = serde_json::json!({"type":"msa","username":username,"uuid":uid,"expires_at":expires_at});
         next["default"] = "msa".into();
@@ -821,6 +821,7 @@ impl AccountManager {
                     if let Ok(credentials) = serde_json::from_str::<serde_json::Value>(&value) {
                         account["access_token"] = credentials["access_token"].clone();
                         account["refresh_token"] = credentials["refresh_token"].clone();
+                        account["client_id"] = credentials["client_id"].clone();
                     }
                 }
                 Err(error) => {
@@ -918,10 +919,22 @@ mod tests {
         let store = MemoryStore::default();
         let mut manager = AccountManager::with_store(dir.path(), Box::new(store.clone())).unwrap();
         manager
-            .set_msa("Steve", "uuid", "secret-access", "secret-refresh", 123.0)
+            .set_msa(
+                "Steve",
+                "uuid",
+                "secret-access",
+                "secret-refresh",
+                123.0,
+                "synthetic-client",
+            )
             .unwrap();
         let saved = fs::read_to_string(&manager.path).unwrap();
         assert!(!saved.contains("secret-") && !saved.contains("refresh_token"));
+        assert!(!saved.contains("synthetic-client"));
+        assert_eq!(
+            manager.get_default().unwrap()["client_id"],
+            "synthetic-client"
+        );
         assert_eq!(
             manager.get_default().unwrap()["access_token"],
             "secret-access"
@@ -981,7 +994,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut manager = AccountManager::with_store(dir.path(), Box::new(Unavailable)).unwrap();
         assert!(manager
-            .set_msa("Steve", "uuid", "access-secret", "refresh-secret", 1.0)
+            .set_msa(
+                "Steve",
+                "uuid",
+                "access-secret",
+                "refresh-secret",
+                1.0,
+                "synthetic-client"
+            )
             .is_err());
         assert!(!manager.path.exists());
         let legacy = br#"{"accounts":{"msa":{"type":"msa","access_token":"old"}},"default":"msa"}"#;
@@ -1042,7 +1062,14 @@ mod tests {
         );
         let mut manager = AccountManager::with_store(dir.path(), Box::new(store)).unwrap();
         manager
-            .set_msa("Steve", "uuid", "secret-access", "secret-refresh", 1.0)
+            .set_msa(
+                "Steve",
+                "uuid",
+                "secret-access",
+                "secret-refresh",
+                1.0,
+                "synthetic-client",
+            )
             .unwrap();
         assert_eq!(
             manager.get_default().unwrap()["refresh_token"],
@@ -1116,7 +1143,14 @@ mod tests {
         );
         let mut manager = AccountManager::with_store(dir.path(), Box::new(store)).unwrap();
         assert!(manager
-            .set_msa("Steve", "uuid", "secret-access", "secret-refresh", 1.0)
+            .set_msa(
+                "Steve",
+                "uuid",
+                "secret-access",
+                "secret-refresh",
+                1.0,
+                "synthetic-client"
+            )
             .is_err());
         assert!(!manager.path.exists());
         assert!(!dir.path().join(SECRETS_FILE).exists());
@@ -1161,7 +1195,14 @@ mod tests {
         let store = MemoryStore::default();
         let mut manager = AccountManager::with_store(dir.path(), Box::new(store.clone())).unwrap();
         manager
-            .set_msa("MS", "id", "secret-ms", "secret-refresh", 10.)
+            .set_msa(
+                "MS",
+                "id",
+                "secret-ms",
+                "secret-refresh",
+                10.,
+                "synthetic-client",
+            )
             .unwrap();
         let mut profile = crate::yggdrasil::Profile {
             name: "User".into(),
@@ -1199,9 +1240,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut manager =
             AccountManager::with_store(dir.path(), Box::<MemoryStore>::default()).unwrap();
-        manager.set_msa("A", "id", "first", "r1", 10.).unwrap();
+        manager
+            .set_msa("A", "id", "first", "r1", 10., "synthetic-client")
+            .unwrap();
         manager.path = dir.path().to_owned();
-        assert!(manager.set_msa("B", "id", "second", "r2", 20.).is_err());
+        assert!(manager
+            .set_msa("B", "id", "second", "r2", 20., "synthetic-client")
+            .is_err());
         let row = manager.get_default().unwrap();
         assert_eq!(row["username"], "A");
         assert_eq!(row["access_token"], "first");

@@ -21,9 +21,12 @@
     python3 tools/replay_download_tui.py target/release/hot-rs-launcher --shots /tmp/hot-screens
     python3 tools/bench_tui.py target/release/hot-rs-launcher --shots /tmp/hot-screens
     python3 tools/replay_accessibility.py target/release/hot-rs-launcher --shots /tmp/hot-contrast
+    python3 tools/replay_microsoft_setup.py target/release/hot-rs-launcher --shots /tmp/hot-ms-setup
     python3 tools/check_guides.py target/release/hot-rs-launcher
 
 双语操作见[中文教程](USER-GUIDE.zh-CN.md)和 [English guide](USER-GUIDE.en.md)。辅助功能脚本覆盖 52×16、76×22、80×24、116×34、五主题、真彩色 / 256 色 / NO_COLOR / 低色深、首页 → 账号空态 → Tab → 中文筛选 → Shift+Tab → 帮助 → 恢复终端。
+
+Microsoft 设置脚本使用未嵌入应用 ID 的标准构建，临时游戏目录和合成 UUID。测试游戏目录隔离、错误值、覆盖、取消、向导、过期会话、清除及离线档案。真实程序止于选择登录方式，不获取真实设备码。cargo test --locked auth:: 另测本机 HTTP 请求链。
 
 文档脚本校验内部链接、两份教程命令对等和可执行程序参数解析，并在一次性目录内运行离线账号、启动预演、配置、备份恢复、删除拒绝和非 TTY。网络/破坏性示例只检查参数，不访问真实服务；外部网址只做格式检查。
 
@@ -43,4 +46,4 @@
 
 ## 风险与边界
 
-旧 Windows CI 的两个故障见 [历史运行](https://github.com/Hotsteel2901/mc_rs_cli_launcher/actions/runs/47504597655)。修正混用 Unix 空格转义与 Windows 驱动器路径时的切分，并让测试服务器读取完整 HTTP 请求体、对本机回环地址绕过环境代理、回收线程。Linux 已通过相应测试；没有 Windows 原生重跑，不能声称已还原全部触发条件。实际微软端授权、Ely.by 登入、官方 CurseForge 密钥联调、系统钥匙串真实桌面环境、启动游戏、加载器安装器与公网测速也须在获准环境中另验。
+旧 Windows CI 的两个故障见 [历史运行](https://github.com/Hotsteel2901/mc_rs_cli_launcher/actions/runs/47504597655)。修正混用 Unix 空格转义与 Windows 驱动器路径时的切分，并让测试服务器读取完整 HTTP 请求体、对本机回环地址绕过环境代理、回收线程。后续的 [623fe21 三平台构建](https://github.com/Hotsteel2901/mc_rs_cli_launcher/actions/runs/48971536360) 已通过这些用例；这不是当前未提交改动的 CI 结果。实际微软端授权、Ely.by 登入、官方 CurseForge 密钥联调、系统钥匙串真实桌面环境、启动游戏、加载器安装器与公网测速也须在获准环境中另验。
