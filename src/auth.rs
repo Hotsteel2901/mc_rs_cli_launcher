@@ -1,505 +1,468 @@
-//! Microsoft OAuth2 authentication — browser login, device code, auth chain.
+//! Microsoft consumer public-client OAuth. Device, PKCE and refresh share
+//! the same authority, registration, scopes and downstream checks.
+use crate::error::AppResult;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{self, IsTerminal, Read, Write},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+mod device;
+#[cfg(test)]
+mod fixtures;
 
-use std::io::{self, Write};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use url::form_urlencoded;
-
-use crate::error::{AppError, AppResult};
-use crate::http;
-use crate::log;
-
-const MS_CLIENT_ID: &str = "00000000402b5328";
-const MS_REDIRECT: &str = "https://login.live.com/oauth20_desktop.srf";
-const MS_SCOPE: &str = "service::user.auth.xboxlive.com::MBI_SSL";
-const MS_AUTH_URL: &str = "https://login.live.com/oauth20_authorize.srf";
-const MS_TOKEN_URL: &str = "https://login.live.com/oauth20_token.srf";
-const MS_DEVICE_AUTH: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
-const MS_DEVICE_TOKEN: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
-const XBL_AUTH_URL: &str = "https://user.auth.xboxlive.com/user/authenticate";
-const XSTS_AUTH_URL: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
-const MC_LOGIN_URL: &str = "https://api.minecraftservices.com/authentication/login_with_xbox";
-const MC_PROFILE_URL: &str = "https://api.minecraftservices.com/minecraft/profile";
-
-fn client_id() -> String {
-    std::env::var("MC_LAUNCHER_CLIENT_ID")
-        .ok()
-        .filter(|id| !id.trim().is_empty())
-        .unwrap_or_else(|| MS_CLIENT_ID.into())
+const AUTHORITY: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0";
+const MS_SCOPE: &str = "XboxLive.signin XboxLive.offline_access";
+const MS_REDIRECT: &str = "https://login.microsoftonline.com/common/oauth2/nativeclient";
+fn validate_client(id: &str) -> AppResult<&str> {
+    let id = id.trim();
+    if id.len() != 36
+        || !id.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+        || id.bytes().all(|c| matches!(c, b'-' | b'0'))
+    {
+        return Err("[config] Set MC_LAUNCHER_CLIENT_ID to your own Entra application UUID. Personal Microsoft accounts and public client flows must be enabled. See docs/MICROSOFT.md.".into());
+    }
+    Ok(id)
+}
+fn client_id() -> AppResult<String> {
+    let id = std::env::var("MC_LAUNCHER_CLIENT_ID").unwrap_or_else(|_| {
+        option_env!("HOT_RS_MICROSOFT_CLIENT_ID")
+            .unwrap_or_default()
+            .into()
+    });
+    validate_client(&id).map(String::from)
+}
+pub fn configured() -> bool {
+    client_id().is_ok()
+}
+pub fn preflight(device: bool) -> Value {
+    let result = client_id();
+    json!({"mode":if device{"device"}else{"browser"},"authority":AUTHORITY,"scope":MS_SCOPE,
+        "client_id_format_valid":result.is_ok(),"registration_verified":false,"network":false,
+        "redirect_uri":if device{None}else{Some(MS_REDIRECT)},
+        "hint":result.err().map(|e|e.to_string()).unwrap_or_else(||"UUID format only. Confirm personal accounts, public client flows and Minecraft API approval before signing in.".into())})
+}
+fn random() -> AppResult<[u8; 32]> {
+    let mut bytes = [0; 32];
+    getrandom::getrandom(&mut bytes).map_err(|_| "Secure randomness unavailable")?;
+    Ok(bytes)
+}
+fn form(items: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(items)
+        .finish()
+}
+fn parse_redirect(redirect: &str, expected_state: &str) -> AppResult<String> {
+    let mut url =
+        url::Url::parse(redirect).map_err(|_| "[browser] Paste the complete callback URL")?;
+    let mut codes = Vec::new();
+    let mut states = Vec::new();
+    for (k, v) in url.query_pairs() {
+        match k.as_ref() {
+            "error" => return Err("[browser] Authorization refused".into()),
+            "state" => states.push(v.into_owned()),
+            "code" => codes.push(v.into_owned()),
+            _ => {}
+        }
+    }
+    url.set_query(None);
+    if url.as_str() != MS_REDIRECT
+        || states != [expected_state]
+        || codes.len() != 1
+        || codes[0].is_empty()
+    {
+        return Err("[browser] Unexpected callback, state or code. Start a new login.".into());
+    }
+    Ok(codes.remove(0))
 }
 
-fn required_string<'a>(data: &'a serde_json::Value, key: &str) -> AppResult<&'a str> {
+struct Raw;
+impl Raw {
+    fn enter() -> AppResult<Self> {
+        crossterm::terminal::enable_raw_mode()?;
+        Ok(Self)
+    }
+}
+impl Drop for Raw {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+fn cancel(k: event::KeyEvent) -> bool {
+    k.code == KeyCode::Esc
+        || k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)
+}
+/// Raw mode is active before showing the prompt; Escape and Ctrl-C return to
+/// the calling TUI rather than killing it. Never echo a credential.
+pub(crate) fn read_entry(label: &str, hidden: bool) -> AppResult<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let _raw = Raw::enter()?;
+    print!("{label}");
+    io::stdout().flush()?;
+    let mut text = zeroize::Zeroizing::new(String::new());
+    loop {
+        match event::read()? {
+            Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
+                _ if cancel(k) => {
+                    print!("\r\n");
+                    io::stdout().flush()?;
+                    return Err("[input] Cancelled".into());
+                }
+                KeyCode::Enter => {
+                    print!("\r\n");
+                    io::stdout().flush()?;
+                    return Ok(std::mem::take(&mut text));
+                }
+                KeyCode::Backspace => {
+                    if let Some((at, g)) = text.grapheme_indices(true).next_back() {
+                        if !hidden {
+                            print!("{}", "\x08 \x08".repeat(g.width()))
+                        }
+                        text.truncate(at);
+                    }
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    text.push(c);
+                    if !hidden {
+                        print!("{c}")
+                    }
+                }
+                _ => {}
+            },
+            Event::Paste(s) => {
+                let clean: String = s.chars().filter(|c| !c.is_control()).take(16385).collect();
+                if !hidden {
+                    print!("{clean}")
+                }
+                text.push_str(&clean);
+            }
+            _ => {}
+        }
+        if !hidden {
+            io::stdout().flush()?
+        }
+        if text.len() > 16384 {
+            return Err("[input] Input too long".into());
+        }
+    }
+}
+fn required<'a>(data: &'a Value, key: &str, stage: &str) -> AppResult<&'a str> {
     data[key]
         .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::Generic(format!("Authentication response is missing {key}")))
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .ok_or_else(|| format!("[{stage}] Missing or invalid {key}").into())
+}
+struct Reply {
+    status: u16,
+    value: Value,
+    after: u64,
+}
+impl Reply {
+    fn checked(self, stage: &str) -> AppResult<Value> {
+        if self.status == 200 && self.value["error"].is_null() {
+            return Ok(self.value);
+        }
+        let key = self.value["error"].as_str().unwrap_or_default();
+        let aad = self.value["error_codes"][0].as_u64();
+        let hint = match (key, aad, self.value["XErr"].as_u64()) {
+            (_, Some(70000 | 70008), _) => "The grant is no longer valid. Restart sign-in.",
+            (_, Some(7000218), _) => {
+                "AADSTS7000218: enable public client flows; do not supply a secret."
+            }
+            (_, Some(700016), _) => {
+                "AADSTS700016: confirm your app ID and personal-account audience."
+            }
+            (_, Some(50011), _) => "AADSTS50011: register the exact nativeclient redirect URI.",
+            ("invalid_scope", _, _) | (_, Some(70011), _) => {
+                "invalid_scope: confirm XboxLive.signin and XboxLive.offline_access."
+            }
+            ("unauthorized_client" | "invalid_client", _, _) => {
+                "Check app registration, audience and Allow public client flows."
+            }
+            ("authorization_declined" | "access_denied", _, _) => "Authorization denied.",
+            ("bad_verification_code" | "expired_token" | "code_expired", _, _) => {
+                "Expired or invalid device code; restart login."
+            }
+            ("invalid_grant", _, _) => "Grant expired or revoked; sign in again.",
+            (_, _, Some(2148916235)) => "Xbox services are unavailable in this account region.",
+            (_, _, Some(2148916236 | 2148916237)) => {
+                "Xbox requires additional account verification."
+            }
+            (_, _, Some(2148916233)) => "Xbox profile missing. Complete setup on xbox.com.",
+            (_, _, Some(2148916238)) => "Xbox family authorization required.",
+            _ if stage == "profile" && self.status == 404 => {
+                "Create your Java Edition profile at minecraft.net."
+            }
+            _ if matches!(stage, "minecraft" | "ownership" | "profile") && self.status == 403 => {
+                "Confirm Minecraft API access approval and account eligibility."
+            }
+            _ => "Request rejected. Check account permissions and service availability.",
+        };
+        Err(format!("[{stage}] HTTP {}. {hint}", self.status).into())
+    }
+}
+enum Body<'a> {
+    Form(&'a [(&'a str, &'a str)]),
+    Json(Value),
+    Bearer(&'a str),
+}
+#[derive(Default)]
+struct Service {
+    // Test overrides cannot be enabled by an environment variable in a shipped build.
+    #[cfg(test)]
+    local: Option<String>,
+}
+impl Service {
+    fn exchange(&self, id: &str, code: &str, verifier: &str) -> AppResult<Value> {
+        self.call(
+            "browser",
+            Body::Form(&[
+                ("client_id", id),
+                ("grant_type", "authorization_code"),
+                ("redirect_uri", MS_REDIRECT),
+                ("scope", MS_SCOPE),
+                ("code", code),
+                ("code_verifier", verifier),
+            ]),
+        )
+    }
+    fn request(&self, stage: &str, body: Body<'_>, timeout: Duration) -> AppResult<Reply> {
+        let endpoint = match stage {
+            "device" => format!("{AUTHORITY}/devicecode"),
+            "browser" | "poll" | "refresh" => format!("{AUTHORITY}/token"),
+            "xbox" => "https://user.auth.xboxlive.com/user/authenticate".into(),
+            "xsts" => "https://xsts.auth.xboxlive.com/xsts/authorize".into(),
+            "minecraft" => {
+                "https://api.minecraftservices.com/authentication/login_with_xbox".into()
+            }
+            "ownership" => {
+                let mut nonce = random()?;
+                nonce[6] = (nonce[6] & 0x0f) | 0x40;
+                nonce[8] = (nonce[8] & 0x3f) | 0x80;
+                format!(
+                    "https://api.minecraftservices.com/entitlements/license?requestId={}",
+                    crate::util::format_uuid(&hex::encode(&nonce[..16]))
+                )
+            }
+            "profile" => "https://api.minecraftservices.com/minecraft/profile".into(),
+            _ => return Err("Unknown login step".into()),
+        };
+        #[cfg(test)]
+        let endpoint = self
+            .local
+            .as_ref()
+            .map(|local| format!("{local}/{stage}"))
+            .unwrap_or(endpoint);
+        let agent = crate::http::auth_agent(&endpoint);
+        let method = if matches!(body, Body::Bearer(_)) {
+            "GET"
+        } else {
+            "POST"
+        };
+        let request = agent
+            .request(method, &endpoint)
+            .timeout(timeout)
+            .set("Accept", "application/json")
+            .set("User-Agent", "Hot-RS-Launcher");
+        let res = match body {
+            Body::Form(items) => request
+                .set("Content-Type", "application/x-www-form-urlencoded")
+                .send_bytes(form(items).as_bytes()),
+            Body::Json(value) => request.send_json(value),
+            Body::Bearer(token) => request
+                .set("Authorization", &format!("Bearer {token}"))
+                .call(),
+        };
+        let response = match res {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(_) => {
+                return Err(format!(
+                    "[{stage}] Transport failure. Check connectivity, proxy and TLS."
+                )
+                .into())
+            }
+        };
+        let status = response.status();
+        let after = response
+            .header("Retry-After")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut buf = Vec::new();
+        response
+            .into_reader()
+            .take(1_048_577)
+            .read_to_end(&mut buf)
+            .map_err(|_| format!("[{stage}] Interrupted response"))?;
+        if buf.len() > 1_048_576 {
+            return Err(format!("[{stage}] Oversized reply").into());
+        }
+        let value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+        if status == 200 && !value.is_object() {
+            return Err(format!("[{stage}] Invalid JSON").into());
+        }
+        Ok(Reply {
+            status,
+            value,
+            after,
+        })
+    }
+    fn call(&self, stage: &str, body: Body<'_>) -> AppResult<Value> {
+        self.request(stage, body, Duration::from_secs(25))?
+            .checked(stage)
+    }
+    fn refresh(&self, client: &str, previous: &str) -> AppResult<MicrosoftAuth> {
+        if previous.is_empty() {
+            return Err("[refresh] No refresh token; sign in again.".into());
+        }
+        let token = self.call(
+            "refresh",
+            Body::Form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", client),
+                ("refresh_token", previous),
+                ("scope", MS_SCOPE),
+            ]),
+        )?;
+        self.finish(token, Some(previous))
+    }
+    fn finish(&self, token: Value, previous: Option<&str>) -> AppResult<MicrosoftAuth> {
+        let access = required(&token, "access_token", "token")?;
+        let refresh = token["refresh_token"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .or(previous)
+            .ok_or("[token] No refresh token. Verify XboxLive.offline_access.")?;
+        let xbl=self.call("xbox",Body::Json(json!({"Properties":{"AuthMethod":"RPS","SiteName":"user.auth.xboxlive.com","RpsTicket":format!("d={access}")},
+            "RelyingParty":"http://auth.xboxlive.com","TokenType":"JWT"})))?;
+        let user = required(&xbl, "Token", "xbox")?;
+        let xsts = self.call(
+            "xsts",
+            Body::Json(
+                json!({"Properties":{"SandboxId":"RETAIL","UserTokens":[user]},
+            "RelyingParty":"rp://api.minecraftservices.com/","TokenType":"JWT"}),
+            ),
+        )?;
+        let claims = &xsts["DisplayClaims"]["xui"][0];
+        let hash = required(claims, "uhs", "xsts")?;
+        if xbl["DisplayClaims"]["xui"][0]["uhs"]
+            .as_str()
+            .is_some_and(|v| v != hash)
+        {
+            return Err("[xsts] User hash mismatch".into());
+        }
+        let jwt = required(&xsts, "Token", "xsts")?;
+        let data = self.call(
+            "minecraft",
+            Body::Json(json!({"identityToken":format!("XBL3.0 x={hash};{jwt}")})),
+        )?;
+        let mc = required(&data, "access_token", "minecraft")?;
+        let seconds = data["expires_in"]
+            .as_u64()
+            .filter(|v| *v > 0 && *v <= 604800)
+            .ok_or("[minecraft] Invalid expiry")?;
+        let owned = self.call("ownership", Body::Bearer(mc))?;
+        if !owned["items"].as_array().is_some_and(|a| {
+            a.iter().any(|v| {
+                matches!(
+                    v["name"].as_str(),
+                    Some("game_minecraft" | "product_minecraft")
+                )
+            })
+        }) {
+            return Err("[ownership] No recognized Minecraft Java Edition entitlement. Check your account or subscription.".into());
+        }
+        let profile = self.call("profile", Body::Bearer(mc))?;
+        let uuid = required(&profile, "id", "profile")?;
+        let username = required(&profile, "name", "profile")?;
+        if uuid.len() != 32
+            || !uuid.bytes().all(|b| b.is_ascii_hexdigit())
+            || username.len() > 16
+            || !username
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err("[profile] Invalid Java profile".into());
+        }
+        Ok(MicrosoftAuth {
+            uuid: uuid.into(),
+            username: username.into(),
+            mc_token: mc.into(),
+            refresh_token: refresh.into(),
+            expires_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64()
+                + seconds as f64,
+        })
+    }
 }
 
-fn parse_redirect(redirect: &str, expected_state: &str) -> AppResult<String> {
-    let url = url::Url::parse(redirect)?;
-    let expected = url::Url::parse(MS_REDIRECT)?;
-    if url.origin() != expected.origin()
-        || url.path() != expected.path()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err("Unexpected OAuth redirect URL".into());
-    }
-    let params: Vec<_> = url.query_pairs().collect();
-    let states: Vec<_> = params.iter().filter(|(key, _)| key == "state").collect();
-    if states.len() != 1 || states[0].1 != expected_state {
-        return Err("OAuth state mismatch. Start login again and use its redirect URL.".into());
-    }
-    if params.iter().any(|(key, _)| key == "error") {
-        return Err("Microsoft authorization was denied".into());
-    }
-    let codes: Vec<_> = params
-        .iter()
-        .filter(|(key, value)| key == "code" && !value.is_empty())
-        .collect();
-    if codes.len() != 1 {
-        return Err("Expected one authorization code in redirect URL".into());
-    }
-    Ok(codes[0].1.to_string())
-}
-
+#[derive(Default)]
 pub struct MicrosoftAuth {
-    pub access_token: String,
-    pub refresh_token: String,
-    pub expires_at: f64,
-    pub mc_token: String,
     pub username: String,
     pub uuid: String,
+    pub mc_token: String,
+    pub refresh_token: String,
+    pub expires_at: f64,
 }
-
 impl MicrosoftAuth {
     pub fn new() -> Self {
-        MicrosoftAuth {
-            access_token: String::new(),
-            refresh_token: String::new(),
-            expires_at: 0.0,
-            mc_token: String::new(),
-            username: String::new(),
-            uuid: String::new(),
-        }
+        Self::default()
     }
-
-    fn now() -> f64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64()
+    fn interactive() -> AppResult<String> {
+        let id = client_id()?;
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err("[config] Login requires an interactive terminal. Run login --check --json instead.".into());
+        }
+        Ok(id)
     }
-
-    /// Browser-based Microsoft login. Opens browser, user pastes redirect URL.
-    pub fn login(&mut self) -> AppResult<bool> {
-        let mut random = [0u8; 32];
-        getrandom::getrandom(&mut random)
-            .map_err(|e| AppError::Generic(format!("Cannot generate OAuth state: {e}")))?;
-        let state = hex::encode(random);
-        let params = form_urlencoded::Serializer::new(String::new())
-            .append_pair("client_id", &client_id())
-            .append_pair("response_type", "code")
-            .append_pair("state", &state)
-            .append_pair("scope", MS_SCOPE)
-            .append_pair("redirect_uri", MS_REDIRECT)
-            .append_pair("prompt", "select_account")
-            .append_pair("lw", "1")
-            .append_pair("fl", "dob,easi2")
-            .append_pair("xsup", "1")
-            .append_pair("nopa", "2")
-            .finish();
-        let auth_url = format!("{}?{}", MS_AUTH_URL, params);
-
-        println!(
-            "\n  {}\n",
-            log::clr(
-                "\x1b[96m",
-                "+-------------------------------------------------------------+"
-            )
+    pub fn login(&mut self) -> AppResult<()> {
+        let id = Self::interactive()?;
+        let state = hex::encode(random()?);
+        let verifier = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.encode(random()?));
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let args = form(&[
+            ("client_id", &id),
+            ("scope", MS_SCOPE),
+            ("redirect_uri", MS_REDIRECT),
+            ("response_type", "code"),
+            ("prompt", "select_account"),
+            ("state", &state),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ]);
+        let url = format!("{AUTHORITY}/authorize?{args}");
+        println!("  Open the following link in your browser:\n  {url}");
+        let _ = webbrowser::open(&url);
+        let redirect = read_entry(
+            "  Paste the complete redirect URL (hidden, Esc cancels): ",
+            true,
         );
-        println!("  |  [1/6] Microsoft Login                                      |");
-        println!("  |  A browser will open. Sign in with your Microsoft account.  |");
-        println!("  |  After login, copy the FULL URL from the address bar.       |");
-        println!("  |  If browser does not open, go to:                           |");
-        println!("  |    {}", auth_url);
-        println!(
-            "  {}\n",
-            log::clr(
-                "\x1b[96m",
-                "+-------------------------------------------------------------+"
-            )
-        );
-
-        webbrowser::open(&auth_url).ok();
-
-        print!("{}", log::clr("\x1b[96m", "  Paste redirect URL here: "));
-        io::stdout().flush().ok();
-        let mut redirect_url = String::new();
-        if io::stdin().read_line(&mut redirect_url).is_err() {
-            return Err(AppError::Generic("Cancelled.".into()));
-        }
-        let redirect_url = redirect_url.trim().to_string();
-        if redirect_url.is_empty() {
-            return Err(AppError::Generic("No URL provided.".into()));
-        }
-
-        let auth_code = parse_redirect(&redirect_url, &state)?;
-
-        crate::log::step(2, 6, "Exchanging auth code for Microsoft token...");
-        let token_body = form_urlencoded::Serializer::new(String::new())
-            .append_pair("client_id", &client_id())
-            .append_pair("code", &auth_code)
-            .append_pair("grant_type", "authorization_code")
-            .append_pair("redirect_uri", MS_REDIRECT)
-            .append_pair("scope", MS_SCOPE)
-            .finish();
-
-        let (status, body) = http::http_post_form(MS_TOKEN_URL, token_body.as_bytes())
-            .map_err(|e| AppError::Generic(format!("Token exchange failed: {}", e)))?;
-        if status != 200 {
-            let hint = String::from_utf8_lossy(&body)
-                .chars()
-                .take(500)
-                .collect::<String>();
-            return Err(AppError::Generic(format!(
-                "Token exchange failed ({}) -- {}",
-                status, hint
-            )));
-        }
-
-        let ms_data: serde_json::Value = serde_json::from_slice(&body)?;
-        self.access_token = required_string(&ms_data, "access_token")?.into();
-        self.refresh_token = ms_data["refresh_token"].as_str().unwrap_or("").into();
-        self.expires_at = Self::now() + ms_data["expires_in"].as_f64().unwrap_or(3600.0);
-
-        match Self::do_full_auth_chain(&self.access_token) {
-            Ok((mc, name, id, exp)) => {
-                self.mc_token = mc;
-                self.username = name;
-                self.uuid = id;
-                self.expires_at = exp;
-            }
-            Err(e) => return Err(AppError::Generic(e)),
-        }
-
-        crate::success!("Logged in as: {} ({})", self.username, self.uuid);
-        Ok(true)
+        let redirect = zeroize::Zeroizing::new(redirect?);
+        let code = zeroize::Zeroizing::new(parse_redirect(redirect.trim(), &state)?);
+        let service = Service::default();
+        let token = service.exchange(&id, &code, &verifier)?;
+        *self = service.finish(token, None)?;
+        Ok(())
     }
-
-    /// Device-code login (no browser available).
-    pub fn device_code_login(&mut self) -> AppResult<bool> {
-        println!(
-            "\n  {}\n",
-            log::clr(
-                "\x1b[96m",
-                "+-------------------------------------------------------------+"
-            )
-        );
-        println!("  |  [1/2] Microsoft Device Code Login                          |");
-        println!(
-            "  {}\n",
-            log::clr(
-                "\x1b[96m",
-                "+-------------------------------------------------------------+"
-            )
-        );
-
-        let dev_body = form_urlencoded::Serializer::new(String::new())
-            .append_pair("client_id", &client_id())
-            .append_pair("scope", "XboxLive.signin offline_access")
-            .finish();
-
-        let (status, body) = http::http_post_form(MS_DEVICE_AUTH, dev_body.as_bytes())
-            .map_err(|e| AppError::Generic(format!("Device code request failed: {}", e)))?;
-        if status != 200 {
-            let hint = String::from_utf8_lossy(&body)
-                .chars()
-                .take(500)
-                .collect::<String>();
-            return Err(AppError::Generic(format!(
-                "Device code request failed ({}) -- {}",
-                status, hint
-            )));
-        }
-
-        let dev_data: serde_json::Value = serde_json::from_slice(&body)?;
-        let user_code = required_string(&dev_data, "user_code")?;
-        let device_code_val = required_string(&dev_data, "device_code")?;
-        let interval = dev_data["interval"].as_u64().unwrap_or(5).clamp(1, 60);
-        let expires_in = dev_data["expires_in"].as_u64().unwrap_or(900);
-
-        println!("  +------------------------------------------------------+");
-        println!("  |   Open:  https://microsoft.com/link                  |");
-        println!("  |   Enter this code:  {: <33}|", user_code);
-        println!(
-            "  |   Code expires in {:>2} minutes.                    |",
-            expires_in / 60
-        );
-        println!("  +------------------------------------------------------+");
-        println!("\n  Waiting for you to complete login...");
-
-        self.access_token.clear();
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_secs(expires_in.min(3600));
-        let mut poll_interval = interval;
-
-        while std::time::Instant::now() < deadline {
-            std::thread::sleep(
-                std::time::Duration::from_secs(poll_interval)
-                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
-            );
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            let poll_body = form_urlencoded::Serializer::new(String::new())
-                .append_pair("client_id", &client_id())
-                .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
-                .append_pair("device_code", device_code_val)
-                .finish();
-
-            match http::http_post_form(MS_DEVICE_TOKEN, poll_body.as_bytes()) {
-                Ok((200, body_bytes)) => {
-                    let ms_data: serde_json::Value = serde_json::from_slice(&body_bytes)?;
-                    self.access_token = required_string(&ms_data, "access_token")?.into();
-                    self.refresh_token = ms_data["refresh_token"].as_str().unwrap_or("").into();
-                    self.expires_at =
-                        Self::now() + ms_data["expires_in"].as_f64().unwrap_or(3600.0);
-                    break;
-                }
-                Ok((_, body_bytes)) => {
-                    let err: serde_json::Value =
-                        serde_json::from_slice(&body_bytes).unwrap_or_default();
-                    match err["error"].as_str() {
-                        Some("authorization_pending") => {
-                            print!(
-                                "\r  Waiting... ({:.0}s left)",
-                                deadline
-                                    .saturating_duration_since(std::time::Instant::now())
-                                    .as_secs_f64()
-                            );
-                            io::stdout().flush().ok();
-                        }
-                        Some("slow_down") => {
-                            poll_interval = (poll_interval + 5).min(60);
-                        }
-                        _ => {
-                            let desc = err["error_description"].as_str().unwrap_or("unknown error");
-                            return Err(AppError::Generic(format!(
-                                "Device login failed: {}",
-                                desc
-                            )));
-                        }
-                    }
-                }
-                Err(e) => {
-                    return Err(AppError::Generic(format!(
-                        "Device token request failed: {}",
-                        e
-                    )));
-                }
-            }
-        }
-
-        if self.access_token.is_empty() {
-            return Err(AppError::Generic(
-                "Timed out waiting for device code login.".into(),
-            ));
-        }
-
-        crate::success!("Authenticated with Microsoft!");
-        crate::log::step(2, 2, "Completing Minecraft authentication...");
-        match Self::do_full_auth_chain(&self.access_token) {
-            Ok((mc, name, id, exp)) => {
-                self.mc_token = mc;
-                self.username = name;
-                self.uuid = id;
-                self.expires_at = exp;
-            }
-            Err(e) => return Err(AppError::Generic(e)),
-        }
-
-        crate::success!("Logged in as: {} ({})", self.username, self.uuid);
-        Ok(true)
+    pub fn device_code_login(&mut self) -> AppResult<()> {
+        let id = Self::interactive()?;
+        let service = Service::default();
+        let token = device::authorize(&service, &id)?;
+        *self = service.finish(token, None)?;
+        Ok(())
     }
-
-    /// XBL -> XSTS -> Minecraft login chain.
-    pub fn do_full_auth_chain(
-        ms_access_token: &str,
-    ) -> Result<(String, String, String, f64), String> {
-        // XBL auth -- try both with and without "d=" prefix
-        let mut xbl_token = String::new();
-        let mut _uhs = String::new();
-
-        let tickets = [
-            ms_access_token.to_string(),
-            format!("d={}", ms_access_token),
-        ];
-        for ticket in &tickets {
-            let xbl_json = serde_json::json!({
-                "Properties": {
-                    "AuthMethod": "RPS",
-                    "SiteName": "user.auth.xboxlive.com",
-                    "RpsTicket": ticket,
-                },
-                "RelyingParty": "http://auth.xboxlive.com",
-                "TokenType": "JWT",
-            });
-
-            match http::http_post_json(XBL_AUTH_URL, &xbl_json) {
-                Ok((200, body)) => {
-                    let xbl: serde_json::Value = serde_json::from_slice(&body)
-                        .map_err(|e| format!("XBL parse error: {}", e))?;
-                    xbl_token = xbl["Token"].as_str().unwrap_or("").to_string();
-                    _uhs = xbl["DisplayClaims"]["xui"][0]["uhs"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string();
-                    break;
-                }
-                _ => continue,
-            }
-        }
-
-        if xbl_token.is_empty() {
-            return Err("Xbox Live auth failed".into());
-        }
-
-        // XSTS auth
-        let xsts_json = serde_json::json!({
-            "Properties": {
-                "SandboxId": "RETAIL",
-                "UserTokens": [xbl_token],
-            },
-            "RelyingParty": "rp://api.minecraftservices.com/",
-            "TokenType": "JWT",
-        });
-
-        let (xsts_status, xsts_body) = http::http_post_json(XSTS_AUTH_URL, &xsts_json)
-            .map_err(|e| format!("XSTS request failed: {}", e))?;
-
-        if xsts_status != 200 {
-            let err: serde_json::Value = serde_json::from_slice(&xsts_body).unwrap_or_default();
-            let xerr = err["XErr"].as_i64().unwrap_or(0);
-            let msg = match xerr {
-                2148916233 => "No Xbox Live profile. Create one at https://www.xbox.com/",
-                2148916235 => "Xbox Live is not available in your country/region.",
-                2148916236 => "Adult verification required (South Korea age-gating).",
-                2148916237 => "Adult verification required (South Korea age-gating).",
-                2148916238 => "Child account -- must be added to an Xbox Family by an adult.",
-                _ => "XSTS error",
-            };
-            return Err(format!("XSTS auth failed: {} (XErr {})", msg, xerr));
-        }
-
-        let xsts: serde_json::Value =
-            serde_json::from_slice(&xsts_body).map_err(|e| format!("XSTS parse error: {}", e))?;
-        let xsts_token = xsts["Token"].as_str().unwrap_or("");
-        let xsts_uhs = xsts["DisplayClaims"]["xui"][0]["uhs"]
-            .as_str()
-            .unwrap_or("");
-
-        // Minecraft login
-        let mc_json = serde_json::json!({
-            "identityToken": format!("XBL3.0 x={};{}", xsts_uhs, xsts_token),
-        });
-
-        let (mc_status, mc_body) = http::http_post_json(MC_LOGIN_URL, &mc_json)
-            .map_err(|e| format!("Minecraft login request failed: {}", e))?;
-
-        if mc_status != 200 {
-            return Err(format!("Minecraft login failed ({})", mc_status));
-        }
-
-        let mc_auth: serde_json::Value =
-            serde_json::from_slice(&mc_body).map_err(|e| format!("MC auth parse error: {}", e))?;
-        let mc_token = required_string(&mc_auth, "access_token")
-            .map_err(|e| e.to_string())?
-            .to_string();
-        let expires = Self::now() + mc_auth["expires_in"].as_f64().unwrap_or(86400.0);
-
-        // Minecraft profile
-        let (prof_status, prof_body) = http::http_get_hdrs(
-            MC_PROFILE_URL,
-            &[("Authorization", &format!("Bearer {}", mc_token))],
-        )
-        .map_err(|e| format!("Profile request failed: {}", e))?;
-
-        if prof_status != 200 {
-            return Err(format!("Minecraft profile fetch failed ({})", prof_status));
-        }
-
-        let profile: serde_json::Value = serde_json::from_slice(&prof_body)
-            .map_err(|e| format!("Profile parse error: {}", e))?;
-        let username = required_string(&profile, "name")
-            .map_err(|e| e.to_string())?
-            .to_string();
-        let uuid = required_string(&profile, "id")
-            .map_err(|e| e.to_string())?
-            .to_string();
-        if uuid.len() != 32 || !uuid.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Invalid Minecraft profile UUID".into());
-        }
-
-        Ok((mc_token, username, uuid, expires))
-    }
-
-    /// Attempt to refresh an expired Microsoft token.
-    pub fn try_refresh(&mut self, refresh_token: &str) -> bool {
-        let body = form_urlencoded::Serializer::new(String::new())
-            .append_pair("client_id", &client_id())
-            .append_pair("refresh_token", refresh_token)
-            .append_pair("grant_type", "refresh_token")
-            .append_pair("scope", MS_SCOPE)
-            .finish();
-
-        let response = http::http_post_form(MS_TOKEN_URL, body.as_bytes());
-        let response = if matches!(&response, Ok((400..=499, _))) {
-            let modern = form_urlencoded::Serializer::new(String::new())
-                .append_pair("client_id", &client_id())
-                .append_pair("refresh_token", refresh_token)
-                .append_pair("grant_type", "refresh_token")
-                .append_pair("scope", "XboxLive.signin offline_access")
-                .finish();
-            http::http_post_form(MS_DEVICE_TOKEN, modern.as_bytes())
-        } else {
-            response
-        };
-        match response {
-            Ok((200, data_bytes)) => {
-                let Ok(data) = serde_json::from_slice::<serde_json::Value>(&data_bytes) else {
-                    return false;
-                };
-                self.access_token = data["access_token"].as_str().unwrap_or("").to_string();
-                self.refresh_token = data["refresh_token"]
-                    .as_str()
-                    .unwrap_or(refresh_token)
-                    .to_string();
-                self.expires_at = Self::now() + data["expires_in"].as_f64().unwrap_or(3600.0);
-
-                match Self::do_full_auth_chain(&self.access_token) {
-                    Ok((mc, name, id, exp)) => {
-                        self.mc_token = mc;
-                        self.username = name;
-                        self.uuid = id;
-                        self.expires_at = exp;
-                        true
-                    }
-                    Err(_) => false,
-                }
-            }
-            Ok((status, _)) => {
-                crate::warn_msg!("Microsoft token refresh failed ({})", status);
-                false
-            }
-            Err(e) => {
-                crate::warn_msg!("Microsoft token refresh failed: {}", e);
-                false
-            }
-        }
+    pub fn try_refresh(&mut self, previous: &str) -> AppResult<()> {
+        *self = Service::default().refresh(&client_id()?, previous)?;
+        Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

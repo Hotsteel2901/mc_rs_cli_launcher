@@ -189,6 +189,7 @@ pub struct ModRow {
 
 #[derive(Clone, Debug)]
 pub struct AccountRow {
+    pub provider: Option<String>,
     pub key: String,
     pub kind: String,
     pub username: String,
@@ -298,6 +299,7 @@ pub enum ConfirmAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickAction {
+    CurseForge,
     Download,
     Loader,
     SearchMods,
@@ -315,6 +317,8 @@ pub enum LoginMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuspendTask {
+    CurseForge,
+    External(bool),
     Launch,
     Login(LoginMode),
 }
@@ -514,6 +518,28 @@ pub fn palette_commands(lang: Lang) -> Vec<CommandItem> {
             ),
             shortcut: "i",
             keywords: "loader fabric quilt forge neoforge modloader",
+        },
+        CommandItem {
+            id: "search-curseforge",
+            category: tr("DISCOVER", "发现"),
+            title: tr("Search CurseForge", "搜索 CurseForge"),
+            hint: tr(
+                "Search, review and install an exact file",
+                "搜索、查看详情并安装确切文件",
+            ),
+            shortcut: "C",
+            keywords: "curseforge cf modpack resourcepack shaders",
+        },
+        CommandItem {
+            id: "external-auth",
+            category: tr("ACCOUNT", "账号"),
+            title: tr("Bind external account", "绑定外置账号"),
+            hint: tr(
+                "Yggdrasil for this instance only",
+                "仅用于当前实例的 Yggdrasil 认证",
+            ),
+            shortcut: "5 y",
+            keywords: "ely.by yggdrasil authlib-injector external login",
         },
         CommandItem {
             id: "search-mods",
@@ -1327,6 +1353,7 @@ pub struct TransferInfo {
 }
 
 pub struct JobView {
+    pub retry_version: Option<String>,
     pub id: u64,
     pub title: String,
     pub phase_index: usize,
@@ -1396,6 +1423,7 @@ impl JobView {
             log_tail: VecDeque::new(),
             finished: None,
             finished_at: None,
+            retry_version: None,
             cancel_requested: false,
         }
     }
@@ -1547,6 +1575,14 @@ impl JobView {
         }
     }
 
+    pub fn retry_target(&self) -> Option<&str> {
+        if matches!(self.finished, Some(Err(_))) {
+            self.retry_version.as_deref()
+        } else {
+            None
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.finished.is_none()
     }
@@ -1566,6 +1602,8 @@ pub struct Bootstrap {
     pub version: Option<String>,
     pub source: Option<SourceMode>,
     pub no_splash: bool,
+    pub language: Option<String>,
+    pub reduced_motion: bool,
     pub ux_mode: Option<String>,
     pub theme: Option<String>,
     pub max_speed: Option<u64>,
@@ -1717,6 +1755,10 @@ impl App {
         if let Some(mode) = bootstrap.ux_mode {
             settings.ux_mode = mode;
         }
+        if let Some(language) = bootstrap.language {
+            settings.language = language;
+        }
+        settings.reduced_motion |= bootstrap.reduced_motion;
         if let Some(theme) = bootstrap.theme {
             settings.theme = theme;
         }
@@ -2223,6 +2265,7 @@ impl App {
                             continue;
                         }
                         self.accounts.push(AccountRow {
+                            provider: value["provider"].as_str().map(|v| theme::one_line(v, 256)),
                             key: key.clone(),
                             kind: value["type"]
                                 .as_str()
@@ -2437,7 +2480,7 @@ impl App {
         self.mod_state.select(Some(next));
     }
 
-    fn inline_filter_active(&self) -> bool {
+    pub(super) fn inline_filter_active(&self) -> bool {
         (self.screen == Screen::Versions && self.versions_filtering)
             || (self.screen == Screen::Mods && self.mods_filtering)
             || (self.screen == Screen::Logs && self.log_filtering)
@@ -2527,11 +2570,19 @@ impl App {
         self.accounts.get(self.account_sel)
     }
 
-    pub fn current_account(&self) -> Option<&AccountRow> {
+    fn account_for(&self, id: Option<&str>) -> Option<&AccountRow> {
         self.accounts
             .iter()
-            .find(|row| row.default)
-            .or_else(|| self.accounts.first())
+            .find(|r| r.kind == "yggdrasil" && r.key.strip_prefix("ygg:") == id && id.is_some())
+            .or_else(|| {
+                self.accounts
+                    .iter()
+                    .find(|r| r.default && r.kind != "yggdrasil")
+            })
+            .or_else(|| self.accounts.iter().find(|r| r.kind != "yggdrasil"))
+    }
+    pub fn current_account(&self) -> Option<&AccountRow> {
+        self.account_for(self.settings.active_version.as_deref())
     }
 
     // ── settings ──────────────────────────────────────────────────
@@ -2995,7 +3046,13 @@ impl App {
     pub fn job_status_label(&self) -> String {
         let lang = self.lang();
         match &self.job {
-            Some(job) if job.is_running() => theme::truncate_chars(
+            Some(job) if job.is_running() && job.cancel_requested => lang
+                .pick(
+                    "CANCELLING · waiting for workers",
+                    "正在取消 · 等待下载线程退出",
+                )
+                .into(),
+            Some(job) if job.is_running() => theme::truncate_width(
                 &format!(
                     "{} · {} · {}",
                     lang.pick("WORKING", "工作中"),
@@ -3190,17 +3247,54 @@ impl App {
             self.cancel_job();
             return AppCommand::None;
         }
+        if key.code == KeyCode::F(5) {
+            if let Some(version) = self
+                .job
+                .as_ref()
+                .and_then(JobView::retry_target)
+                .map(str::to_owned)
+            {
+                self.begin_download(version);
+            } else {
+                self.toast(
+                    LogLevel::Info,
+                    self.lang().pick(
+                        "F5 retries failed version downloads only",
+                        "F5 仅用于重试失败的版本下载",
+                    ),
+                );
+            }
+            return AppCommand::None;
+        }
+        if key.code == KeyCode::Char('C')
+            && matches!(
+                self.screen,
+                Screen::Dashboard | Screen::Mods | Screen::Content
+            )
+        {
+            return self.open_curseforge();
+        }
         match key.code {
             KeyCode::Char('q') => {
                 self.request_quit();
                 AppCommand::None
             }
-            KeyCode::Char('?') => {
+            KeyCode::Char('?') | KeyCode::F(1) => {
                 self.modal = Some(Modal::Help { scroll: 0 });
                 AppCommand::None
             }
             KeyCode::Char('j') => {
-                self.show_job_panel = !self.show_job_panel;
+                if self.job.is_some() {
+                    self.show_job_panel = !self.show_job_panel;
+                } else {
+                    self.toast(
+                        LogLevel::Info,
+                        self.lang().pick(
+                            "No task · n on Home to download",
+                            "暂无任务 · 在概览按 n 下载",
+                        ),
+                    );
+                }
                 AppCommand::None
             }
             KeyCode::Char('l') => {
@@ -3354,6 +3448,7 @@ impl App {
             MouseAction::DashboardPrimary => return self.play_active(),
             MouseAction::DashboardActivity => self.screen = Screen::Logs,
             MouseAction::QuickAction(quick) => match quick {
+                QuickAction::CurseForge => return self.open_curseforge(),
                 QuickAction::Download => self.open_remote_picker(),
                 QuickAction::Loader => self.open_loader_picker(),
                 QuickAction::SearchMods => self.open_search(),
@@ -3735,9 +3830,33 @@ impl App {
         }
     }
 
+    fn open_curseforge(&mut self) -> AppCommand {
+        if self.job.as_ref().is_some_and(JobView::is_running) {
+            self.toast(
+                LogLevel::Warn,
+                self.lang()
+                    .pick("Wait for the current task to finish", "请等待当前任务完成"),
+            );
+            return AppCommand::None;
+        }
+        AppCommand::Suspend(SuspendTask::CurseForge)
+    }
     fn handle_dashboard_key(&mut self, key: KeyEvent) -> AppCommand {
         match key.code {
             KeyCode::Enter | KeyCode::Char('p') => self.play_active(),
+            KeyCode::Char('u') => {
+                // The dashboard update badge opens the known results. Checking
+                // for fresh metadata is still a separate action on the Mods page.
+                self.screen = Screen::Mods;
+                if self.mod_updates.is_empty() {
+                    self.toast(
+                        LogLevel::Info,
+                        self.lang()
+                            .pick("Press u to check for updates", "按 u 检查模组更新"),
+                    );
+                }
+                AppCommand::None
+            }
             KeyCode::Char('n') => {
                 self.open_remote_picker();
                 AppCommand::None
@@ -3898,8 +4017,8 @@ impl App {
                             )
                             .into(),
                             lang.pick(
-                                "Keep saves with the CLI: remove-version --keep-saves",
-                                "如需保留存档：remove-version --keep-saves",
+                                "Keep saves with the CLI: remove-version -v <id> --keep-saves --yes",
+                                "如需保留存档：remove-version -v <id> --keep-saves --yes",
                             )
                             .into(),
                         ],
@@ -4864,6 +4983,21 @@ impl App {
 
     fn handle_accounts_key(&mut self, key: KeyEvent) -> AppCommand {
         match key.code {
+            KeyCode::Char(c @ ('y' | 'Y')) => {
+                if self.job.as_ref().is_some_and(JobView::is_running)
+                    || self.settings.active_version.is_none()
+                {
+                    self.toast(
+                        LogLevel::Warn,
+                        self.lang().pick(
+                            "Choose an instance and finish the current task first",
+                            "请先选择实例并等待当前任务完成",
+                        ),
+                    );
+                    return AppCommand::None;
+                }
+                AppCommand::Suspend(SuspendTask::External(c == 'Y'))
+            }
             KeyCode::Up => {
                 if !self.accounts.is_empty() {
                     self.account_sel = self.account_sel.saturating_sub(1);
@@ -5140,6 +5274,11 @@ impl App {
             "play" => return self.play_active(),
             "download-version" => self.open_remote_picker(),
             "install-loader" => self.open_loader_picker(),
+            "search-curseforge" => return self.open_curseforge(),
+            "external-auth" => {
+                self.screen = Screen::Accounts;
+                return self.handle_accounts_key(KeyEvent::from(KeyCode::Char('y')));
+            }
             "search-mods" => self.open_discover(DiscoverKind::Mods),
             "search-packs" => self.open_discover(DiscoverKind::ResourcePacks),
             "search-shaders" => self.open_discover(DiscoverKind::Shaders),
@@ -5486,7 +5625,11 @@ impl App {
         let mut close = false;
         match &mut modal {
             Modal::Help { scroll } => match key.code {
-                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => close = true,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::F(1) | KeyCode::Char('q') => {
+                    close = true
+                }
+                KeyCode::Home => *scroll = 0,
+                KeyCode::End => *scroll = usize::MAX,
                 KeyCode::Up => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down => *scroll = scroll.saturating_add(1),
                 KeyCode::PageUp => *scroll = scroll.saturating_sub(8),
@@ -6746,6 +6889,9 @@ impl App {
             return;
         };
         if job.is_running() {
+            if job.cancel_requested {
+                return;
+            }
             job.cancel_requested = true;
             progress::request_cancel();
             self.add_log(
@@ -6972,8 +7118,28 @@ impl App {
     }
 
     fn play_active(&mut self) -> AppCommand {
+        if self.job.as_ref().is_some_and(JobView::is_running) {
+            self.show_job_panel = true;
+            self.toast(
+                LogLevel::Info,
+                self.lang().pick(
+                    "Busy · wait for the task to finish",
+                    "任务进行中 · 完成后再启动",
+                ),
+            );
+            return AppCommand::None;
+        }
         if self.versions.is_empty() {
             self.open_remote_picker();
+            return AppCommand::None;
+        }
+        if self.current_version().is_none() {
+            self.screen = Screen::Versions;
+            self.toast(
+                LogLevel::Info,
+                self.lang()
+                    .pick("Select an instance with v", "选中实例后按 v 设为当前"),
+            );
             return AppCommand::None;
         }
         if self.current_account().is_none() {
@@ -7004,7 +7170,7 @@ impl App {
             );
             return AppCommand::None;
         }
-        if self.current_account().is_none() {
+        if self.account_for(Some(&version)).is_none() {
             self.screen = Screen::Accounts;
             self.toast(
                 LogLevel::Warn,
@@ -7041,6 +7207,9 @@ impl App {
                 format!("Download Minecraft {version}")
             },
         ));
+        if let Some(job) = self.job.as_mut() {
+            job.retry_version = Some(version.clone());
+        }
         progress::reset_cancel();
         progress::set_job(id);
         jobs::start_download(
@@ -9924,7 +10093,32 @@ impl App {
     pub fn perform_suspended(&mut self, task: SuspendTask) -> Result<String, String> {
         match task {
             SuspendTask::Launch => self.perform_launch(),
+            SuspendTask::CurseForge => crate::curseforge::interactive(
+                &self.game_dir,
+                self.settings.active_version.as_deref(),
+            )
+            .map_err(|e| e.to_string()),
             SuspendTask::Login(mode) => self.perform_login(mode),
+            SuspendTask::External(remove) => {
+                let id = self
+                    .settings
+                    .active_version
+                    .as_deref()
+                    .ok_or("Select an active instance")?;
+                if remove {
+                    let answer = crate::yggdrasil::prompt(&format!(
+                        "Unbind {id}? y = local, revoke = server + local / 解绑 [y/revoke/N] "
+                    ))
+                    .map_err(|e| e.to_string())?;
+                    if !matches!(answer.as_str(), "y" | "revoke") {
+                        return Err("Cancelled".into());
+                    }
+                    crate::yggdrasil::logout(&self.game_dir, id, answer == "revoke")
+                        .map_err(|e| e.to_string())
+                } else {
+                    crate::yggdrasil::login(&self.game_dir, id, None).map_err(|e| e.to_string())
+                }
+            }
         }
     }
 
@@ -9991,13 +10185,18 @@ impl App {
             }
         })?;
         self.launcher.accounts = accounts;
-        let account = self.launcher.accounts.get_default().ok_or_else(|| {
-            lang.pick(
-                "No account with usable credentials. Log in again.",
-                "没有可用账号，请重新登录。",
-            )
-            .to_string()
-        })?;
+        let account = self
+            .launcher
+            .accounts
+            .for_instance(&version, false)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                lang.pick(
+                    "No account with usable credentials. Log in again.",
+                    "没有可用账号，请重新登录。",
+                )
+                .to_string()
+            })?;
         let _ = std::io::stdout().flush();
         let options = crate::launcher::LaunchOptions {
             version: Some(version.clone()),
@@ -10161,9 +10360,25 @@ impl App {
             }
         }
         self.refresh_local();
+        if matches!(task, SuspendTask::External(_)) {
+            if let Some(i) = self
+                .current_account()
+                .and_then(|account| self.accounts.iter().position(|r| r.key == account.key))
+            {
+                self.account_sel = i;
+                self.account_state.select(Some(i));
+            }
+        }
     }
 
     pub fn account_expiry_label(&self, account: &AccountRow) -> String {
+        if account.kind == "yggdrasil" {
+            return format!(
+                "{}: {}",
+                self.lang().pick("Bound", "绑定"),
+                account.key.trim_start_matches("ygg:")
+            );
+        }
         let Some(expires) = account.expires_at else {
             return String::new();
         };
@@ -10581,12 +10796,16 @@ mod tests {
                 version: None,
                 source: Some(SourceMode::BmclApi),
                 no_splash: true,
+                language: Some("zh".into()),
+                reduced_motion: true,
                 ux_mode: Some("expert".into()),
                 theme: Some("nord".into()),
                 max_speed: Some(5 * 1024 * 1024),
                 chunked: Some(false),
             },
         );
+        assert_eq!(app.lang(), Lang::Chinese);
+        assert!(app.settings.reduced_motion);
         assert_eq!(app.settings.ram_mb, 6144);
         assert_eq!(app.settings.threads, 8);
         assert_eq!(app.settings.java, "/opt/java/bin/java");

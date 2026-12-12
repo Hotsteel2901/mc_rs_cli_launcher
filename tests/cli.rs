@@ -203,7 +203,7 @@ fn instance_lifecycle_commands_work_offline() {
 
     let removed = run(
         &game,
-        &["remove-version", "-v", "copy-pack", "--keep-saves"],
+        &["remove-version", "--yes", "-v", "copy-pack", "--keep-saves"],
     );
     assert!(removed.status.success());
     assert!(String::from_utf8_lossy(&removed.stdout).contains("kept"));
@@ -212,11 +212,11 @@ fn instance_lifecycle_commands_work_offline() {
         .is_file());
     assert!(!game.join("versions/copy-pack/copy-pack.json").exists());
 
-    assert!(run(&game, &["remove-version", "-v", "my-pack"])
+    assert!(run(&game, &["remove-version", "--yes", "-v", "my-pack"])
         .status
         .success());
     assert!(!game.join("versions/my-pack").exists());
-    assert!(!run(&game, &["remove-version", "-v", "missing"])
+    assert!(!run(&game, &["remove-version", "--yes", "-v", "missing"])
         .status
         .success());
     assert!(!run(&game, &["rename-version", "-v", "copy-pack"])
@@ -744,7 +744,7 @@ fn removing_a_base_version_keeps_shared_loader_profiles() {
     )
     .unwrap();
 
-    let removed = run(&game, &["remove-version", "-v", "1.21.4"]);
+    let removed = run(&game, &["remove-version", "--yes", "-v", "1.21.4"]);
     assert!(
         removed.status.success(),
         "stderr={}",
@@ -1815,4 +1815,51 @@ fn resource_detail_smart_recommend_and_exact_version_install_via_mock_modrinth()
     stop.store(true, Ordering::Relaxed);
     let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     server.join().unwrap();
+}
+
+#[test]
+fn login_preflight_is_local_redacted_and_scriptable() {
+    for id in [
+        "bad-secret-identifier",
+        "780b5c81-2d65-40a0-8f95-65d1671a980a",
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_hot-rs-launcher"))
+            .args(["login", "--check", "--device-code", "--json"])
+            .env("MC_LAUNCHER_CLIENT_ID", id)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), id.len() == 36);
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["network"], false);
+        assert_eq!(report["registration_verified"], false);
+        assert!(!report.to_string().contains(id));
+    }
+}
+
+#[test]
+fn instance_removal_aliases_require_explicit_confirmation_and_dry_run_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    make_instance(dir.path(), "keep");
+    for alias in ["remove-version", "delete-version"] {
+        assert!(!run(dir.path(), &[alias, "keep"]).status.success());
+        let preview = run(dir.path(), &[alias, "keep", "--yes", "--dry-run", "--json"]);
+        assert!(preview.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&preview.stdout).unwrap()["dry_run"],
+            true
+        );
+        assert!(dir.path().join("versions/keep/keep.jar").exists());
+        assert!(
+            !run(dir.path(), &[alias, "keep", "--yes", "-v", "different"])
+                .status
+                .success()
+        );
+    }
+    let done = run(dir.path(), &["delete-version", "keep", "--yes", "--json"]);
+    assert!(done.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&done.stdout).unwrap()["dry_run"],
+        false
+    );
+    assert!(!dir.path().join("versions/keep").exists());
 }

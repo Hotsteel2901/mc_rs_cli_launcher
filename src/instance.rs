@@ -280,6 +280,109 @@ pub struct InstanceManager {
     pub game_dir: PathBuf,
 }
 
+fn check_removal_root(root: &Path) -> AppResult<()> {
+    if root.parent().is_none() || !root.is_absolute() {
+        return Err("Unsafe game directory: filesystem root".into());
+    }
+    let mut protected = vec![
+        dirs::home_dir(),
+        dirs::desktop_dir(),
+        dirs::document_dir(),
+        dirs::download_dir(),
+        dirs::config_dir(),
+        dirs::data_dir(),
+        dirs::data_local_dir(),
+        dirs::picture_dir(),
+        dirs::video_dir(),
+        dirs::audio_dir(),
+        dirs::public_dir(),
+        Some(std::env::temp_dir()),
+    ];
+    #[cfg(unix)]
+    protected.extend(
+        [
+            "/home",
+            "/bin",
+            "/etc",
+            "/var",
+            "/usr",
+            "/usr/local",
+            "/opt",
+            "/lib",
+            "/tmp",
+            "/boot",
+            "/root",
+            "/System",
+            "/Library",
+            "/Users",
+            "/Applications",
+        ]
+        .map(|p| Some(PathBuf::from(p))),
+    );
+    #[cfg(windows)]
+    protected.extend(
+        [
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+            "PUBLIC",
+            "USERPROFILE",
+        ]
+        .map(|k| std::env::var_os(k).map(PathBuf::from)),
+    );
+    if protected
+        .into_iter()
+        .flatten()
+        .any(|path| path == root || path.canonicalize().is_ok_and(|dir| dir == root))
+    {
+        return Err("Unsafe game directory: choose a dedicated folder, not a home, desktop, documents or system directory".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_no_redirects(root: &Path, target: &Path) -> AppResult<()> {
+    let mut current = root.to_owned();
+    for part in target
+        .strip_prefix(root)
+        .map_err(|_| "Path is outside the game directory")?
+        .components()
+    {
+        if !matches!(part, std::path::Component::Normal(_)) {
+            return Err("Unexpected path component".into());
+        }
+        current.push(part);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        #[cfg(windows)]
+        let redirected = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let redirected = meta.file_type().is_symlink();
+        if redirected {
+            return Err("Refusing operation through a symlink or reparse point".into());
+        }
+    }
+    Ok(())
+}
+
+fn require_unbound(dir: &Path, id: &str) -> AppResult<()> {
+    if crate::account::AccountManager::public_metadata(dir)?["accounts"]
+        .get(format!("ygg:{id}"))
+        .is_some()
+    {
+        return Err(
+            "An external account is bound here. Use logout-yggdrasil -v <id> first.".into(),
+        );
+    }
+    Ok(())
+}
+
 impl InstanceManager {
     pub fn new(game_dir: &Path) -> Self {
         Self {
@@ -445,19 +548,42 @@ impl InstanceManager {
         false
     }
 
-    pub fn remove(&self, id: &str, keep_saves: bool, keep_mods: bool) -> AppResult<RemoveReport> {
-        let dir = self.instance_dir(id)?;
-        let absolute = util::absolute_path(&dir)?;
-        if !absolute.is_dir() {
-            return Err(AppError::Generic(format!(
-                "Instance '{id}' is not installed"
-            )));
+    pub fn removal_target(&self, id: &str) -> AppResult<PathBuf> {
+        util::validate_component(id)?;
+        let root = fs::canonicalize(&self.game_dir)?;
+        check_removal_root(&root)?;
+        require_unbound(&root, id)?;
+        let dir = root.join("versions").join(id);
+        check_no_redirects(&root, &dir)?;
+        if !dir.is_dir() {
+            return Err(format!("Instance '{id}' is not installed").into());
         }
-        let versions = util::absolute_path(&self.versions_dir())?;
-        if absolute.parent() != Some(versions.as_path()) {
-            return Err("Refusing to delete an instance outside the versions directory".into());
+        let descriptions = [
+            dir.join(format!("{id}.json")),
+            dir.join(MARKER_FILE),
+            dir.join(".hot-rs-retained"),
+        ];
+        for path in &descriptions {
+            check_no_redirects(&root, path)?
         }
+        if !descriptions.iter().any(|p| p.is_file()) {
+            return Err(
+                "Refusing to delete an unrecognized directory without instance metadata".into(),
+            );
+        }
+        check_no_redirects(&root, &root.join("natives").join(id))?;
+        for loader in LOADERS {
+            let profile = root
+                .join("libraries")
+                .join(loader)
+                .join(format!("{loader}-profile-{id}.json"));
+            check_no_redirects(&root, &profile)?;
+        }
+        Ok(dir)
+    }
 
+    pub fn remove(&self, id: &str, keep_saves: bool, keep_mods: bool) -> AppResult<RemoveReport> {
+        let absolute = self.removal_target(id)?;
         let mut report = RemoveReport {
             freed_bytes: dir_size(&absolute),
             ..Default::default()
@@ -466,7 +592,8 @@ impl InstanceManager {
             fs::remove_dir_all(&absolute)?;
             report.removed.push(format!("versions/{id}"));
         } else {
-            for entry in fs::read_dir(&absolute)?.flatten() {
+            for entry in fs::read_dir(&absolute)? {
+                let entry = entry?;
                 let name = entry.file_name().to_string_lossy().to_string();
                 let path = entry.path();
                 let keep = (keep_saves && name == "saves") || (keep_mods && name == "mods");
@@ -482,6 +609,10 @@ impl InstanceManager {
                 }
                 report.removed.push(name);
             }
+            util::atomic_write(
+                &absolute.join(".hot-rs-retained"),
+                b"Retained local saves or mods",
+            )?;
         }
 
         for loader in LOADERS {
@@ -515,6 +646,8 @@ impl InstanceManager {
         if from == to {
             return Ok(());
         }
+        require_unbound(&self.game_dir, from)?;
+        require_unbound(&self.game_dir, to)?;
         let src = self.instance_dir(from)?;
         let dst = self.instance_dir(to)?;
         if !src.join(format!("{from}.json")).is_file() {
@@ -1477,5 +1610,37 @@ mod tests {
             utc_stamp(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
             "20231114-221320"
         );
+    }
+
+    #[test]
+    fn unrecognized_directories_and_roots_fail_preflight() {
+        let dir = tempfile::tempdir().unwrap();
+        let unrelated = dir.path().join("versions/work");
+        fs::create_dir_all(&unrelated).unwrap();
+        fs::write(unrelated.join("notes.txt"), b"keep").unwrap();
+        assert!(InstanceManager::new(dir.path())
+            .remove("work", false, false)
+            .is_err());
+        assert_eq!(fs::read(unrelated.join("notes.txt")).unwrap(), b"keep");
+        assert!(check_removal_root(dir.path().ancestors().last().unwrap()).is_err());
+        if let Some(home) = dirs::home_dir() {
+            assert!(check_removal_root(&home).is_err())
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn symlink_preflight_runs_before_instance_deletion() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let unrelated = tempfile::tempdir().unwrap();
+        let descriptor = dir.path().join("versions/ok/ok.json");
+        fs::create_dir_all(descriptor.parent().unwrap()).unwrap();
+        fs::write(&descriptor, b"{}").unwrap();
+        symlink(unrelated.path(), dir.path().join("natives")).unwrap();
+        let manager = InstanceManager::new(dir.path());
+        assert!(manager.remove("ok", false, false).is_err());
+        assert!(descriptor.exists());
+        symlink(unrelated.path(), dir.path().join("versions/link")).unwrap();
+        assert!(manager.remove("link", true, true).is_err());
     }
 }

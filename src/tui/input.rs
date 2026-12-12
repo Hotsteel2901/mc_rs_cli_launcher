@@ -1,9 +1,10 @@
 //! A small single-line text input with UTF-8-safe cursor movement.
 
+use unicode_segmentation::UnicodeSegmentation;
 #[derive(Clone, Debug)]
 pub struct TextInput {
     value: String,
-    /// Cursor position in chars, not bytes.
+    /// Cursor position in extended grapheme clusters, not UTF-8 bytes or cells.
     cursor: usize,
     max_chars: usize,
 }
@@ -41,7 +42,7 @@ impl TextInput {
 
     pub fn set(&mut self, value: impl Into<String>) {
         self.value = sanitize(&value.into());
-        self.cursor = self.value.chars().count();
+        self.cursor = self.value.graphemes(true).count();
         self.clamp_len();
     }
 
@@ -51,21 +52,34 @@ impl TextInput {
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        if ch.is_control() {
-            return;
+        if !ch.is_control() {
+            self.insert_str(ch.encode_utf8(&mut [0; 4]));
         }
-        if self.value.chars().count() >= self.max_chars {
-            return;
-        }
-        let byte = self.byte_index();
-        self.value.insert(byte, ch);
-        self.cursor += 1;
     }
 
     pub fn insert_str(&mut self, text: &str) {
-        for ch in sanitize(text).chars() {
-            self.insert_char(ch);
+        // Keep the scalar limit for pasted input, but never split a cluster.
+        let mut remaining = self.max_chars.saturating_sub(self.value.chars().count());
+        let clean = sanitize(text);
+        let mut bytes = 0;
+        for cluster in clean.graphemes(true) {
+            let len = cluster.chars().count();
+            if len > remaining {
+                break;
+            }
+            remaining -= len;
+            bytes += cluster.len();
         }
+        if bytes == 0 {
+            return;
+        }
+        let start = self.byte_index();
+        self.value.insert_str(start, &clean[..bytes]);
+        self.cursor = self
+            .value
+            .grapheme_indices(true)
+            .take_while(|(i, _)| *i < start + bytes)
+            .count();
     }
 
     pub fn backspace(&mut self) {
@@ -79,7 +93,7 @@ impl TextInput {
     }
 
     pub fn delete(&mut self) {
-        if self.cursor >= self.value.chars().count() {
+        if self.cursor >= self.value.graphemes(true).count() {
             return;
         }
         let start = self.byte_index();
@@ -92,7 +106,7 @@ impl TextInput {
     }
 
     pub fn right(&mut self) {
-        self.cursor = (self.cursor + 1).min(self.value.chars().count());
+        self.cursor = (self.cursor + 1).min(self.value.graphemes(true).count());
     }
 
     pub fn home(&mut self) {
@@ -100,7 +114,7 @@ impl TextInput {
     }
 
     pub fn end(&mut self) {
-        self.cursor = self.value.chars().count();
+        self.cursor = self.value.graphemes(true).count();
     }
 
     pub fn kill_to_start(&mut self) {
@@ -115,7 +129,7 @@ impl TextInput {
 
     fn byte_index_for(&self, char_index: usize) -> usize {
         self.value
-            .char_indices()
+            .grapheme_indices(true)
             .nth(char_index)
             .map(|(byte, _)| byte)
             .unwrap_or(self.value.len())
@@ -123,10 +137,18 @@ impl TextInput {
 
     fn clamp_len(&mut self) {
         if self.value.chars().count() > self.max_chars {
-            let truncated: String = self.value.chars().take(self.max_chars).collect();
-            self.value = truncated;
+            let mut used = 0;
+            let end = self
+                .value
+                .grapheme_indices(true)
+                .find_map(|(i, g)| {
+                    used += g.chars().count();
+                    (used > self.max_chars).then_some(i)
+                })
+                .unwrap_or(self.value.len());
+            self.value.truncate(end);
         }
-        self.cursor = self.cursor.min(self.value.chars().count());
+        self.cursor = self.cursor.min(self.value.graphemes(true).count());
     }
 }
 
@@ -169,6 +191,23 @@ mod tests {
         assert_eq!(input.value(), "中");
         input.kill_to_start();
         assert_eq!(input.value(), "中");
+    }
+
+    #[test]
+    fn edits_graphemes_and_never_splits_a_paste() {
+        let mut input = TextInput::new("矿e\u{301}👩‍💻X");
+        assert_eq!(input.cursor(), 4);
+        input.left();
+        input.backspace();
+        assert_eq!(input.value(), "矿e\u{301}X");
+        input.left();
+        input.delete();
+        assert_eq!(input.value(), "矿X");
+        input.insert_str("👩‍💻");
+        input.left();
+        input.delete();
+        assert_eq!(input.value(), "矿X");
+        assert_eq!(TextInput::new("Ae\u{301}").with_max_chars(2).value(), "A");
     }
 
     #[test]

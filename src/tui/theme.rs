@@ -109,7 +109,7 @@ const EMERALD_PALETTE: Palette = Palette {
     border_hi: Color::Rgb(84, 106, 144),
     text: Color::Rgb(232, 238, 247),
     text_dim: Color::Rgb(142, 156, 180),
-    text_faint: Color::Rgb(86, 100, 126),
+    text_faint: Color::Rgb(126, 142, 168),
     green: Color::Rgb(74, 222, 128),
     lime: Color::Rgb(163, 240, 128),
     cyan: Color::Rgb(56, 189, 248),
@@ -130,7 +130,7 @@ const CATPPUCCIN_PALETTE: Palette = Palette {
     border_hi: Color::Rgb(108, 112, 134),
     text: Color::Rgb(205, 214, 244), // Text
     text_dim: Color::Rgb(166, 173, 200),
-    text_faint: Color::Rgb(108, 112, 134),
+    text_faint: Color::Rgb(146, 150, 177),
     green: Color::Rgb(166, 227, 161),  // Green
     lime: Color::Rgb(148, 226, 213),   // Teal
     cyan: Color::Rgb(137, 220, 235),   // Sky
@@ -151,7 +151,7 @@ const TOKYO_PALETTE: Palette = Palette {
     border_hi: Color::Rgb(105, 118, 166),
     text: Color::Rgb(192, 202, 245),
     text_dim: Color::Rgb(144, 156, 202),
-    text_faint: Color::Rgb(86, 95, 137),
+    text_faint: Color::Rgb(139, 150, 191),
     green: Color::Rgb(158, 206, 106),
     lime: Color::Rgb(115, 218, 202),
     cyan: Color::Rgb(125, 207, 255),
@@ -172,7 +172,7 @@ const NORD_PALETTE: Palette = Palette {
     border_hi: Color::Rgb(118, 132, 158),
     text: Color::Rgb(236, 239, 244),
     text_dim: Color::Rgb(206, 214, 226),
-    text_faint: Color::Rgb(124, 136, 158),
+    text_faint: Color::Rgb(168, 181, 205),
     green: Color::Rgb(163, 190, 140),
     lime: Color::Rgb(143, 188, 187),
     cyan: Color::Rgb(136, 192, 208),
@@ -193,7 +193,7 @@ const CLASSIC_PALETTE: Palette = Palette {
     border_hi: Color::Rgb(82, 102, 136),
     text: Color::Rgb(229, 235, 245),
     text_dim: Color::Rgb(135, 149, 173),
-    text_faint: Color::Rgb(82, 96, 120),
+    text_faint: Color::Rgb(125, 140, 164),
     green: Color::Rgb(122, 214, 100),
     lime: Color::Rgb(190, 246, 128),
     cyan: Color::Rgb(92, 205, 235),
@@ -204,6 +204,101 @@ const CLASSIC_PALETTE: Palette = Palette {
     pink: Color::Rgb(240, 150, 195),
     orange: Color::Rgb(245, 156, 92),
 };
+
+/// Keep the layout and semantic focus markers identical on restricted terminals.
+/// Map the completed frame, including mixed shades used by overlays and badges.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TerminalColors {
+    Rgb,
+    Indexed,
+    Mono,
+}
+
+impl TerminalColors {
+    pub fn detect() -> Self {
+        let term = std::env::var("TERM").unwrap_or_default();
+        let color = std::env::var("COLORTERM").unwrap_or_default();
+        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        Self::resolve(
+            &term,
+            &color,
+            no_color,
+            std::env::var_os("WT_SESSION").is_some(),
+        )
+    }
+
+    fn resolve(term: &str, color: &str, no_color: bool, windows_terminal: bool) -> Self {
+        let term = term.to_ascii_lowercase();
+        if no_color || term.ends_with("-mono") {
+            Self::Mono
+        } else if matches!(color.to_ascii_lowercase().as_str(), "truecolor" | "24bit")
+            || term.contains("direct")
+            || windows_terminal
+        {
+            Self::Rgb
+        } else if term.contains("256color") {
+            Self::Indexed
+        } else {
+            // No reliable ANSI palette: use terminal defaults and text/weight/underline.
+            Self::Mono
+        }
+    }
+
+    fn indexed(c: Color) -> Color {
+        let Color::Rgb(r, g, b) = c else {
+            return c;
+        };
+        let cube = |v: u8| {
+            if v < 48 {
+                0
+            } else if v < 115 {
+                1
+            } else {
+                2 + (v - 115) / 40
+            }
+        };
+        let rgb = [r, g, b];
+        let steps = rgb.map(cube);
+        let mean = (r as i32 + g as i32 + b as i32) / 3;
+        let grey = ((mean - 3) / 10).clamp(0, 23);
+        let distance = |other: [i32; 3]| {
+            rgb.iter()
+                .zip(other)
+                .map(|(&v, t)| (v as i32 - t).pow(2))
+                .sum::<i32>()
+        };
+        if distance([grey * 10 + 8; 3])
+            < distance(steps.map(|s| if s == 0 { 0 } else { 55 + 40 * s as i32 }))
+        {
+            Color::Indexed(232 + grey as u8)
+        } else {
+            Color::Indexed(16 + steps[0] * 36 + steps[1] * 6 + steps[2])
+        }
+    }
+
+    pub fn apply(self, buf: &mut ratatui::buffer::Buffer) {
+        if self == Self::Rgb {
+            return;
+        }
+        for cell in &mut buf.content {
+            if self == Self::Mono {
+                cell.fg = Color::Reset;
+                cell.bg = Color::Reset;
+            } else {
+                cell.fg = Self::indexed(cell.fg);
+                cell.bg = Self::indexed(cell.bg);
+                if cell.fg == cell.bg && cell.bg != Color::Reset && !cell.symbol().trim().is_empty()
+                {
+                    cell.fg = if matches!(cell.bg, Color::Indexed(231 | 247..=255)) {
+                        Color::Indexed(16)
+                    } else {
+                        Color::Indexed(255)
+                    };
+                }
+            }
+        }
+    }
+}
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 
@@ -395,45 +490,19 @@ pub fn truncate_chars(value: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    let count = value.chars().count();
+    use unicode_segmentation::UnicodeSegmentation;
+    let count = value.graphemes(true).count();
     if count <= max {
         return value.to_string();
     }
-    let mut out: String = value.chars().take(max.saturating_sub(1)).collect();
+    let mut out: String = value.graphemes(true).take(max.saturating_sub(1)).collect();
     out.push('…');
     out
 }
 
-/// Terminal cell width for the characters used in the UI. This is a compact
-/// approximation of Unicode East Asian Width: CJK, Hangul, fullwidth forms and
-/// emoji take two cells; everything else takes one.
-pub fn char_width(ch: char) -> usize {
-    let code = ch as u32;
-    if code == 0 {
-        return 0;
-    }
-    if (0x0300..=0x036F).contains(&code) {
-        return 0;
-    }
-    if (0x1100..=0x115F).contains(&code)
-        || (0x2E80..=0xA4CF).contains(&code)
-        || (0xAC00..=0xD7A3).contains(&code)
-        || (0xF900..=0xFAFF).contains(&code)
-        || (0xFE10..=0xFE19).contains(&code)
-        || (0xFE30..=0xFE6F).contains(&code)
-        || (0xFF00..=0xFF60).contains(&code)
-        || (0xFFE0..=0xFFE6).contains(&code)
-        || (0x1F300..=0x1FAFF).contains(&code)
-        || (0x20000..=0x3FFFD).contains(&code)
-    {
-        2
-    } else {
-        1
-    }
-}
-
+/// Same terminal cell model used by Ratatui: combining marks, ZWJ emoji and CJK.
 pub fn display_width(value: &str) -> usize {
-    value.chars().map(char_width).sum()
+    unicode_width::UnicodeWidthStr::width(value)
 }
 
 /// Truncate a string to fit within `max_cells` terminal columns, respecting
@@ -451,12 +520,12 @@ pub fn truncate_width(value: &str, max_cells: usize) -> String {
     let limit = max_cells - 1;
     let mut out = String::new();
     let mut used = 0usize;
-    for ch in value.chars() {
-        let w = char_width(ch);
+    for ch in unicode_segmentation::UnicodeSegmentation::graphemes(value, true) {
+        let w = display_width(ch);
         if used + w > limit {
             break;
         }
-        out.push(ch);
+        out.push_str(ch);
         used += w;
     }
     out.push('…');
@@ -578,6 +647,37 @@ mod tests {
     }
 
     #[test]
+    fn small_text_has_contrast_on_both_panel_surfaces() {
+        fn luminance(c: Color) -> f64 {
+            let Color::Rgb(r, g, b) = c else {
+                panic!("RGB palette required")
+            };
+            let linear = |v: u8| {
+                let s = f64::from(v) / 255.;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        for p in [
+            EMERALD_PALETTE,
+            CATPPUCCIN_PALETTE,
+            TOKYO_PALETTE,
+            NORD_PALETTE,
+            CLASSIC_PALETTE,
+        ] {
+            for fg in [p.text, p.text_dim, p.text_faint] {
+                for bg in [p.surface, p.surface_alt] {
+                    let contrast = (luminance(fg) + 0.05) / (luminance(bg) + 0.05);
+                    assert!(contrast >= 4.5, "{fg:?} on {bg:?}: {contrast}");
+                }
+            }
+        }
+    }
+    #[test]
     fn width_aware_truncate_and_fit_handle_cjk_and_edges() {
         assert_eq!(truncate_width("hello", 0), "");
         assert_eq!(truncate_width("hello", 1), "…");
@@ -585,6 +685,8 @@ mod tests {
         assert_eq!(truncate_width("hello", 4), "hel…");
         // Each CJK char occupies 2 cells: "我的世界" is 8 cells.
         assert_eq!(display_width("我的世界"), 8);
+        assert_eq!(display_width("e\u{301}👩‍💻矿"), 5);
+        assert_eq!(truncate_width("👩‍💻矿工", 3), "👩‍💻…");
         let trimmed = truncate_width("我的世界服务器", 7);
         assert!(display_width(&trimmed) <= 7, "got {trimmed:?}");
         assert!(trimmed.ends_with('…'));
@@ -593,5 +695,48 @@ mod tests {
         assert_eq!(display_width(&fitted_cjk), 10);
         let fitted_long = fit_width("超长中文服务器名称测试", 9);
         assert_eq!(display_width(&fitted_long), 9);
+    }
+}
+
+#[cfg(test)]
+mod terminal_color_tests {
+    use super::*;
+    use ratatui::{buffer::Buffer, layout::Rect};
+    #[test]
+    fn terminal_default_and_indexed_fallbacks_preserve_focus_without_rgb() {
+        assert_eq!(
+            TerminalColors::resolve("xterm-256color", "truecolor", true, false),
+            TerminalColors::Mono
+        );
+        assert_eq!(
+            TerminalColors::resolve("xterm-256color", "", false, false),
+            TerminalColors::Indexed
+        );
+        assert_eq!(
+            TerminalColors::resolve("screen", "24bit", false, false),
+            TerminalColors::Rgb
+        );
+        assert_eq!(
+            TerminalColors::resolve("vt100", "", false, false),
+            TerminalColors::Mono
+        );
+        let mut buf = Buffer::empty(Rect::new(0, 0, 3, 1));
+        buf.set_string(
+            0,
+            0,
+            "[1]",
+            Style::default()
+                .fg(Color::Rgb(255, 240, 203))
+                .bg(Color::Rgb(30, 32, 34))
+                .add_modifier(Modifier::UNDERLINED),
+        );
+        TerminalColors::Indexed.apply(&mut buf);
+        assert!(buf.content.iter().all(|c| matches!(c.fg, Color::Indexed(_))
+            && matches!(c.bg, Color::Indexed(_))
+            && c.fg != c.bg));
+        TerminalColors::Mono.apply(&mut buf);
+        assert!(buf.content.iter().all(|c| c.fg == Color::Reset
+            && c.bg == Color::Reset
+            && c.modifier.contains(Modifier::UNDERLINED)));
     }
 }

@@ -202,71 +202,62 @@ pub fn input_line(
     input: &TextInput,
     width: u16,
     focused: bool,
-    t: f64,
+    _t: f64,
     bg: Color,
     placeholder: &str,
 ) -> Line<'static> {
+    use unicode_segmentation::UnicodeSegmentation;
     let p = theme::palette();
-    let available = width.saturating_sub(1).max(1) as usize;
-    let chars: Vec<char> = input.value().chars().collect();
-    if chars.is_empty() {
-        let mut spans = Vec::new();
-        if focused {
-            let visible = (t * 2.0).fract() < 0.58;
-            spans.push(Span::styled(
-                if visible { "▌" } else { " " },
-                Style::default().fg(p.green).bg(bg),
-            ));
-        }
-        spans.push(Span::styled(
-            placeholder.to_string(),
-            Style::default().fg(p.text_faint).bg(bg),
-        ));
-        return Line::from(spans);
+    let cells = width as usize;
+    if cells == 0 {
+        return Line::default();
     }
-
-    let cursor = input.cursor().min(chars.len());
-    let start = cursor.saturating_sub(available / 2);
-    let end = (start + available).min(chars.len());
-    let mut spans = Vec::new();
-    if start > 0 {
-        spans.push(Span::styled("‹", Style::default().fg(p.text_faint).bg(bg)));
-    }
-    for (offset, ch) in chars[start..end].iter().enumerate() {
-        let position = start + offset;
-        if focused && position == cursor {
-            let visible = (t * 2.0).fract() < 0.58;
-            if visible {
-                spans.push(Span::styled(
-                    ch.to_string(),
-                    Style::default().fg(p.bg).bg(p.green),
-                ));
-            } else {
-                spans.push(Span::styled(
-                    ch.to_string(),
-                    Style::default().fg(p.text).bg(bg),
-                ));
+    let mut room = cells - usize::from(focused);
+    let graphemes: Vec<_> = input.value().graphemes(true).collect();
+    let cursor = input.cursor().min(graphemes.len());
+    let (mut l, mut r) = (cursor, cursor);
+    // Expand around the caret instead of clipping it off the right side on CJK input.
+    while room > 0 {
+        let old = (l, r);
+        if l > 0 {
+            let cost = theme::display_width(graphemes[l - 1]);
+            if cost <= room {
+                l -= 1;
+                room -= cost
             }
-        } else {
-            spans.push(Span::styled(
-                ch.to_string(),
-                Style::default().fg(p.text).bg(bg),
-            ));
+        }
+        if r < graphemes.len() {
+            let cost = theme::display_width(graphemes[r]);
+            if cost <= room {
+                r += 1;
+                room -= cost
+            }
+        }
+        if old == (l, r) {
+            break;
         }
     }
-    if focused && cursor == chars.len() {
-        let visible = (t * 2.0).fract() < 0.58;
-        spans.push(Span::styled(
-            if visible { "▌" } else { " " },
-            Style::default().fg(p.green).bg(bg),
+    let text = Style::default().fg(p.text).bg(bg);
+    let mut line = vec![Span::styled(graphemes[l..cursor].concat(), text)];
+    if focused {
+        line.push(Span::styled(
+            "▏",
+            Style::default()
+                .fg(p.green)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ))
+    }
+    if graphemes.is_empty() {
+        line.push(Span::styled(
+            theme::truncate_width(placeholder, room),
+            Style::default().fg(p.text_dim).bg(bg),
         ));
+    } else {
+        line.push(Span::styled(graphemes[cursor..r].concat(), text))
     }
-    if end < chars.len() {
-        spans.push(Span::styled("›", Style::default().fg(p.text_faint).bg(bg)));
-    }
-    Line::from(spans)
+    Line::from(line)
 }
-
 pub fn centered_rect(area: Rect, width_percent: u16, max_width: u16, height: u16) -> Rect {
     let width = (area.width as u32 * width_percent as u32 / 100)
         .max(20)
@@ -382,5 +373,24 @@ pub fn scroll_tag(selected: usize, total: usize) -> String {
         "0".to_string()
     } else {
         format!("{}/{total}", (selected + 1).min(total))
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    #[test]
+    fn caret_stays_visible_and_lines_never_exceed_the_viewport() {
+        for text in ["", "矿工🧑‍💻e\u{301}测试路径-AB", "ABCDEFGHIJK"] {
+            let mut input = TextInput::new(text);
+            for _ in 0..15 {
+                for width in 1..=22 {
+                    let line = input_line(&input, width, true, 0.41, Color::Reset, "中文占位符");
+                    assert!(line.width() <= width as usize);
+                    assert!(line.spans.iter().any(|s| s.content == "▏"));
+                }
+                input.left();
+            }
+        }
     }
 }

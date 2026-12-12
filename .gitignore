@@ -8,3 +8,5 @@ launcher_accounts.json
 launcher_tui.json
 launcher_secrets.enc
 launcher_secrets.key
+/dist/
+/tools/__pycache__/

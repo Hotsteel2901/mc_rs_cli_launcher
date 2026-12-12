@@ -425,7 +425,7 @@ fn tokenize_shell_paths(line: &str, out: &mut Vec<String>) {
                     quote = Some(ch);
                     has_token = true;
                 }
-                '\\' if !is_windows_drive_prefix(&current) => {
+                '\\' if !is_windows_drive_prefix(&current) || chars.peek() == Some(&' ') => {
                     if let Some(&next) = chars.peek() {
                         if matches!(
                             next,
@@ -1213,6 +1213,14 @@ mod tests {
             vec![PathBuf::from("/home/hhg/下载/BMC4-FORGE-1.20.1-v63-HF.zip")]
         );
 
+        let mixed = parse_dropped_paths(r"C:\Games\My\ Pack\a.jar D:\Mods\b.zip");
+        assert_eq!(
+            mixed,
+            vec![
+                PathBuf::from(r"C:\Games\My Pack\a.jar"),
+                PathBuf::from(r"D:\Mods\b.zip")
+            ]
+        );
         let escaped = parse_dropped_paths(r"/tmp/My\ Pack\ \(v1\).zip /tmp/sodium.jar");
         assert_eq!(
             escaped,

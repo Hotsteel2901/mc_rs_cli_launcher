@@ -9,7 +9,7 @@
 //! - HMCL (`modpack.json` + `minecraft/` or `overrides/`)
 //! - Standalone bundled client `.zip` (`(.minecraft/)?versions/<id>/<id>.json` or `mods/*.jar`)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,6 @@ use crate::util;
 
 const CURSEFORGE_API_BASE: &str = "https://api.curseforge.com";
 const MCIM_CF_API_BASE: &str = "https://mod.mcimirror.top/curseforge";
-const MCIM_CDN_HOST: &str = "https://mod.mcimirror.top";
 const CURSETOOLS_API_BASE: &str = "https://api.curse.tools/v1/cf";
 const CFWIDGET_API_BASE: &str = "https://api.cfwidget.com";
 
@@ -1023,76 +1022,7 @@ fn parse_modlist_html(html: &str) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-fn percent_encode_filename(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 8);
-    for byte in name.as_bytes() {
-        let keep = byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~');
-        if keep {
-            out.push(*byte as char);
-        } else {
-            out.push_str(&format!("%{:02X}", byte));
-        }
-    }
-    out
-}
-
-fn forgecdn_urls(
-    file_id: u64,
-    file_name: &str,
-    api_url: Option<&str>,
-    prefer_mcim: bool,
-) -> Vec<String> {
-    let encoded = percent_encode_filename(file_name);
-    let major = file_id / 1000;
-    let minor = file_id % 1000;
-    let mcim = format!("{MCIM_CDN_HOST}/files/{major}/{minor}/{encoded}");
-    let edge = format!("https://edge.forgecdn.net/files/{major}/{minor}/{encoded}");
-    let media = format!("https://mediafilez.forgecdn.net/files/{major}/{minor}/{encoded}");
-    let mut urls = Vec::new();
-    let mut push_unique = |candidate: String| {
-        if !candidate.is_empty() && !urls.contains(&candidate) {
-            urls.push(candidate);
-        }
-    };
-
-    if let Some(raw) = api_url.filter(|s| !s.trim().is_empty()) {
-        // When MC_LAUNCHER_CF_API_BASE is set (e.g. local mock server tests),
-        // keep the exact API-provided downloadUrl first!
-        if std::env::var("MC_LAUNCHER_CF_API_BASE").is_ok() {
-            push_unique(raw.to_string());
-            return urls;
-        }
-        if prefer_mcim {
-            if let Ok(parsed) = url::Url::parse(raw) {
-                if parsed
-                    .host_str()
-                    .is_some_and(|h| h.ends_with("forgecdn.net"))
-                {
-                    let rewritten = format!("{MCIM_CDN_HOST}{}", parsed.path());
-                    push_unique(rewritten);
-                }
-            }
-            push_unique(mcim);
-            push_unique(raw.to_string());
-            push_unique(media);
-            push_unique(edge);
-        } else {
-            push_unique(raw.to_string());
-            push_unique(media);
-            push_unique(edge);
-        }
-    } else if prefer_mcim {
-        push_unique(mcim);
-        push_unique(media);
-        push_unique(edge);
-    } else {
-        push_unique(media);
-        push_unique(edge);
-    }
-    urls
-}
-
-fn resolve_cf_api_key(explicit: Option<&str>) -> Option<String> {
+pub(crate) fn resolve_cf_api_key(explicit: Option<&str>) -> Option<String> {
     explicit
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1126,9 +1056,12 @@ fn parse_cf_file_json(item: &serde_json::Value) -> Option<CfResolvedFile> {
                 .and_then(|h| h["value"].as_str())
         })
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.len() == 40);
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
     let download_url = item["downloadUrl"]
         .as_str()
+        .filter(|_| {
+            item["isAvailable"] != false && item["gameId"].as_u64().is_none_or(|g| g == 432)
+        })
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
@@ -1153,7 +1086,7 @@ fn post_cf_batch(
 ) -> Result<Vec<serde_json::Value>, String> {
     let url = format!("{}{path}", base_url.trim_end_matches('/'));
     let mut headers = vec![("Accept", "application/json")];
-    if let Some(key) = api_key {
+    if let Some(key) = api_key.filter(|_| base_url == CURSEFORGE_API_BASE) {
         headers.push(("x-api-key", key));
     }
     let (status, body) =
@@ -1217,12 +1150,18 @@ fn fetch_cf_files_batched(
     }
 }
 
+struct ProjectPolicy {
+    class_id: Option<u64>,
+    website: Option<String>,
+    distributable: bool,
+}
+
 fn fetch_cf_mods_batched(
     base_url: &str,
     mod_ids: &[u64],
     api_key: Option<&str>,
     initial_chunk: usize,
-) -> HashMap<u64, (Option<u64>, Option<String>)> {
+) -> HashMap<u64, ProjectPolicy> {
     let mut out = HashMap::new();
     let mut pending: Vec<Vec<u64>> = mod_ids
         .chunks(initial_chunk.max(1))
@@ -1246,7 +1185,16 @@ fn fetch_cf_mods_batched(
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(String::from);
-                        out.insert(id, (class_id, url));
+                        out.insert(
+                            id,
+                            ProjectPolicy {
+                                class_id,
+                                website: url
+                                    .filter(|raw| raw.starts_with("https://www.curseforge.com/")),
+                                distributable: item["allowModDistribution"] != false
+                                    && item["gameId"].as_u64().is_none_or(|g| g == 432),
+                            },
+                        );
                     }
                 }
             }
@@ -1341,7 +1289,7 @@ fn resolve_curseforge_files(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let api_key = resolve_cf_api_key(explicit_api_key);
-    let allow_mcim = http::source_mode() != SourceMode::Official;
+    let allow_mcim = api_key.is_none() && http::source_mode() != SourceMode::Official;
 
     let mut active_batch_base: Option<(String, Option<String>, usize)> = None;
     if let Some(base) = custom_base {
@@ -1388,7 +1336,8 @@ fn resolve_curseforge_files(
 
     // Per-file fallback via api.curse.tools -> api.cfwidget.com for any remaining IDs
     // (skip when custom test server is configured so offline tests never hit the internet).
-    if std::env::var("MC_LAUNCHER_CF_API_BASE").is_err()
+    if allow_mcim
+        && std::env::var("MC_LAUNCHER_CF_API_BASE").is_err()
         && resolved.len() < entries.len()
         && !progress::is_cancelled()
     {
@@ -1428,34 +1377,30 @@ fn resolve_curseforge_files(
         }
     }
 
-    // Fetch classId for resolved entries whose category wasn't already known from modlist.html.
-    let mut need_class: Vec<u64> = Vec::new();
-    let mut seen_mods = HashSet::new();
-    for entry in entries {
-        if entry.html_category.is_none() {
-            if let Some(file) = resolved.get(&entry.file_id) {
-                if file.class_id.is_none()
-                    && file.project_id > 0
-                    && seen_mods.insert(file.project_id)
-                {
-                    need_class.push(file.project_id);
-                }
-            }
+    // HTML is a display hint, never permission to bypass project policy.
+    let mut need_class: Vec<u64> = entries.iter().map(|e| e.project_id).collect();
+    need_class.sort_unstable();
+    need_class.dedup();
+    let policy = active_batch_base
+        .filter(|_| !progress::is_cancelled())
+        .map(|(base, key, chunk)| fetch_cf_mods_batched(&base, &need_class, key.as_deref(), chunk))
+        .unwrap_or_default();
+    for file in resolved.values_mut() {
+        if let Some(info) = policy.get(&file.project_id) {
+            file.class_id = info.class_id.or(file.class_id);
+            file.website_url = info.website.clone().or_else(|| file.website_url.take());
         }
-    }
-    if !need_class.is_empty() && !progress::is_cancelled() {
-        if let Some((base, key, chunk)) = active_batch_base {
-            let mod_info = fetch_cf_mods_batched(&base, &need_class, key.as_deref(), chunk);
-            for file in resolved.values_mut() {
-                if let Some((class_id, url)) = mod_info.get(&file.project_id) {
-                    if file.class_id.is_none() {
-                        file.class_id = *class_id;
-                    }
-                    if file.website_url.is_none() {
-                        file.website_url = url.clone();
-                    }
-                }
-            }
+        if !policy
+            .get(&file.project_id)
+            .is_some_and(|p| p.distributable)
+            || file.sha1.is_none()
+            || file.file_length.is_none()
+            || !file
+                .download_url
+                .as_deref()
+                .is_some_and(crate::curseforge::trusted_download)
+        {
+            file.download_url = None;
         }
     }
 
@@ -1570,7 +1515,6 @@ fn download_curseforge_entries(
         return Err("Cancelled".into());
     }
 
-    let prefer_mcim = http::source_mode() != SourceMode::Official;
     let mut batch_items = Vec::new();
     let mut item_meta: HashMap<PathBuf, (CfManifestEntry, Option<String>, String)> = HashMap::new();
     let mut missing_files = Vec::new();
@@ -1580,6 +1524,7 @@ fn download_curseforge_entries(
         let fallback_browser_url = entry
             .html_url
             .as_deref()
+            .filter(|u| u.starts_with("https://www.curseforge.com/"))
             .map(|u| format!("{}/files/{}", u.trim_end_matches('/'), entry.file_id))
             .unwrap_or_else(|| {
                 format!(
@@ -1588,7 +1533,10 @@ fn download_curseforge_entries(
                 )
             });
 
-        let Some(file) = resolved.get(&entry.file_id) else {
+        let Some(file) = resolved
+            .get(&entry.file_id)
+            .filter(|f| f.project_id == entry.project_id)
+        else {
             if entry.required {
                 missing_files.push(MissingModpackFile {
                     project_id: entry.project_id,
@@ -1645,24 +1593,21 @@ fn download_curseforge_entries(
             }
         }
 
-        let urls = forgecdn_urls(
-            file.file_id,
-            &file.file_name,
-            file.download_url.as_deref(),
-            prefer_mcim,
-        );
-        let Some(primary_url) = urls.first().cloned() else {
+        // Only use the URL supplied by the provider. Never construct a CDN URL.
+        let Some(primary_url) = file.download_url.clone() else {
             missing_files.push(MissingModpackFile {
                 project_id: entry.project_id,
                 file_id: entry.file_id,
                 file_name: Some(safe_name),
                 target_dir: subdir.into(),
                 url: fallback_browser_url,
-                reason: "No download URL available".into(),
+                reason:
+                    "Manual download required: distribution disabled or URL/integrity unavailable"
+                        .into(),
             });
             continue;
         };
-        let fallback_urls = urls.into_iter().skip(1).collect();
+        let fallback_urls = Vec::new();
         let browser_url = file
             .website_url
             .as_deref()
@@ -1722,8 +1667,8 @@ fn download_curseforge_entries(
             ""
         };
         return Err(AppError::Generic(format!(
-            "Failed to resolve/download all {} CurseForge modpack file(s){hint}",
-            entries.len()
+            "Failed to resolve/download all {} CurseForge modpack file(s){hint}. Download manually if permitted, then retry with --manual-dir: {}",
+            entries.len(),missing_files.iter().take(4).map(|f|f.url.as_str()).collect::<Vec<_>>().join(", ")
         )));
     }
 
@@ -2164,75 +2109,97 @@ mod tests {
                     break;
                 };
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                let mut req_buf = [0u8; 4096];
-                let n = stream.read(&mut req_buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&req_buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
-                let (status, content_type, body): (&str, &str, Vec<u8>) =
-                    if first_line.starts_with("POST /v1/mods/files") {
-                        let json = serde_json::json!({
-                            "data": [
-                                {
-                                    "id": 1001,
-                                    "modId": 10,
-                                    "fileName": "cool-mod.jar",
-                                    "fileLength": mod_bytes.len(),
-                                    "hashes": [{"algo": 1, "value": mod_sha1_c}],
-                                    "downloadUrl": format!("{base_clone}/cdn/cool-mod.jar")
-                                },
-                                {
-                                    "id": 1002,
-                                    "modId": 20,
-                                    "fileName": "pretty-pack.zip",
-                                    "fileLength": pack_bytes.len(),
-                                    "hashes": [{"algo": 1, "value": pack_sha1_c}],
-                                    "downloadUrl": format!("{base_clone}/cdn/pretty-pack.zip")
-                                },
-                                {
-                                    "id": 1003,
-                                    "modId": 30,
-                                    "fileName": "manual-mod.jar",
-                                    "fileLength": manual_bytes.len(),
-                                    "hashes": [{"algo": 1, "value": manual_sha1_c}],
-                                    "downloadUrl": format!("{base_clone}/cdn/404.jar")
-                                },
-                                {
-                                    "id": 1004,
-                                    "modId": 40,
-                                    "fileName": "paxi-compat.zip",
-                                    "fileLength": pack_bytes.len(),
-                                    "hashes": [{"algo": 1, "value": pack_sha1_c}],
-                                    "downloadUrl": format!("{base_clone}/cdn/paxi-compat.zip")
-                                },
-                                {
-                                    "id": 1005,
-                                    "modId": 50,
-                                    "fileName": "blocked-mod.jar",
-                                    "fileLength": 123,
-                                    "hashes": [],
-                                    "downloadUrl": format!("{base_clone}/cdn/blocked.jar")
-                                }
-                            ]
-                        });
-                        ("200 OK", "application/json", json.to_string().into_bytes())
-                    } else if first_line.starts_with("GET /cdn/cool-mod.jar") {
-                        ("200 OK", "application/octet-stream", mod_bytes.to_vec())
-                    } else if first_line.starts_with("GET /cdn/pretty-pack.zip")
-                        || first_line.starts_with("GET /cdn/paxi-compat.zip")
-                    {
-                        ("200 OK", "application/octet-stream", pack_bytes.to_vec())
-                    } else {
-                        ("403 Forbidden", "text/plain", b"blocked".to_vec())
-                    };
+                use std::io::{BufRead, BufReader};
+                let mut reader = BufReader::new(&mut stream);
+                let mut first_line = String::new();
+                if reader.read_line(&mut first_line).unwrap_or_default() == 0 {
+                    break;
+                }
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    assert!(reader.read_line(&mut header).unwrap() > 0);
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    let lower = header.to_ascii_lowercase();
+                    assert!(
+                        !lower.starts_with("x-api-key:"),
+                        "key forwarded to custom endpoint"
+                    );
+                    if let Some(n) = lower.strip_prefix("content-length:") {
+                        length = n.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut payload = vec![0; length];
+                reader.read_exact(&mut payload).unwrap();
+                assert!(!first_line.starts_with("GET /cdn/blocked.jar"));
+                let (status, content_type, body): (&str, &str, Vec<u8>) = if first_line
+                    .starts_with("POST /v1/mods/files")
+                {
+                    let json = serde_json::json!({
+                        "data": [
+                            {
+                                "id": 1001,
+                                "modId": 10,
+                                "fileName": "cool-mod.jar",
+                                "fileLength": mod_bytes.len(),
+                                "hashes": [{"algo": 1, "value": mod_sha1_c}],
+                                "downloadUrl": format!("{base_clone}/cdn/cool-mod.jar")
+                            },
+                            {
+                                "id": 1002,
+                                "modId": 20,
+                                "fileName": "pretty-pack.zip",
+                                "fileLength": pack_bytes.len(),
+                                "hashes": [{"algo": 1, "value": pack_sha1_c}],
+                                "downloadUrl": format!("{base_clone}/cdn/pretty-pack.zip")
+                            },
+                            {
+                                "id": 1003,
+                                "modId": 30,
+                                "fileName": "manual-mod.jar",
+                                "fileLength": manual_bytes.len(),
+                                "hashes": [{"algo": 1, "value": manual_sha1_c}],
+                                "downloadUrl": format!("{base_clone}/cdn/404.jar")
+                            },
+                            {
+                                "id": 1004,
+                                "modId": 40,
+                                "fileName": "paxi-compat.zip",
+                                "fileLength": pack_bytes.len(),
+                                "hashes": [{"algo": 1, "value": pack_sha1_c}],
+                                "downloadUrl": format!("{base_clone}/cdn/paxi-compat.zip")
+                            },
+                            {
+                                "id": 1005,
+                                "modId": 50,
+                                "fileName": "blocked-mod.jar",
+                                "fileLength": 123,
+                                "hashes": [{"algo":1,"value":"0".repeat(40)}],
+                                "downloadUrl": format!("{base_clone}/cdn/blocked.jar")
+                            }
+                        ]
+                    });
+                    ("200 OK", "application/json", json.to_string().into_bytes())
+                } else if first_line.starts_with("POST /v1/mods ") {
+                    let data = serde_json::json!({"data":[{"id":10},{"id":20},{"id":30},{"id":40},{"id":50,"allowModDistribution":false}]});
+                    ("200 OK", "application/json", data.to_string().into_bytes())
+                } else if first_line.starts_with("GET /cdn/cool-mod.jar") {
+                    ("200 OK", "application/octet-stream", mod_bytes.to_vec())
+                } else if first_line.starts_with("GET /cdn/pretty-pack.zip")
+                    || first_line.starts_with("GET /cdn/paxi-compat.zip")
+                {
+                    ("200 OK", "application/octet-stream", pack_bytes.to_vec())
+                } else {
+                    ("403 Forbidden", "text/plain", b"blocked".to_vec())
+                };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.write_all(&body);
-                if first_line.starts_with("GET /cdn/blocked.jar") {
-                    // allow retry passes
-                }
             }
         });
 
@@ -2282,6 +2249,7 @@ mod tests {
         assert_eq!(summary.recommended_ram_mb, Some(6144));
 
         std::env::set_var("MC_LAUNCHER_CF_API_BASE", &base_url);
+        std::env::set_var("HOT_RS_FIXTURE_ORIGIN", &base_url);
         let result = import_modpack(
             &game_dir,
             &archive,
@@ -2293,7 +2261,9 @@ mod tests {
             },
         );
         std::env::remove_var("MC_LAUNCHER_CF_API_BASE");
-        drop(server);
+        std::env::remove_var("HOT_RS_FIXTURE_ORIGIN");
+        drop(std::net::TcpStream::connect(addr));
+        server.join().unwrap();
 
         let report = result.unwrap();
         assert_eq!(report.id, "bmc-custom");

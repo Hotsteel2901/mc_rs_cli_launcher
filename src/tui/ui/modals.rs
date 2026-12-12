@@ -17,7 +17,7 @@ use crate::tui::theme;
 use crate::tui::ui::register_mouse;
 use crate::tui::ui::widgets::{badge, centered_rect, dim_backdrop, input_line, panel};
 
-pub fn render(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+pub fn render(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     let Some(modal) = app.modal.as_ref() else {
         return;
     };
@@ -27,7 +27,12 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     register_mouse(area, MouseAction::CloseModal);
     let lang = app.lang();
     match modal {
-        Modal::Help { scroll } => help(frame, app, area, *scroll, t),
+        Modal::Help { scroll } => {
+            let visible_offset = help(frame, app, area, *scroll, t);
+            if let Some(Modal::Help { scroll }) = app.modal.as_mut() {
+                *scroll = visible_offset;
+            }
+        }
         Modal::Confirm {
             title,
             lines,
@@ -568,7 +573,7 @@ fn command_palette(
     );
 }
 
-fn help(frame: &mut Frame, app: &App, area: Rect, scroll: usize, t: f64) {
+fn help(frame: &mut Frame, app: &App, area: Rect, scroll: usize, t: f64) -> usize {
     let p = theme::palette();
     let rect = centered_rect(area, 90, 92, area.height.saturating_sub(4).min(32));
     frame.render_widget(Clear, rect);
@@ -583,7 +588,7 @@ fn help(frame: &mut Frame, app: &App, area: Rect, scroll: usize, t: f64) {
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     register_mouse(rect, MouseAction::Noop);
-    let lines = help_lines(app);
+    let lines = wrap_help(help_lines(app), inner.width as usize);
     let content_height = inner.height.saturating_sub(1) as usize;
     let max_scroll = lines.len().saturating_sub(content_height);
     let scroll = scroll.min(max_scroll);
@@ -623,6 +628,43 @@ fn help(frame: &mut Frame, app: &App, area: Rect, scroll: usize, t: f64) {
             footer,
         );
     }
+    scroll
+}
+
+/// Wrap styled help by terminal cells (not bytes or scalar values). Scroll
+/// offsets must count the resulting rows, including all CJK continuations.
+fn wrap_help(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut result = Vec::new();
+    for line in lines {
+        if width < 4 || line.width() <= width {
+            result.push(line);
+            continue;
+        }
+        let mut used = 0;
+        let mut out = Line::default();
+        for span in line.spans {
+            let mut part = String::new();
+            for grapheme in span.content.graphemes(true) {
+                let cells = theme::display_width(grapheme);
+                if used + cells > width {
+                    if !part.is_empty() {
+                        out.push_span(Span::styled(std::mem::take(&mut part), span.style));
+                    }
+                    result.push(out);
+                    out = Line::from("  ");
+                    used = 2;
+                }
+                part.push_str(grapheme);
+                used += cells;
+            }
+            if !part.is_empty() {
+                out.push_span(Span::styled(part, span.style));
+            }
+        }
+        result.push(out);
+    }
+    result
 }
 
 fn help_lines(app: &App) -> Vec<Line<'static>> {
@@ -693,7 +735,10 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
                 "直接拖放 .zip/.mrpack 整合包、.jar 模组、存档、资源包或光影包到终端窗口",
             )),
         ]),
-        Line::from(vec![key("?"), desc(tr("this help", "显示此帮助"))]),
+        Line::from(vec![key("? / F1"), desc(tr("help · Home/End jump", "帮助 · Home/End 跳转首尾"))]),
+        Line::from(vec![key("C"), desc(tr("CurseForge · Home / Mods / Content","CurseForge · 概览 / 模组 / 内容"))]),
+        Line::from(vec![key("5 → y / Y"), desc(tr("bind / unbind instance login","绑定 / 解绑实例外置账号"))]),
+        Line::from(vec![key("F5"), desc(tr("retry failed version download","重试失败的版本下载"))]),
         Line::from(vec![key("j"), desc(tr("show or hide the download/job panel", "显示/隐藏下载与任务面板"))]),
         Line::from(vec![key("c"), desc(tr("cancel a running task", "取消正在运行的任务"))]),
         Line::from(vec![
@@ -1269,16 +1314,16 @@ fn login(frame: &mut Frame, lang: Lang, selected: usize, area: Rect, t: f64) {
         (
             lang.pick("Browser", "浏览器"),
             lang.pick(
-                "Opens your default browser, then waits for the callback.",
-                "打开默认浏览器，然后等待回调。",
+                "Opens your default browser (PKCE). Paste the returned URL.",
+                "浏览器 + PKCE；粘贴完整回调网址（不回显）。",
             ),
             lang.pick("fastest · recommended", "最快 · 推荐"),
         ),
         (
             lang.pick("Device code", "设备码"),
             lang.pick(
-                "Shows a short code to enter at microsoft.com/link.",
-                "显示一个短代码，在 microsoft.com/link 输入。",
+                "Use the Microsoft verification URL shown with the code.",
+                "使用设备码旁显示的微软验证网址。",
             ),
             lang.pick(
                 "works on remote/headless-ish terminals",
@@ -1302,11 +1347,24 @@ fn login(frame: &mut Frame, lang: Lang, selected: usize, area: Rect, t: f64) {
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![Span::styled(
-                lang.pick(
-                    "The TUI leaves the alternate screen while signing in.",
-                    "登录期间 TUI 会暂时离开备用屏幕。",
-                ),
-                Style::default().fg(p.text_faint).bg(p.surface),
+                if crate::auth::configured() {
+                    lang.pick(
+                        "Personal account · public client · Esc cancels",
+                        "个人账号 · 公共客户端 · Esc 取消",
+                    )
+                } else {
+                    lang.pick(
+                        "Set MC_LAUNCHER_CLIENT_ID · see docs/MICROSOFT.md",
+                        "需设置 MC_LAUNCHER_CLIENT_ID · 见 docs/MICROSOFT.md",
+                    )
+                },
+                Style::default()
+                    .fg(if crate::auth::configured() {
+                        p.text_dim
+                    } else {
+                        p.gold
+                    })
+                    .bg(p.surface),
             )]),
             Line::from(vec![Span::styled(
                 lang.pick(

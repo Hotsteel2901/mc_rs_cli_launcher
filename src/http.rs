@@ -40,6 +40,26 @@ static PROXY_URL: OnceLock<Option<String>> = OnceLock::new();
 static MAX_SPEED_BPS: AtomicU64 = AtomicU64::new(0);
 /// Toggle for segmented parallel Range downloads on large files.
 static CHUNKED_ENABLED: AtomicBool = AtomicBool::new(true);
+static CHUNK_LANES: AtomicUsize = AtomicUsize::new(0);
+static NEXT_ALLOWED: OnceLock<Mutex<Instant>> = OnceLock::new();
+struct ChunkLanes(usize);
+impl ChunkLanes {
+    fn take(wanted: usize) -> Option<Self> {
+        let budget = rayon::current_num_threads().clamp(1, 64);
+        let prior = CHUNK_LANES
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                let count = budget.saturating_sub(used).min(wanted);
+                (count >= 2).then_some(used + count)
+            })
+            .ok()?;
+        Some(Self(wanted.min(budget - prior)))
+    }
+}
+impl Drop for ChunkLanes {
+    fn drop(&mut self) {
+        CHUNK_LANES.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
 
 /// Configure an HTTP(S) proxy for every subsequent request. Socks proxies need
 /// ureq's optional `socks` feature, so they are rejected with a clear message.
@@ -53,7 +73,7 @@ pub fn set_proxy(url: Option<&str>) -> Result<(), String> {
             );
         }
         if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-            return Err(format!("Invalid proxy URL: {value}"));
+            return Err("Invalid proxy URL".into());
         }
     }
     let _ = PROXY_URL.set(cleaned.map(String::from));
@@ -62,7 +82,11 @@ pub fn set_proxy(url: Option<&str>) -> Result<(), String> {
 
 /// Set the global download speed limit in bytes per second (`0` = unlimited).
 pub fn set_max_speed(bytes_per_sec: u64) {
-    MAX_SPEED_BPS.store(bytes_per_sec, Ordering::Relaxed);
+    if MAX_SPEED_BPS.swap(bytes_per_sec, Ordering::AcqRel) != bytes_per_sec {
+        if let Some(next) = NEXT_ALLOWED.get() {
+            *next.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now()
+        }
+    }
 }
 
 pub fn max_speed() -> u64 {
@@ -151,23 +175,87 @@ fn env_proxy() -> Option<String> {
     })
 }
 
-fn http_agent() -> &'static ureq::Agent {
-    HTTP_AGENT.get_or_init(|| {
+fn bypass_proxy(url: &str, exclusions: &str) -> bool {
+    let Ok(target) = url::Url::parse(url) else {
+        return false;
+    };
+    if matches!(target.host(),Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        || matches!(target.host(),Some(url::Host::Ipv6(ip)) if ip.is_loopback())
+    {
+        return true;
+    }
+    let Some(host) = target.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    exclusions.split(',').map(str::trim).any(|rule| {
+        if rule == "*" {
+            return true;
+        }
+        let name = match rule.rsplit_once(':') {
+            Some((name, port)) if !name.contains(':') => {
+                if port.parse::<u16>().ok() != target.port_or_known_default() {
+                    return false;
+                }
+                name
+            }
+            _ => rule,
+        };
+        let name = name
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        !name.is_empty() && (host == name || host.ends_with(&format!(".{name}")))
+    })
+}
+fn client_for(url: &str, private: bool) -> &'static ureq::Agent {
+    static LOCAL: OnceLock<ureq::Agent> = OnceLock::new();
+    static PRIVATE: OnceLock<ureq::Agent> = OnceLock::new();
+    static PRIVATE_LOCAL: OnceLock<ureq::Agent> = OnceLock::new();
+    static NO_PROXY: OnceLock<String> = OnceLock::new();
+    let local = bypass_proxy(
+        url,
+        NO_PROXY.get_or_init(|| {
+            std::env::var("NO_PROXY")
+                .or_else(|_| std::env::var("no_proxy"))
+                .unwrap_or_default()
+        }),
+    );
+    let slot = match (local, private) {
+        (true, true) => &PRIVATE_LOCAL,
+        (true, false) => &LOCAL,
+        (false, true) => &PRIVATE,
+        (false, false) => &HTTP_AGENT,
+    };
+    slot.get_or_init(|| {
         let mut builder = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
             .max_idle_connections(512)
             .max_idle_connections_per_host(128)
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(25))
             .timeout_write(Duration::from_secs(25));
-        let proxy = PROXY_URL.get().cloned().flatten().or_else(env_proxy);
-        if let Some(url) = proxy {
-            match ureq::Proxy::new(&url) {
-                Ok(proxy) => builder = builder.proxy(proxy),
-                Err(error) => crate::warn_msg!("Ignoring unusable proxy {url}: {error}"),
+        if private {
+            builder = builder.redirects(0)
+        }
+        if !local {
+            if let Some(proxy) = PROXY_URL.get().cloned().flatten().or_else(env_proxy) {
+                match ureq::Proxy::new(&proxy) {
+                    Ok(proxy) => builder = builder.proxy(proxy),
+                    Err(_) => crate::warn_msg!("Ignoring invalid proxy configuration"),
+                }
             }
         }
         builder.build()
     })
+}
+pub(crate) fn auth_agent(url: &str) -> &'static ureq::Agent {
+    client_for(url, true)
+}
+fn http_agent(url: &str) -> &'static ureq::Agent {
+    client_for(url, false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -410,7 +498,6 @@ fn throttle_bytes(bytes: u64) -> bool {
     if limit == 0 || bytes == 0 {
         return !progress::is_cancelled();
     }
-    static NEXT_ALLOWED: OnceLock<Mutex<Instant>> = OnceLock::new();
     let lock = NEXT_ALLOWED.get_or_init(|| Mutex::new(Instant::now()));
     let wake_at = {
         let mut next = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -419,12 +506,15 @@ fn throttle_bytes(bytes: u64) -> bool {
             *next = now;
         }
         let step = Duration::from_secs_f64(bytes as f64 / limit as f64);
-        let target = *next;
-        *next = target + step;
-        target
+        *next += step;
+        *next
     };
     while Instant::now() < wake_at {
+        if MAX_SPEED_BPS.load(Ordering::Acquire) != limit {
+            break;
+        }
         if progress::is_cancelled() {
+            *lock.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
             return false;
         }
         let remaining = wake_at.saturating_duration_since(Instant::now());
@@ -491,7 +581,7 @@ pub fn http_request_no_mirror(
     if max_retries == 0 {
         return Err("Request attempts must be greater than zero".into());
     }
-    let agent = http_agent();
+    let agent = client_for(url, extra_headers.is_some());
     let mut last = Err("Request failed".into());
     for attempt in 0..max_retries {
         let mut request = agent
@@ -551,20 +641,15 @@ pub fn http_request_no_mirror(
 pub fn http_get(url: &str) -> HttpResult {
     http_request("GET", url, None, None, None, 30, 3)
 }
-pub fn http_get_hdrs(url: &str, headers: &[(&str, &str)]) -> HttpResult {
-    http_request_no_mirror("GET", url, None, None, Some(headers), 30, 3)
-}
+
 pub fn http_post_json(url: &str, json: &serde_json::Value) -> HttpResult {
     http_request_no_mirror("POST", url, None, Some(json), None, 30, 3)
-}
-pub fn http_post_form(url: &str, data: &[u8]) -> HttpResult {
-    http_request_no_mirror("POST", url, Some(data), None, None, 30, 3)
 }
 
 /// Reachability probe for diagnostics. Returns the status even for 4xx/5xx;
 /// only transport failures are errors.
 pub fn probe_url(url: &str, timeout_secs: u64) -> Result<u16, String> {
-    match http_agent()
+    match http_agent(url)
         .get(url)
         .timeout(Duration::from_secs(timeout_secs))
         .set("User-Agent", USER_AGENT)
@@ -639,7 +724,7 @@ pub fn benchmark_sources() -> (Vec<MirrorBenchmark>, &'static str) {
 
 fn benchmark_one(id: &str, name: &str, url: &str) -> MirrorBenchmark {
     let started = Instant::now();
-    match http_agent()
+    match http_agent(url)
         .get(url)
         .timeout(Duration::from_secs(8))
         .set("User-Agent", USER_AGENT)
@@ -854,7 +939,7 @@ fn source_urls_with_health(url: &str, mode: SourceMode, prefer_mirror: bool) -> 
 /// connections when hammered with dozens of parallel TLS handshakes, so the
 /// mirror keeps a lower ceiling than Mojang's CDN.
 pub fn asset_worker_count(threads: usize, prefer_mirror: bool) -> usize {
-    let scaled = threads.clamp(1, 64).saturating_mul(2).clamp(16, 64);
+    let scaled = threads.clamp(1, 64).saturating_mul(2).clamp(2, 64);
     if prefer_mirror {
         scaled.min(24)
     } else {
@@ -873,7 +958,7 @@ fn probe_source(urls: &[String]) -> Option<Duration> {
         if progress::is_cancelled() {
             return None;
         }
-        let response = http_agent()
+        let response = http_agent(url)
             .get(url)
             .timeout(Duration::from_secs(4))
             .set("User-Agent", USER_AGENT)
@@ -945,7 +1030,7 @@ fn download_file_inner(
             return Err("Invalid SHA-1 in download metadata".into());
         }
     }
-    if cached_file_valid(dest, sha1_expected) {
+    if cache_matches(dest, sha1_expected, expected_size) {
         return Ok(());
     }
     let parent = dest
@@ -975,7 +1060,12 @@ fn download_file_inner(
             CHUNK_THRESHOLD_BYTES,
             byte_sink,
         ) {
-            if result.is_ok() || progress::is_cancelled() {
+            if result.is_ok()
+                || progress::is_cancelled()
+                || result.as_ref().is_err_and(|e| {
+                    e == "Rate limited: retry later" || (sources.len() == 1 && permanent(e))
+                })
+            {
                 return result;
             }
             // Fall through to single-stream download on segmented error.
@@ -987,8 +1077,14 @@ fn download_file_inner(
     // supports byte ranges, so mid-stream drops resume instead of restarting.
     let mut resume: Option<ResumeState> = None;
 
+    let mut disabled = HashSet::new();
     for attempt in 0..max_retries {
+        let mut delay = 0;
+        let before = resume.as_ref().map_or(0, |v| v.bytes);
         for source in &sources {
+            if disabled.contains(source) {
+                continue;
+            }
             if progress::is_cancelled() {
                 return Err("Download cancelled".into());
             }
@@ -998,7 +1094,9 @@ fn download_file_inner(
                 dest,
                 label,
                 sha1_expected,
+                expected_size,
                 show_progress,
+                &mut delay,
                 &mut resume,
                 byte_sink,
             ) {
@@ -1007,6 +1105,9 @@ fn download_file_inner(
                     return Ok(());
                 }
                 Err(error) => {
+                    if permanent(&error) {
+                        disabled.insert(source);
+                    }
                     let rate_limited = error.contains("HTTP 429") || error.contains("HTTP 503");
                     record_source_err(source, rate_limited);
                     last_error = error;
@@ -1016,18 +1117,78 @@ fn download_file_inner(
                 return Err("Download cancelled".into());
             }
         }
-        if attempt + 1 < max_retries && !cancellable_backoff(1 << attempt.min(4)) {
+        if disabled.len() == sources.len() {
+            break;
+        }
+        if delay > 60 {
+            return Err("Rate limited: retry later".into());
+        }
+        let advanced = resume.as_ref().is_some_and(|st| st.bytes > before);
+        if attempt + 1 < max_retries
+            && (!advanced || delay > 0)
+            && !cancellable_backoff(delay.max(1 << attempt.min(4)))
+        {
             return Err("Download cancelled".into());
         }
     }
     // Dropping `resume` here automatically deletes any partial temp file.
-    drop(resume);
+    if let Some(state) = resume {
+        undo_bytes(byte_sink, state.bytes);
+    }
     Err(format!(
         "Download failed for {}: {last_error}",
         dest.display()
     ))
 }
 
+fn permanent(error: &str) -> bool {
+    matches!(
+        error,
+        "HTTP 400" | "HTTP 401" | "HTTP 403" | "HTTP 404" | "HTTP 410" | "HTTP 451"
+    )
+}
+fn cache_matches(path: &Path, sha: Option<&str>, size: Option<u64>) -> bool {
+    size.is_none_or(|n| path.metadata().is_ok_and(|m| m.len() == n)) && cached_file_valid(path, sha)
+}
+fn undo_bytes(sink: ByteSink<'_>, n: u64) {
+    if let Some(s) = sink {
+        s.fetch_sub(n, Ordering::Relaxed);
+    }
+}
+fn valid_slice(response: &ureq::Response, start: u64, end: u64, total: u64) -> bool {
+    response.status() == 206
+        && end >= start
+        && end < total
+        && response.header("Content-Range").is_some_and(|v| {
+            v.trim()
+                .eq_ignore_ascii_case(&format!("bytes {start}-{end}/{total}"))
+        })
+        && response
+            .header("Content-Length")
+            .is_none_or(|v| v.parse::<u64>().ok() == Some(end - start + 1))
+        && response
+            .header("Content-Encoding")
+            .is_none_or(|v| v.eq_ignore_ascii_case("identity"))
+}
+fn retry_hint(response: &ureq::Response) -> u64 {
+    response
+        .header("Retry-After")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+fn transfer_request(url: &str, timeout: u64) -> ureq::Request {
+    let request = http_agent(url)
+        .get(url)
+        .set("User-Agent", USER_AGENT)
+        .set("Accept-Encoding", "identity");
+    // Whole-body timeouts include deliberate sleeps from --max-speed. The
+    // socket connect and inactivity timeouts stay in force in either mode.
+    if max_speed() == 0 {
+        request.timeout(Duration::from_secs(timeout))
+    } else {
+        request
+    }
+}
 fn should_probe_segmented(dest: &Path, expected_size: Option<u64>, show_progress: bool) -> bool {
     if let Some(size) = expected_size {
         return size >= CHUNK_THRESHOLD_BYTES;
@@ -1047,7 +1208,7 @@ fn should_probe_segmented(dest: &Path, expected_size: Option<u64>, show_progress
 fn cancellable_backoff(seconds: u64) -> bool {
     let jitter = retry_jitter_ms();
     let total_ms = seconds.saturating_mul(1000) + jitter;
-    let steps = (total_ms / 100).max(1);
+    let steps = total_ms.div_ceil(100).max(1);
     for _ in 0..steps {
         if progress::is_cancelled() {
             return false;
@@ -1059,8 +1220,8 @@ fn cancellable_backoff(seconds: u64) -> bool {
 
 // ─── Segmented Multi-Part Parallel Range Downloader ───────────────
 
-fn probe_range_support(url: &str, known_size: Option<u64>) -> Option<u64> {
-    let response = http_agent()
+fn probe_range_support(url: &str) -> Option<u64> {
+    let response = http_agent(url)
         .head(url)
         .timeout(Duration::from_secs(5))
         .set("User-Agent", USER_AGENT)
@@ -1077,8 +1238,7 @@ fn probe_range_support(url: &str, known_size: Option<u64>) -> Option<u64> {
     }
     let length = response
         .header("Content-Length")
-        .and_then(|v| v.parse::<u64>().ok())
-        .or(known_size)?;
+        .and_then(|v| v.parse::<u64>().ok())?;
     Some(length)
 }
 
@@ -1118,11 +1278,13 @@ fn try_download_segmented(
     byte_sink: ByteSink<'_>,
 ) -> Option<Result<(), String>> {
     let primary = sources.first()?;
-    let total_len = probe_range_support(primary, known_size)?;
-    if total_len < min_threshold {
+    let total_len = known_size.or_else(|| probe_range_support(primary))?;
+    if total_len < min_threshold || total_len > i64::MAX as u64 {
         return None;
     }
-    let chunk_count = ((total_len / (2 * MIN_CHUNK_BYTES)) as usize).clamp(2, MAX_CHUNKS);
+    let lanes =
+        ChunkLanes::take((total_len / (2 * MIN_CHUNK_BYTES)).clamp(2, MAX_CHUNKS as u64) as usize)?;
+    let chunk_count = lanes.0;
     let chunk_size = total_len.div_ceil(chunk_count as u64);
     let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(chunk_count);
     let mut start = 0u64;
@@ -1169,6 +1331,7 @@ fn try_download_segmented(
     progress::transfer(&transfer_id, label, 0, Some(total_len), false);
 
     let file_ref = temp.as_file();
+    let stop = AtomicBool::new(false);
     let chunk_errors: Vec<String> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranges.len());
         for (chunk_start, chunk_end) in ranges {
@@ -1176,6 +1339,7 @@ fn try_download_segmented(
             let bar = &bar;
             let downloaded = &downloaded;
             let last_report = &last_report;
+            let stop = &stop;
             handles.push(scope.spawn(move || -> Result<(), String> {
                 download_chunk(
                     sources,
@@ -1189,6 +1353,7 @@ fn try_download_segmented(
                     downloaded,
                     last_report,
                     byte_sink,
+                    stop,
                 )
             }));
         }
@@ -1207,7 +1372,12 @@ fn try_download_segmented(
         return Some(Err("Download cancelled".into()));
     }
     if !chunk_errors.is_empty() {
-        return Some(Err(chunk_errors.into_iter().next().unwrap()));
+        undo_bytes(byte_sink, downloaded.load(Ordering::Relaxed));
+        let failure = chunk_errors
+            .iter()
+            .find(|e| permanent(e) || *e == "Rate limited: retry later")
+            .unwrap_or(&chunk_errors[0]);
+        return Some(Err(failure.clone()));
     }
     if downloaded.load(Ordering::Relaxed) != total_len {
         return Some(Err("Segmented response length mismatch".into()));
@@ -1215,6 +1385,7 @@ fn try_download_segmented(
 
     // Validate full file before atomic publish.
     if let Err(err) = validate_and_publish(temp, dest, sha1_expected, None) {
+        undo_bytes(byte_sink, total_len);
         return Some(Err(err));
     }
     record_source_ok(primary, total_len, started.elapsed());
@@ -1235,41 +1406,57 @@ fn download_chunk(
     downloaded: &AtomicU64,
     last_report: &Mutex<Instant>,
     byte_sink: ByteSink<'_>,
+    stop: &AtomicBool,
 ) -> Result<(), String> {
     let expected = range_end - range_start + 1;
     let mut offset = 0u64;
     let mut last_error = String::new();
 
     for attempt in 0..3u32 {
+        let before = offset;
+        let mut delay = 0;
         for source in sources {
+            if stop.load(Ordering::Acquire) {
+                return Err("Range unavailable".into());
+            }
             if progress::is_cancelled() {
                 return Err("Download cancelled".into());
             }
             let req_start = range_start + offset;
             let header = format!("bytes={req_start}-{range_end}");
-            let response = match http_agent()
-                .get(source)
-                .timeout(Duration::from_secs(60))
-                .set("User-Agent", USER_AGENT)
-                .set("Accept-Encoding", "identity")
-                .set("Range", &header)
-                .call()
-            {
-                Ok(resp) => resp,
-                Err(error) => {
-                    last_error = error.to_string();
-                    record_source_err(source, last_error.contains("429"));
+            let response = match transfer_request(source, 60).set("Range", &header).call() {
+                Ok(reply) => reply,
+                Err(ureq::Error::Status(status, reply)) => {
+                    last_error = format!("HTTP {status}");
+                    record_source_err(source, matches!(status, 429 | 503));
+                    if permanent(&last_error) || status == 416 {
+                        stop.store(true, Ordering::Release);
+                        return Err(last_error);
+                    }
+                    delay = delay.max(retry_hint(&reply));
+                    if delay > 60 {
+                        stop.store(true, Ordering::Release);
+                        return Err("Rate limited: retry later".into());
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    last_error = "Range transport failed".into();
+                    record_source_err(source, false);
                     continue;
                 }
             };
-            if response.status() != 206 {
-                last_error = format!("Expected HTTP 206, got {}", response.status());
-                continue;
+            if !valid_slice(&response, req_start, range_end, total_len) {
+                stop.store(true, Ordering::Release);
+                return Err("Range unavailable or inconsistent".into());
             }
             let mut reader = response.into_reader();
             let mut buf = [0u8; 65536];
             let mut failed = false;
             loop {
+                if stop.load(Ordering::Acquire) {
+                    return Err("Range unavailable".into());
+                }
                 if progress::is_cancelled() {
                     return Err("Download cancelled".into());
                 }
@@ -1321,7 +1508,10 @@ fn download_chunk(
                 last_error = "Chunk response truncated".into();
             }
         }
-        if attempt + 1 < 3 && !cancellable_backoff(1 << attempt) {
+        if attempt + 1 < 3
+            && (before == offset || delay > 0)
+            && !cancellable_backoff(delay.max(1 << attempt))
+        {
             return Err("Download cancelled".into());
         }
     }
@@ -1338,12 +1528,15 @@ struct ResumeState {
     accepts_ranges: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_once(
     url: &str,
     dest: &Path,
     label: &str,
     sha1: Option<&str>,
+    expected_size: Option<u64>,
     show_progress: bool,
+    delay: &mut u64,
     resume: &mut Option<ResumeState>,
     byte_sink: ByteSink<'_>,
 ) -> Result<u64, String> {
@@ -1356,23 +1549,39 @@ fn download_once(
         0
     };
 
-    let mut req = http_agent()
-        .get(url)
-        .timeout(Duration::from_secs(120))
-        .set("User-Agent", USER_AGENT)
-        .set("Accept-Encoding", "identity");
+    let mut req = transfer_request(url, 120);
     if resume_from > 0 {
         req = req.set("Range", &format!("bytes={resume_from}-"));
     }
-    let response = req.call().map_err(|e| e.to_string())?;
-    let status = response.status();
-    let resumed = status == 206 && resume_from > 0 && {
-        response
-            .header("Content-Range")
-            .is_some_and(|hdr| hdr.starts_with(&format!("bytes {resume_from}-")))
+    let response = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(status, r)) => {
+            *delay = (*delay).max(retry_hint(&r));
+            return Err(format!("HTTP {status}"));
+        }
+        Err(_) => return Err("Network transport failed".into()),
     };
-    if status != 200 && !resumed {
-        return Err(format!("Unexpected HTTP {status}"));
+    let resumed = resume_from > 0
+        && resume
+            .as_ref()
+            .and_then(|st| st.total)
+            .is_some_and(|n| valid_slice(&response, resume_from, n.saturating_sub(1), n));
+    if response.status() != 200 && !resumed {
+        if let Some(previous) = resume.take() {
+            undo_bytes(byte_sink, previous.bytes)
+        }
+        return Err("Invalid partial HTTP response".into());
+    }
+    if !resumed
+        && expected_size
+            .zip(
+                response
+                    .header("Content-Length")
+                    .and_then(|v| v.parse::<u64>().ok()),
+            )
+            .is_some_and(|(a, b)| a != b)
+    {
+        return Err("Response size differs from manifest".into());
     }
 
     let accepts_ranges = response
@@ -1400,12 +1609,14 @@ fn download_once(
         st
     } else {
         // Fresh stream: discard any previous partial buffer.
-        *resume = None;
+        if let Some(previous) = resume.take() {
+            undo_bytes(byte_sink, previous.bytes)
+        }
         let temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
         ResumeState {
             temp,
             bytes: 0,
-            total: remaining_len,
+            total: expected_size.or(remaining_len),
             hasher: sha1.map(|_| Sha1::new()),
             accepts_ranges,
         }
@@ -1473,6 +1684,8 @@ fn download_once(
                 && state.total.is_some_and(|t| state.bytes < t)
             {
                 *resume = Some(state);
+            } else {
+                undo_bytes(byte_sink, state.bytes)
             }
             return Err(error.to_string());
         }
@@ -1483,7 +1696,10 @@ fn download_once(
     }
 
     let computed_sha1 = state.hasher.map(|h| format!("{:x}", h.finalize()));
-    validate_and_publish(state.temp, dest, sha1, computed_sha1.as_deref())?;
+    if let Err(error) = validate_and_publish(state.temp, dest, sha1, computed_sha1.as_deref()) {
+        undo_bytes(byte_sink, copied);
+        return Err(error);
+    }
     progress::transfer(&transfer_id, label, copied, Some(copied), true);
     Ok(copied.saturating_sub(start_bytes))
 }
@@ -1560,6 +1776,15 @@ fn copy_checked_hashed(
         let count = reader.read(&mut buf).map_err(|e| (e, bytes))?;
         if count == 0 {
             break;
+        }
+        if expected_total.is_some_and(|n| bytes.saturating_add(count as u64) > n) {
+            return Err((
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Exceeded advertised response length",
+                ),
+                bytes,
+            ));
         }
         if !throttle_bytes(count as u64) {
             return Err((
@@ -1768,7 +1993,7 @@ fn download_batch_inner(
     // Step 1: Parallel pre-filter using the verification cache and SHA-1 fallback.
     let mut missing: Vec<BatchItem> = items
         .into_par_iter()
-        .filter(|item| !cached_file_valid(&item.dest, item.sha1.as_deref()))
+        .filter(|item| !cache_matches(&item.dest, item.sha1.as_deref(), item.expected_size))
         .collect();
     let cached = total - missing.len();
     if missing.is_empty() {
@@ -1986,6 +2211,13 @@ fn download_batch_inner(
             options.prefer_mirror
         };
         for (item, first_err) in failed {
+            if permanent(first_err.rsplit(": ").next().unwrap_or(""))
+                || first_err == "Rate limited: retry later"
+            {
+                hard_errors.push(first_err.clone());
+                hard_failures.push((item, first_err));
+                continue;
+            }
             if progress::is_cancelled() {
                 bar.finish_and_clear();
                 return Err("Download cancelled".into());
@@ -2213,10 +2445,10 @@ mod tests {
         let url = format!("http://{}/big.bin", socket.local_addr().unwrap());
         let data = payload.clone();
         let handle = std::thread::spawn(move || {
-            // Expect HEAD + 2..=6 Range GET requests; serve up to 12 connections.
+            // A known 3 MiB payload uses exactly two ranges without HEAD.
             socket.set_nonblocking(false).unwrap();
             let mut served = 0usize;
-            while served < 12 {
+            while served < 2 {
                 let Ok((mut stream, _)) = socket.accept() else {
                     break;
                 };
@@ -2266,21 +2498,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("big.bin");
         let sources = vec![url.clone()];
-        let res = try_download_segmented(
-            &sources,
-            &dest,
-            "big.bin",
-            Some(&expected_sha1),
-            Some(payload.len() as u64),
-            false,
-            1024 * 1024, // lower threshold for test speed
-            None,
-        )
-        .expect("segmented path should engage");
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let res = pool
+            .install(|| {
+                try_download_segmented(
+                    &sources,
+                    &dest,
+                    "big.bin",
+                    Some(&expected_sha1),
+                    Some(payload.len() as u64),
+                    false,
+                    1024 * 1024, // lower threshold for test speed
+                    None,
+                )
+            })
+            .expect("segmented path should engage");
         assert!(res.is_ok(), "segmented download failed: {res:?}");
         assert_eq!(fs::read(&dest).unwrap(), *payload);
-        // Stop acceptor cleanly by dropping handle (or let thread detach on test exit).
-        let _ = handle;
+        handle.join().unwrap();
     }
 
     #[test]
@@ -2355,5 +2593,42 @@ mod tests {
             gate.on_success();
         }
         assert_eq!(gate.state.lock().unwrap().1, 3);
+    }
+
+    #[test]
+    fn no_proxy_respects_domains_ports_and_loopback() {
+        assert!(bypass_proxy("http://127.0.0.1:8080/", ""));
+        assert!(bypass_proxy("http://[::1]:8080/", ""));
+        assert!(bypass_proxy("https://a.example.org", "example.org:443"));
+        assert!(!bypass_proxy("https://notexample.org", "example.org"));
+        assert!(!bypass_proxy("https://example.org", "example.org:8080"));
+        assert_eq!(asset_worker_count(1, false), 2);
+    }
+    #[test]
+    fn fallback_mirror_does_not_publish_bad_primary() {
+        let (primary, h1) =
+            server(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad");
+        let (fallback, h2) =
+            server(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nyes");
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("fixture.bin");
+        let done = AtomicU64::new(0);
+        download_file_inner(
+            &primary,
+            &[fallback],
+            &dest,
+            "test",
+            Some(&format!("{:x}", Sha1::digest(b"yes"))),
+            Some(3),
+            1,
+            false,
+            false,
+            Some(&done),
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest).unwrap(), b"yes");
+        assert_eq!(done.load(Ordering::Relaxed), 3);
+        h1.join().unwrap();
+        h2.join().unwrap();
     }
 }

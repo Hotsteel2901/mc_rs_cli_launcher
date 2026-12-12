@@ -1,4 +1,4 @@
-//! Account metadata on disk; Microsoft credentials only in the OS keychain,
+//! Account metadata on disk; Online credentials only in the OS keychain,
 //! or in a local encrypted file when the keychain is unavailable and the user
 //! explicitly approves that fallback.
 use crate::error::{AppError, AppResult};
@@ -53,10 +53,13 @@ impl SecretStore for Keychain {
                     Ok(value) => {
                         // Move the credential to the renamed service exactly once.
                         if let Ok(entry) = keychain_entry(KEYRING_SERVICE, key) {
-                            let _ = entry.set_password(&value);
+                            if entry.set_password(&value).is_ok() {
+                                let _ =
+                                    keychain_entry(LEGACY_KEYRING_SERVICE, key).and_then(|entry| {
+                                        entry.delete_password().map_err(|e| e.to_string())
+                                    });
+                            }
                         }
-                        let _ = keychain_entry(LEGACY_KEYRING_SERVICE, key)
-                            .and_then(|entry| entry.delete_password().map_err(|e| e.to_string()));
                         Ok(Some(value))
                     }
                     Err(keyring::Error::NoEntry) => Ok(None),
@@ -147,7 +150,7 @@ impl FallbackStore {
             return mode;
         }
         // An already-approved local store wins, so credentials stay in one place.
-        let mode = if self.file.approved() {
+        let mode = if self.consent != Consent::Never && self.file.approved() {
             Mode::File
         } else {
             Mode::Os
@@ -160,7 +163,7 @@ impl FallbackStore {
         self.file.ensure_key()?;
         self.mode.set(Some(Mode::File));
         crate::warn_msg!(
-            "Storing Microsoft credentials in the encrypted local file store ({SECRETS_FILE})."
+            "Storing account credentials in the encrypted local file store ({SECRETS_FILE})."
         );
         Ok(())
     }
@@ -235,7 +238,7 @@ fn ask_consent(platform_error: &str) -> bool {
     eprintln!();
     eprintln!("  [WARN] OS keychain is unavailable: {platform_error}");
     eprintln!(
-        "         Microsoft tokens can instead be kept in an encrypted file in the game directory."
+        "         Online tokens can instead be kept in an encrypted file in the game directory."
     );
     eprintln!(
         "         It is protected by a random local key ({SECRETS_KEY_FILE}, mode 0600), which is"
@@ -276,10 +279,33 @@ impl EncryptedFileStore {
         self.load_key()
     }
 
+    fn check_private(path: &Path) -> Result<(), String> {
+        match fs::symlink_metadata(path) {
+            Ok(m) => {
+                if !m.is_file() || m.len() > 8 * 1024 * 1024 {
+                    return Err("Unsafe credential file".into());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if m.mode() & 0o077 != 0 || m.nlink() != 1 {
+                        return Err(
+                            "Credential files must be private (chmod 600), without links".into(),
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     fn load_key(&self) -> Result<[u8; KEY_LEN], String> {
         if let Some(key) = *self.key.borrow() {
             return Ok(key);
         }
+        Self::check_private(&self.key_path)?;
         let key = if self.key_path.exists() {
             let text = fs::read_to_string(&self.key_path)
                 .map_err(|e| format!("Cannot read {}: {e}", self.key_path.display()))?;
@@ -295,8 +321,20 @@ impl EncryptedFileStore {
             let mut bytes = [0u8; KEY_LEN];
             getrandom::getrandom(&mut bytes)
                 .map_err(|e| format!("Cannot generate a local encryption key: {e}"))?;
-            util::atomic_write(&self.key_path, hex::encode(bytes).as_bytes())
-                .map_err(|e| format!("Cannot write {}: {e}", self.key_path.display()))?;
+            if self.data_path.exists() {
+                return Err("Secret file exists but key is missing. Restore the key.".into());
+            }
+            let parent = self
+                .key_path
+                .parent()
+                .ok_or("Missing credential directory")?;
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+            temp.write_all(hex::encode(bytes).as_bytes())
+                .and_then(|_| temp.as_file().sync_all())
+                .map_err(|e| e.to_string())?;
+            temp.persist_noclobber(&self.key_path)
+                .map_err(|e| e.error.to_string())?;
             bytes
         };
         *self.key.borrow_mut() = Some(key);
@@ -304,6 +342,7 @@ impl EncryptedFileStore {
     }
 
     fn read_map(&self) -> Result<BTreeMap<String, String>, String> {
+        Self::check_private(&self.data_path)?;
         if !self.data_path.exists() {
             return Ok(BTreeMap::new());
         }
@@ -494,11 +533,19 @@ impl AccountManager {
         let mut data = Self::read_public_data(game_dir)?;
         // Defensive: a legacy file may still carry credential fields before
         // migration. Frontends only need names, UUIDs and expiry times.
+        if let Some(root) = data.as_object_mut() {
+            root.retain(|name, _| matches!(name.as_str(), "accounts" | "default"));
+        }
         if let Some(accounts) = data["accounts"].as_object_mut() {
+            accounts.retain(|_, row| row.is_object());
             for account in accounts.values_mut() {
                 if let Some(object) = account.as_object_mut() {
-                    object.remove("access_token");
-                    object.remove("refresh_token");
+                    object.retain(|key, _| {
+                        matches!(
+                            key.as_str(),
+                            "type" | "username" | "uuid" | "expires_at" | "instance" | "provider"
+                        )
+                    });
                 }
             }
         }
@@ -520,7 +567,12 @@ impl AccountManager {
         if !data["accounts"].get(key).is_some_and(|v| v.is_object()) {
             return Err(format!("No saved account named '{key}'").into());
         }
-        data["default"] = serde_json::Value::String(key.to_string());
+        if !matches!(key, "offline" | "msa") {
+            return Err(
+                "External accounts are scoped to one instance, never the global default.".into(),
+            );
+        }
+        data["default"] = key.into();
         Self::save_public_data(game_dir, &data)
     }
 
@@ -531,6 +583,11 @@ impl AccountManager {
     pub fn logout_metadata(game_dir: &Path) -> AppResult<()> {
         let dir = Self::resolve_dir(game_dir)?;
         let mut data = Self::read_public_data(&dir)?;
+        Self::clear_external(
+            &FallbackStore::new(&dir),
+            &Self::secret_key_for(&dir)?,
+            &data,
+        );
         if data["accounts"].get("msa").is_some() {
             let store = FallbackStore::new(&dir);
             let key = Self::secret_key_for(&dir)?;
@@ -627,12 +684,104 @@ impl AccountManager {
         }
         let credentials =
             serde_json::json!({"access_token":access_token,"refresh_token":refresh_token});
+        let mut next = self.data.clone();
+        next["accounts"]["msa"] = serde_json::json!({"type":"msa","username":username,"uuid":uid,"expires_at":expires_at});
+        next["default"] = "msa".into();
+        self.store(next, &self.secret_key.clone(), &credentials)
+    }
+
+    // Commit the credential and metadata together, restoring the previous
+    // keychain entry if the atomic JSON replacement cannot be published.
+    fn store(
+        &mut self,
+        next: serde_json::Value,
+        key: &str,
+        credentials: &serde_json::Value,
+    ) -> AppResult<()> {
+        let old = self
+            .secrets
+            .get(key)
+            .map_err(|e| format!("[credentials] Cannot open store: {e}"))?;
         self.secrets
-            .set(&self.secret_key, &credentials.to_string())
-            .map_err(|e| AppError::Generic(format!("Cannot save Microsoft credentials: {e}")))?;
-        self.data["accounts"]["msa"] = serde_json::json!({"type":"msa","username":username,"uuid":uid,"expires_at":expires_at});
-        self.data["default"] = "msa".into();
-        self.save()
+            .set(key, &credentials.to_string())
+            .map_err(|e| format!("[credentials] Cannot save credential: {e}"))?;
+        if let Err(error) = util::atomic_write(&self.path, &serde_json::to_vec_pretty(&next)?) {
+            let rollback = match old {
+                Some(value) => self.secrets.set(key, &value),
+                None => self.secrets.delete(key),
+            };
+            if rollback.is_err() {
+                return Err("[credentials] Metadata and rollback failed. Remove the stored credential and sign in again.".into());
+            }
+            return Err(format!("[credentials] Cannot save account metadata: {error}").into());
+        }
+        self.data = next;
+        Ok(())
+    }
+    fn binding_key(scope: &str, row: &serde_json::Value) -> String {
+        let identity = serde_json::json!([scope, row["instance"], row["provider"], row["uuid"]]);
+        format!("ygg:{:x}", Sha256::digest(identity.to_string()))
+    }
+    fn clear_external(store: &dyn SecretStore, scope: &str, data: &serde_json::Value) {
+        if let Some(rows) = data["accounts"].as_object() {
+            for row in rows.values().filter(|row| row["type"] == "yggdrasil") {
+                warn_cleanup_failures(&cleanup_secrets(store, &[&Self::binding_key(scope, row)]));
+            }
+        }
+    }
+    pub fn set_external(
+        &mut self,
+        id: &str,
+        provider: &str,
+        profile: &crate::yggdrasil::Profile,
+    ) -> AppResult<()> {
+        util::validate_component(id)?;
+        let mut next = self.data.clone();
+        let slot = format!("ygg:{id}");
+        let row = serde_json::json!({"type":"yggdrasil","instance":id,"provider":provider,"username":profile.name,"uuid":profile.uuid});
+        let key = Self::binding_key(&self.secret_key, &row);
+        if let Some(old) = next["accounts"].get(&slot) {
+            if Self::binding_key(&self.secret_key, old) != key {
+                return Err("Unbind the existing identity before replacing it.".into());
+            }
+        }
+        next["accounts"][&slot] = row;
+        let secret =
+            serde_json::json!({"access_token":profile.access,"client_token":profile.client});
+        self.store(next, &key, &secret)
+    }
+    pub fn unbind(&mut self, id: &str) -> AppResult<()> {
+        let mut next = self.data.clone();
+        let row = next["accounts"]
+            .as_object_mut()
+            .and_then(|rows| rows.remove(&format!("ygg:{id}")))
+            .ok_or("No external account bound to this instance")?;
+        let key = Self::binding_key(&self.secret_key, &row);
+        util::atomic_write(&self.path, &serde_json::to_vec_pretty(&next)?)?;
+        self.data = next;
+        warn_cleanup_failures(&cleanup_secrets(self.secrets.as_ref(), &[&key]));
+        Ok(())
+    }
+    pub fn for_instance(&self, id: &str, dry_run: bool) -> AppResult<Option<serde_json::Value>> {
+        let Some(mut row) = self.data["accounts"].get(format!("ygg:{id}")).cloned() else {
+            return Ok(self.default_account(!dry_run));
+        };
+        if row["type"] != "yggdrasil" || row["instance"] != id {
+            return Err("Invalid provider binding. Unbind and sign in again.".into());
+        }
+        if !dry_run {
+            let key = Self::binding_key(&self.secret_key, &row);
+            let value = self
+                .secrets
+                .get(&key)
+                .map_err(|_| "Cannot open external account store.")?
+                .ok_or("Missing external account credentials. Sign in again.")?;
+            let secret: serde_json::Value =
+                serde_json::from_str(&value).map_err(|_| "Invalid stored external credential")?;
+            row["access_token"] = secret["access_token"].clone();
+            row["client_token"] = secret["client_token"].clone();
+        }
+        Ok(Some(row))
     }
 
     pub fn set_offline(&mut self, username: &str) -> AppResult<()> {
@@ -651,13 +800,22 @@ impl AccountManager {
     }
 
     pub fn get_default(&self) -> Option<serde_json::Value> {
-        let key = self.data["default"].as_str().unwrap_or("");
+        self.default_account(true)
+    }
+    fn default_account(&self, load: bool) -> Option<serde_json::Value> {
+        let key = self.data["default"]
+            .as_str()
+            .filter(|v| matches!(*v, "msa" | "offline"))
+            .unwrap_or("");
         let mut account = self.data["accounts"]
             .get(key)
             .or_else(|| self.data["accounts"].get("msa"))
             .or_else(|| self.data["accounts"].get("offline"))?
             .clone();
-        if account["type"] == "msa" {
+        if !matches!(account["type"].as_str(), Some("msa" | "offline")) {
+            return None;
+        }
+        if load && account["type"] == "msa" {
             match self.secrets.get(&self.secret_key) {
                 Ok(Some(value)) => {
                     if let Ok(credentials) = serde_json::from_str::<serde_json::Value>(&value) {
@@ -685,6 +843,7 @@ impl AccountManager {
     /// OS keychain refuses to delete is reported as a warning instead of
     /// leaving the user unable to log out (common on headless Linux hosts).
     pub fn clear(&mut self) -> AppResult<()> {
+        Self::clear_external(self.secrets.as_ref(), &self.secret_key, &self.data);
         if self.data["accounts"].get("msa").is_some() {
             let failures = cleanup_secrets(
                 self.secrets.as_ref(),
@@ -714,7 +873,7 @@ fn warn_cleanup_failures(failures: &[String]) {
         return;
     }
     crate::warn_msg!(
-        "Local account data was cleared, but stored Microsoft credentials could not be removed: {}",
+        "Local account data was cleared, but stored account credentials could not be removed: {}",
         failures.join("; ")
     );
     crate::info!("Remove the '{KEYRING_SERVICE}' entry from your OS keychain manually if needed.");
@@ -994,5 +1153,67 @@ mod tests {
         let saved = fs::read_to_string(dir.path().join(ACCOUNTS_FILE)).unwrap();
         assert!(!saved.contains("Steve"));
         assert!(!dir.path().join(SECRETS_KEY_FILE).exists());
+    }
+
+    #[test]
+    fn scoped_credentials_do_not_cross_instances_or_replace_microsoft() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::default();
+        let mut manager = AccountManager::with_store(dir.path(), Box::new(store.clone())).unwrap();
+        manager
+            .set_msa("MS", "id", "secret-ms", "secret-refresh", 10.)
+            .unwrap();
+        let mut profile = crate::yggdrasil::Profile {
+            name: "User".into(),
+            uuid: "799899ce87994692b6e7c57b9ec69eb1".into(),
+            client: "secret-client".into(),
+            access: "secret-external".into(),
+        };
+        manager
+            .set_external("one", "https://example.org", &profile)
+            .unwrap();
+        profile.access = "secret-two".into();
+        manager
+            .set_external("two", "https://example.org", &profile)
+            .unwrap();
+        assert!(AccountManager::set_default_metadata(dir.path(), "ygg:one").is_err());
+        assert!(!fs::read_to_string(&manager.path)
+            .unwrap()
+            .contains("secret-"));
+        assert_eq!(
+            manager.for_instance("other", false).unwrap().unwrap()["access_token"],
+            "secret-ms"
+        );
+        assert_eq!(
+            manager.for_instance("one", false).unwrap().unwrap()["access_token"],
+            "secret-external"
+        );
+        assert!(manager.for_instance("one", true).unwrap().unwrap()["access_token"].is_null());
+        manager.unbind("one").unwrap();
+        assert_eq!(store.0.borrow().len(), 2);
+        manager.clear().unwrap();
+        assert!(store.0.borrow().is_empty());
+    }
+    #[test]
+    fn metadata_failure_rolls_back_rotated_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager =
+            AccountManager::with_store(dir.path(), Box::<MemoryStore>::default()).unwrap();
+        manager.set_msa("A", "id", "first", "r1", 10.).unwrap();
+        manager.path = dir.path().to_owned();
+        assert!(manager.set_msa("B", "id", "second", "r2", 20.).is_err());
+        let row = manager.get_default().unwrap();
+        assert_eq!(row["username"], "A");
+        assert_eq!(row["access_token"], "first");
+    }
+    #[test]
+    fn explicit_refusal_overrides_earlier_file_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = EncryptedFileStore::new(dir.path());
+        file.set("abc", "old").unwrap();
+        let store = FallbackStore::with_parts(Box::new(Unavailable), file, Consent::Never);
+        assert!(store.get("abc").is_err());
+        assert!(store.set("abc", "new").is_err());
+        assert_eq!(store.file.get("abc").unwrap().as_deref(), Some("old"));
     }
 }

@@ -98,7 +98,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         constraints.insert(2, Constraint::Length(1));
     }
     if job_visible {
-        constraints.insert(if compact { 4 } else { 3 }, Constraint::Length(7));
+        constraints.insert(
+            if compact { 4 } else { 3 },
+            Constraint::Length(if area.height < 22 || area.width < 76 {
+                5
+            } else {
+                7
+            }),
+        );
     }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -345,37 +352,73 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
         Block::default().style(Style::default().bg(p.surface_alt)),
         area,
     );
-    let screens = Screen::ALL;
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(vec![
-            Constraint::Ratio(1, screens.len() as u32);
-            screens.len()
-        ])
-        .split(area);
-    for (index, screen) in screens.iter().enumerate() {
-        let active = *screen == app.screen;
-        let color = screen_color(*screen);
+    // Below 72 columns, nine translated names otherwise run into one another.
+    // Keep every number clickable; expand the current page and show the cycle key.
+    let narrow = area.width < 72;
+    let nav_width = if narrow { area.width - 12 } else { area.width };
+    let active_width = if narrow { nav_width - 8 * 3 } else { 0 };
+    let mut x = area.x;
+    for (index, screen) in Screen::ALL.into_iter().enumerate() {
+        let active = screen == app.screen;
+        let width = if narrow {
+            if active {
+                active_width
+            } else {
+                3
+            }
+        } else {
+            let i = index as u16;
+            (i + 1) * nav_width / 9 - i * nav_width / 9
+        };
+        let cell = Rect::new(x, area.y, width, 1);
+        x += width;
+        let color = screen_color(screen);
         let style = if active {
             Style::default()
-                .bg(theme::mix(p.surface_alt, color, 0.22))
-                .fg(theme::mix(color, p.text, 0.45))
-                .add_modifier(Modifier::BOLD)
+                .bg(theme::mix(p.surface_alt, color, 0.18))
+                .fg(p.text)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         } else {
-            Style::default().fg(p.text_faint).bg(p.surface_alt)
+            Style::default().fg(p.text_dim).bg(p.surface_alt)
         };
-        let label = if area.width >= 82 {
-            format!("{} {}", screen.icon(), screen.title(app.lang()))
+        let name = screen.title(app.lang());
+        let num = screen.shortcut();
+        let label = if narrow {
+            if active {
+                format!("[{num} {name}]")
+            } else {
+                num.to_string()
+            }
         } else {
-            screen.icon().to_string()
+            let short = [
+                "Home", "Vers", "Mods", "Data", "Acct", "Pref", "Logs", "Info", "Tool",
+            ];
+            let name = if theme::display_width(name) + 4 <= width as usize {
+                name
+            } else {
+                short[index]
+            };
+            if active {
+                format!("[{num} {name}]")
+            } else {
+                format!("{num} {name}")
+            }
         };
         frame.render_widget(
-            Paragraph::new(Line::from(vec![Span::styled(label, style)]))
+            Paragraph::new(label)
                 .alignment(Alignment::Center)
-                .style(Style::default().bg(p.surface_alt)),
-            chunks[index],
+                .style(style),
+            cell,
         );
-        register_mouse(chunks[index], MouseAction::Nav(*screen));
+        register_mouse(cell, MouseAction::Nav(screen));
+    }
+    if narrow {
+        frame.render_widget(
+            Paragraph::new(app.lang().pick("Tab → next", "Tab → 下页"))
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(p.text_dim).bg(p.surface_alt)),
+            Rect::new(x, area.y, 12, 1),
+        );
     }
 }
 
@@ -523,7 +566,7 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
                 }
                 _ => None,
             };
-            let key_str = format!("{} ", screen.shortcut());
+            let key_str = format!("[{}] ", screen.shortcut());
             let mut spans = vec![
                 Span::styled(
                     if active { "▌" } else { " " },
@@ -634,18 +677,18 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
             Line::from(vec![
                 Span::styled(" ◆ ", Style::default().fg(p.cyan).bg(p.surface)),
                 Span::styled(
-                    theme::truncate_chars(&version, 9),
+                    theme::truncate_width(&version, 8),
                     Style::default().fg(p.text_dim).bg(p.surface),
                 ),
                 Span::styled(
-                    format!(" · {}", theme::truncate_chars(&loader, 8)),
+                    format!(" · {}", theme::truncate_width(&loader, 7)),
                     Style::default().fg(p.purple).bg(p.surface),
                 ),
             ]),
             Line::from(vec![
                 Span::styled(" ✧ ", Style::default().fg(p.gold).bg(p.surface)),
                 Span::styled(
-                    theme::truncate_chars(app.theme_id().label(lang), 11),
+                    theme::truncate_width(app.theme_id().label(lang), 10),
                     Style::default().fg(p.text_faint).bg(p.surface),
                 ),
                 Span::styled(
@@ -671,7 +714,19 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 
     let lang = app.lang();
     let mut spans: Vec<Span<'static>> = Vec::new();
-    if app.search.open {
+    if matches!(app.modal, Some(crate::tui::app::Modal::Help { .. })) {
+        spans.extend(hint("↑↓", lang.pick("scroll", "滚动"), p.surface));
+        spans.extend(hint("Home/End", lang.pick("jump", "首尾"), p.surface));
+        spans.extend(hint("Esc", lang.pick("close", "关闭"), p.surface));
+    } else if app.modal.is_some() {
+        spans.extend(hint("↑↓", lang.pick("move", "移动"), p.surface));
+        spans.extend(hint("enter", lang.pick("confirm", "确认"), p.surface));
+        spans.extend(hint("esc", lang.pick("close", "关闭"), p.surface));
+    } else if app.inline_filter_active() && !app.search.open {
+        spans.extend(hint("↑↓", lang.pick("select", "选择"), p.surface));
+        spans.extend(hint("Enter", lang.pick("keep", "保留"), p.surface));
+        spans.extend(hint("Esc", lang.pick("clear", "清除"), p.surface));
+    } else if app.search.open {
         if app.search.detail.open {
             spans.extend(hint("↑↓", lang.pick("version", "选版本"), p.surface));
             spans.extend(hint("enter", lang.pick("install", "安装"), p.surface));
@@ -696,27 +751,52 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             }
             spans.extend(hint("esc", lang.pick("close", "关闭"), p.surface));
         }
-    } else if app.modal.is_some() {
-        spans.extend(hint("↑↓", lang.pick("move", "移动"), p.surface));
-        spans.extend(hint("enter", lang.pick("confirm", "确认"), p.surface));
-        spans.extend(hint("esc", lang.pick("close", "关闭"), p.surface));
     } else {
         let mut items: Vec<(&str, &str)> = Vec::new();
-        if app.job.as_ref().is_some_and(JobView::is_running) {
-            items.push(("c", lang.pick("cancel", "取消")));
+        if let Some(job) = app.job.as_ref().filter(|job| job.is_running()) {
+            if !job.cancel_requested {
+                items.push(("c", lang.pick("cancel", "取消")));
+            }
+            items.push((
+                "j",
+                if app.show_job_panel {
+                    lang.pick("hide", "收起")
+                } else {
+                    lang.pick("task", "任务")
+                },
+            ));
         } else if app.job.as_ref().is_some_and(|job| job.finished.is_some()) {
+            if app.job.as_ref().is_some_and(|j| j.retry_target().is_some()) {
+                items.push(("F5", lang.pick("retry", "重试")));
+            }
             items.push(("esc", lang.pick("dismiss", "关闭")));
         }
         items.extend(match app.screen {
+            Screen::Dashboard if app.job.as_ref().is_some_and(JobView::is_running) => vec![
+                ("l", lang.pick("activity", "活动")),
+                ("2", lang.pick("instances", "实例")),
+            ],
             Screen::Dashboard => vec![
-                ("enter", lang.pick("play", "启动")),
-                ("n", lang.pick("new version", "新版本")),
+                (
+                    "enter",
+                    if app.versions.is_empty() {
+                        lang.pick("install", "下载版本")
+                    } else if app.current_version().is_none() {
+                        lang.pick("select", "选择实例")
+                    } else if app.current_account().is_none() {
+                        lang.pick("accounts", "添加账号")
+                    } else {
+                        lang.pick("play", "启动")
+                    },
+                ),
+                ("n", lang.pick("new", "下载")),
+                ("C", "CurseForge"),
                 ("i", lang.pick("loader", "加载器")),
                 ("s", lang.pick("mods", "模组")),
                 ("t/d", lang.pick("speed/doc", "测速/诊断")),
-                (":", lang.pick("commands", "命令")),
             ],
             Screen::Versions => vec![
+                ("v", lang.pick("active", "选用")),
                 ("enter", lang.pick("play", "启动")),
                 ("f", lang.pick("filter", "筛选")),
                 ("o", lang.pick("options", "选项")),
@@ -725,6 +805,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 ("I/B", lang.pick("pack/bak", "导入/备份")),
             ],
             Screen::Mods => vec![
+                ("C", "CurseForge"),
                 ("space", lang.pick("toggle", "启停")),
                 ("f", lang.pick("filter", "筛选")),
                 ("E/D", lang.pick("all on/off", "全开/全关")),
@@ -741,6 +822,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     ("o", lang.pick("folder", "目录")),
                 ],
                 ContentKind::ResourcePacks | ContentKind::Shaders => vec![
+                    ("C", "CurseForge"),
                     ("t", lang.pick("tab", "切换")),
                     ("d", lang.pick("browse", "浏览")),
                     ("space", lang.pick("toggle", "启停")),
@@ -748,9 +830,15 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     ("x", lang.pick("delete", "删除")),
                 ],
             },
-            Screen::Accounts => vec![
+            Screen::Accounts if app.accounts.is_empty() => vec![
+                ("m", lang.pick("MS", "微软")),
                 ("a", lang.pick("offline", "离线")),
-                ("m", lang.pick("login", "登录")),
+                ("y", lang.pick("external", "外置")),
+            ],
+            Screen::Accounts => vec![
+                ("m", lang.pick("MS", "微软")),
+                ("y/Y", lang.pick("ext.", "外置")),
+                ("a", lang.pick("offline", "离线")),
                 ("d", lang.pick("default", "默认")),
                 ("x", lang.pick("logout", "登出")),
             ],
@@ -781,18 +869,19 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 ("u", lang.pick("stats", "占用")),
             ],
         });
-        let budget = area.width.saturating_sub(24) as usize;
+        let budget = area.width.saturating_sub(20) as usize;
         let mut used = 0usize;
         for (key, what) in items {
             let cost = theme::display_width(key) + theme::display_width(what) + 5;
             if used + cost > budget {
-                break;
+                continue;
             }
             spans.extend(hint(key, what, p.surface));
             used += cost;
         }
-        if used + 15 <= budget {
-            spans.extend(hint("ctrl+p", lang.pick("palette", "命令"), p.surface));
+        let palette = lang.pick("palette", "命令");
+        if used + theme::display_width(palette) + 11 <= budget {
+            spans.extend(hint("ctrl+p", palette, p.surface));
         }
         spans.extend(hint("?", lang.pick("help", "帮助"), p.surface));
         spans.extend(hint("q", lang.pick("quit", "退出"), p.surface));
@@ -824,15 +913,21 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                 .add_modifier(Modifier::BOLD),
         ),
     ];
-    if area.width >= 80 && !app.job.as_ref().is_some_and(JobView::is_running) {
+    if area.width >= 80 && app.job.is_none() {
         left_spans.push(Span::styled(
-            format!("  {}", app.game_dir.display()),
+            format!(
+                "  {}",
+                theme::truncate_width(
+                    &app.game_dir.display().to_string(),
+                    area.width.saturating_sub(58) as usize
+                )
+            ),
             Style::default().fg(p.text_faint).bg(p.surface),
         ));
     }
     let left = Line::from(left_spans);
     let clock = utc_clock();
-    let right_spans = if area.width >= 80 {
+    let right_spans = if area.width >= 80 && app.job.is_none() {
         vec![
             Span::styled(
                 format!(
@@ -844,8 +939,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             ),
             Span::styled(
                 format!(
-                    "↻ {}  ·  {clock}",
-                    theme::format_duration(app.session_start.elapsed())
+                    "↻ {} min  ·  {clock}",
+                    app.session_start.elapsed().as_secs() / 60
                 ),
                 Style::default().fg(p.text_dim).bg(p.surface),
             ),
@@ -860,7 +955,17 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Min(12),
-            Constraint::Length(if area.width >= 80 { 44 } else { 18 }),
+            Constraint::Length(if app.job.is_some() {
+                if area.width < 68 {
+                    0
+                } else {
+                    12
+                }
+            } else if area.width >= 80 {
+                44
+            } else {
+                12
+            }),
         ])
         .split(chunks[1]);
     frame.render_widget(
@@ -876,6 +981,63 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let _ = t;
 }
 
+fn failure_hint(error: &str, lang: i18n::Lang) -> (String, &'static str) {
+    let lower = error.to_ascii_lowercase();
+    let status = |code: &str| {
+        lower.contains(&format!("http {code}"))
+            || lower.contains(&format!("status {code}"))
+            || lower.contains(&format!("status code {code}"))
+    };
+    let (why, next) = if status("403") {
+        (
+            lang.pick("HTTP 403 · access denied", "HTTP 403 · 服务端拒绝访问"),
+            lang.pick(
+                "Check permission and source before retrying.",
+                "请先核对下载权限和来源，再决定是否重试。",
+            ),
+        )
+    } else if status("429") {
+        (
+            lang.pick("HTTP 429 · rate limited", "HTTP 429 · 请求过于频繁"),
+            lang.pick(
+                "Wait for the server's retry window.",
+                "请等待服务端限流窗口结束。",
+            ),
+        )
+    } else if status("404") {
+        (
+            lang.pick("HTTP 404 · file unavailable", "HTTP 404 · 文件不可用"),
+            lang.pick("Check the version and source.", "请检查目标版本与下载源。"),
+        )
+    } else if lower.contains("checksum")
+        || lower.contains("hash mismatch")
+        || lower.contains("sha1 mismatch")
+        || lower.contains("sha-1 mismatch")
+    {
+        (
+            lang.pick("Integrity check failed", "完整性校验失败"),
+            lang.pick(
+                "Check the source; do not skip verification.",
+                "核对文件来源，不要跳过校验。",
+            ),
+        )
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        (
+            lang.pick("Network timeout", "网络超时"),
+            lang.pick(
+                "Check the connection or proxy, then retry.",
+                "检查网络或代理后再重试。",
+            ),
+        )
+    } else {
+        return (
+            theme::one_line(error, 400),
+            lang.pick("Open Activity for context.", "打开活动页查看上下文。"),
+        );
+    };
+    (why.to_string(), next)
+}
+
 fn render_job_panel(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let Some(job) = app.job.as_ref() else {
         return;
@@ -883,8 +1045,12 @@ fn render_job_panel(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let p = theme::palette();
     let lang = app.lang();
     let (status_color, status_text) = match &job.finished {
+        None if job.cancel_requested => (p.gold, lang.pick("CANCELLING", "正在取消")),
         None => (p.gold, lang.pick("RUNNING", "进行中")),
         Some(Ok(_)) => (p.green, lang.pick("COMPLETE", "完成")),
+        Some(Err(_)) if job.retry_version.is_some() => {
+            (p.red, lang.pick("STOPPED · F5 retry", "已停止 · F5 重试"))
+        }
         Some(Err(_)) => (p.red, lang.pick("FAILED", "失败")),
     };
     let block = panel(
@@ -897,6 +1063,87 @@ fn render_job_panel(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height < 3 || inner.width < 20 {
+        return;
+    }
+    if let Some(Err(error)) = &job.finished {
+        // Put the root cause before paths. A rejected transfer is not a completed
+        // progress bar, and F5 is only meaningful for a retryable version.
+        let (cause, advice) = failure_hint(error, lang);
+        let style = Style::default().bg(p.surface);
+        let mut lines = vec![
+            Line::styled(
+                theme::truncate_width(&cause, inner.width as usize),
+                style.fg(p.red).add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                theme::truncate_width(advice, inner.width as usize),
+                style.fg(p.text),
+            ),
+        ];
+        if inner.height >= 5 {
+            lines.push(Line::styled(
+                theme::truncate_width(&theme::one_line(error, 400), inner.width as usize),
+                style.fg(p.text_dim),
+            ));
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::styled(
+            if job.retry_target().is_some() {
+                lang.pick(
+                    "F5 retry   l activity   Esc dismiss",
+                    "F5 重试   l 查看活动   Esc 关闭",
+                )
+            } else {
+                lang.pick("l activity   Esc dismiss", "l 查看活动   Esc 关闭")
+            },
+            style.fg(p.cyan),
+        ));
+        frame.render_widget(Paragraph::new(lines).style(style), inner);
+        return;
+    }
+    if inner.width < 74 || inner.height < 4 {
+        let tip = if let Some(Ok(message)) = &job.finished {
+            theme::one_line(message, inner.width as usize)
+        } else if job.cancel_requested {
+            lang.pick(
+                "Waiting for workers · files are being cleaned up",
+                "等待线程退出 · 正在清理临时文件",
+            )
+            .to_string()
+        } else {
+            format!(
+                "{} · {} · {} · {} {}",
+                job.batch_source.as_deref().unwrap_or("HTTP"),
+                theme::format_speed(job.rate),
+                theme::format_bytes(job.total_bytes),
+                lang.pick("retries", "重试"),
+                job.batch_retries
+            )
+        };
+        let lines = vec![
+            Line::from(theme::truncate_width(
+                &format!(
+                    "{} / {}  {}",
+                    job.phase_index,
+                    job.phase_total,
+                    i18n::localize_job_phase(lang, &job.phase_label)
+                ),
+                inner.width as usize,
+            )),
+            Line::from(widgets::progress_spans(
+                Some(job.display_ratio),
+                inner.width,
+                status_color,
+                p.cyan,
+                t,
+                p.surface,
+            )),
+            Line::from(theme::truncate_width(&tip, inner.width as usize)),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().fg(p.text).bg(p.surface)),
+            inner,
+        );
         return;
     }
     let rows = Layout::default()
@@ -1078,28 +1325,23 @@ fn render_job_panel(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             ));
         }
     }
-    if job.finished.is_none() {
-        stats.push(Span::styled(
-            lang.pick("  [c] cancel", "  [c] 取消"),
-            Style::default().fg(p.gold).bg(p.surface),
-        ));
+    let mut stats_area = rows[2];
+    if job.is_running() && !job.cancel_requested {
+        // The mouse target must coincide with the visible label, never bytes/rate.
+        let text = lang.pick(" [c] cancel ", " [c] 取消 ");
+        let width = theme::display_width(text) as u16;
+        stats_area.width = stats_area.width.saturating_sub(width);
+        let button = Rect::new(stats_area.right(), stats_area.y, width, 1);
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().fg(p.gold).bg(p.surface_hi)),
+            button,
+        );
+        register_mouse(button, MouseAction::JobCancel);
     }
     frame.render_widget(
         Paragraph::new(Line::from(stats)).style(Style::default().bg(p.surface)),
-        rows[2],
+        stats_area,
     );
-    if job.finished.is_none() {
-        let width = rows[2].width.min(18);
-        register_mouse(
-            Rect {
-                x: rows[2].x + rows[2].width.saturating_sub(width),
-                y: rows[2].y,
-                width,
-                height: 1,
-            },
-            MouseAction::JobCancel,
-        );
-    }
 
     // Row 3: log tail + throughput sparkline
     if rows[3].height > 0 {
@@ -1403,7 +1645,12 @@ fn render_too_small(frame: &mut Frame, area: Rect, app: &App) {
             format!(
                 "{} {}",
                 theme::spinner(app.frame),
-                app.lang().pick("resize the window", "请调整窗口大小")
+                if app.job.as_ref().is_some_and(JobView::is_running) {
+                    app.lang()
+                        .pick("resize · c cancel job", "调整窗口 · c 取消任务")
+                } else {
+                    app.lang().pick("resize · q exit", "调整窗口 · q 退出")
+                }
             ),
             Style::default().fg(p.text_faint).bg(p.bg),
         )]),
@@ -2254,6 +2501,102 @@ mod tests {
     }
 
     #[test]
+    fn compact_tabs_keep_all_destinations_and_explicit_focus_in_both_languages() {
+        let (mut app, _dir) = app_with_data();
+        app.splash_until = None;
+        app.toasts.clear();
+        for language in ["zh", "en"] {
+            app.settings.language = language.into();
+            for screen in Screen::ALL {
+                app.screen = screen;
+                let text = render_at(&mut app, 52, 16);
+                let nav = text.lines().nth(2).unwrap();
+                // TestBackend stores a trailing blank cell after each double-
+                // column glyph. Compare that physical representation exactly.
+                let title = screen
+                    .title(app.lang())
+                    .chars()
+                    .map(|c| {
+                        let glyph = c.to_string();
+                        let w = theme::display_width(&glyph);
+                        format!("{glyph}{}", " ".repeat(w.saturating_sub(1)))
+                    })
+                    .collect::<String>();
+                assert!(
+                    nav.contains(&format!("[{} {title}]", screen.shortcut())),
+                    "{text}"
+                );
+                for dest in Screen::ALL {
+                    assert!((0..52).any(
+                        |x| matches!(mouse_action_at(x,2),Some(MouseAction::Nav(d)) if d==dest)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_marks_busy_and_does_not_offer_a_second_launch() {
+        let (mut app, _dir) = app_with_data();
+        app.splash_until = None;
+        app.toasts.clear();
+        app.java_probing = false;
+        app.java_major = Some(17);
+        app.versions[0].java_major = Some(21);
+        let s = render_at(&mut app, 52, 16);
+        assert!(s.contains("Java needs 21 · found 17"), "{s}");
+        app.job = Some(JobView::new(81, "Downloading"));
+        app.show_job_panel = false;
+        let s = render_at(&mut app, 96, 28);
+        assert!(
+            s.contains("TASK ACTIVE") && !s.contains("LAUNCH GAME"),
+            "{s}"
+        );
+        assert!(!MOUSE_HITBOXES.with(|h| h
+            .borrow()
+            .iter()
+            .any(|b| matches!(b.action, MouseAction::DashboardPrimary))));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.show_job_panel);
+        app.toasts.clear();
+        let job = app.job.as_mut().unwrap();
+        job.retry_version = Some("1.21.4".into());
+        assert!(job.retry_target().is_none());
+        job.finished = Some(Err(format!("{} HTTP 403", "long/path/".repeat(22))));
+        assert_eq!(job.retry_target(), Some("1.21.4"));
+        let s = render_at(&mut app, 52, 16);
+        assert!(
+            s.contains("HTTP 403") && s.contains("F5") && s.contains("permission"),
+            "{s}"
+        );
+        app.job.as_mut().unwrap().finished = Some(Ok("done".into()));
+        assert!(app.job.as_ref().unwrap().retry_target().is_none());
+    }
+
+    #[test]
+    fn filtering_help_and_update_hint_have_real_keyboard_targets() {
+        let (mut app, _dir) = app_with_data();
+        app.splash_until = None;
+        app.toasts.clear();
+        let press = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(app.screen, Screen::Mods);
+        press(&mut app, KeyCode::Char('f'));
+        assert!(render_at(&mut app, 52, 16).contains("keep"));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::F(1));
+        press(&mut app, KeyCode::End);
+        let bottom = render_at(&mut app, 52, 16);
+        press(&mut app, KeyCode::Up);
+        let prev = render_at(&mut app, 52, 16);
+        assert_ne!(bottom, prev);
+        press(&mut app, KeyCode::Home);
+        assert!(render_at(&mut app, 52, 16).contains("HELP"));
+        press(&mut app, KeyCode::F(1));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
     fn renders_empty_workspace_and_onboarding() {
         let dir = tempfile::tempdir().unwrap();
         let launcher = crate::launcher::MinecraftLauncher::new(dir.path(), 2).unwrap();
@@ -2773,8 +3116,8 @@ mod tests {
         // GNOME/KDE terminals quote paths with spaces; macOS/Konsole escape spaces;
         // Wayland/URI drops percent-encode spaces in file:// URIs.
         let escaped_jar = jar.display().to_string().replace(' ', "\\ ");
-        let uri_rp = rp.display().to_string().replace(' ', "%20");
-        let pasted = format!("'{}' {} file://{}\n", pack.display(), escaped_jar, uri_rp);
+        let uri_rp = url::Url::from_file_path(&rp).unwrap();
+        let pasted = format!("'{}' {} {}\n", pack.display(), escaped_jar, uri_rp);
         app.handle_paste(&pasted);
         let Some(Modal::DropImport(state)) = app.modal.as_ref() else {
             panic!("drop did not open the import preview");
@@ -2846,7 +3189,7 @@ mod tests {
             "Browser description clipped: {login_text}"
         );
         assert!(
-            login_text.contains("microsoft.com/link"),
+            login_text.contains("verification URL") || login_text.contains("验证网址"),
             "Device code description clipped: {login_text}"
         );
         app.modal = None;

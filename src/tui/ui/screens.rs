@@ -43,6 +43,10 @@ pub fn render_screen(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
 
 fn dashboard(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     let mode = app.ux_mode();
+    if area.height <= 10 {
+        hero(frame, app, area, t);
+        return;
+    }
     let hero_height = if area.height >= 26 {
         9
     } else if area.height >= 20 {
@@ -50,15 +54,12 @@ fn dashboard(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     } else {
         7
     };
-    let show_middle = area.height >= 18;
+    // All four onboarding actions need six rows including the border. Don't
+    // silently drop "Launch" at the common 72x22 and 80x24 sizes.
+    let guided = mode == UxMode::Guided;
+    let show_middle = area.height >= if guided { 17 } else { 18 };
     let middle_height = match mode {
-        UxMode::Guided => {
-            if area.height >= 25 {
-                7
-            } else {
-                5
-            }
-        }
+        UxMode::Guided => 6,
         UxMode::Standard => {
             if area.height >= 24 {
                 5
@@ -75,10 +76,11 @@ fn dashboard(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
         }
     };
 
-    let mut constraints = vec![Constraint::Length(hero_height), Constraint::Length(1)];
+    let gap = u16::from(!guided || area.height >= 19);
+    let mut constraints = vec![Constraint::Length(hero_height), Constraint::Length(gap)];
     if show_middle {
         constraints.push(Constraint::Length(middle_height));
-        constraints.push(Constraint::Length(1));
+        constraints.push(Constraint::Length(gap));
     }
     constraints.push(Constraint::Min(4));
     let rows = Layout::default()
@@ -99,7 +101,7 @@ fn dashboard(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     }
 
     let bottom = rows[index];
-    if bottom.width >= 94 && bottom.height >= 6 {
+    if bottom.width >= 73 && bottom.height >= 6 {
         let split = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -145,183 +147,205 @@ fn hero(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let left = columns[0];
     let right = columns[2];
 
+    let width = left.width as usize;
+    let current = app.current_version();
+    let job = app.job.as_ref().filter(|job| job.is_running());
+    let account = app.current_account();
+    let text = Style::default().fg(p.text).bg(p.surface);
+    let strong = text.add_modifier(Modifier::BOLD);
+    let line = |msg: &str, color| Line::styled(theme::truncate_width(msg, width), text.fg(color));
     let mut lines = Vec::new();
-    if app.versions.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled("◈ ", Style::default().fg(p.gold).bg(p.surface)),
-            Span::styled(
-                lang.pick("No instance yet.", "还没有游戏实例。"),
-                Style::default()
-                    .fg(p.text)
-                    .bg(p.surface)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        if left.height >= 5 {
-            lines.push(Line::from(vec![Span::styled(
-                lang.pick(
-                    "Press n to pick a Minecraft version, or I in Versions to import a .mrpack.",
-                    "按 n 选择并下载 Minecraft 版本，或在版本页按 I 导入 .mrpack 整合包。",
-                ),
-                Style::default().fg(p.text_dim).bg(p.surface),
-            )]));
-        }
-    } else {
-        let version = app
-            .settings
-            .active_version
-            .clone()
-            .unwrap_or_else(|| "?".into());
+    if let Some(row) = current {
         let loader = app
             .active_loader()
             .unwrap_or_else(|| lang.pick("Vanilla", "原版").into());
-        let current = app.current_version();
-        let mods = current.map(|row| row.mods_enabled).unwrap_or(0);
-        let mut title_spans = vec![
-            Span::styled(
-                "▶ ",
-                Style::default()
-                    .fg(p.green)
-                    .bg(p.surface)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("Minecraft {version}"),
-                Style::default()
-                    .fg(p.text)
-                    .bg(p.surface)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ", Style::default().bg(p.surface)),
-            badge(loader.clone(), p.purple, p.surface),
-        ];
-        if current.is_some_and(|row| row.has_overrides) {
-            title_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
-            title_spans.push(badge(lang.pick("CUSTOM", "独立配置"), p.gold, p.surface));
-        }
-        if let Some(server) = current.and_then(|row| row.server.as_deref()) {
-            title_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
-            title_spans.push(soft_badge(
-                format!("@{}", theme::truncate_width(server, 22)),
-                p.cyan,
-                p.surface_alt,
-            ));
-        }
-        lines.push(Line::from(title_spans));
-
-        let mut meta_parts = vec![format!(
-            "{mods} {}",
-            if lang == Lang::Chinese {
-                "个已启用模组"
-            } else if mods == 1 {
-                "active mod"
-            } else {
-                "active mods"
+        let label = theme::truncate_width(&loader, 12);
+        let prefix = if width >= 38 { "Minecraft " } else { "" };
+        let title = format!("{prefix}{}", row.id);
+        let remaining = width.saturating_sub(theme::display_width(&label) + 6);
+        lines.push(Line::from(vec![
+            Span::styled("▶ ", strong.fg(p.green)),
+            Span::styled(theme::truncate_width(&title, remaining), strong),
+            Span::styled("  ", text),
+            badge(label, p.purple, p.surface),
+        ]));
+        let required = row.java_major.map_or_else(|| "?".into(), |v| v.to_string());
+        let host = if app.java_probing {
+            "…".to_owned()
+        } else {
+            app.java_major
+                .map_or_else(|| lang.pick("none", "无").into(), |v| v.to_string())
+        };
+        let mismatch = matches!((row.java_major,app.java_major),(Some(a),Some(b)) if a>b)
+            || (!app.java_probing && app.java_major.is_none());
+        let java = if lang == Lang::Chinese {
+            format!("  Java 需要 {required} · 检测 {host}")
+        } else {
+            format!("  Java needs {required} · found {host}")
+        };
+        lines.push(line(&java, if mismatch { p.gold } else { p.text_dim }));
+        if left.height >= 5 {
+            let mut meta = vec![format!(
+                "{} {}",
+                row.mods_enabled,
+                lang.pick("mods", "个模组")
+            )];
+            if row.has_overrides {
+                meta.push(lang.pick("custom", "独立配置").to_string())
             }
-        )];
-        if let Some(row) = current {
+            if let Some(server) = row.server.as_deref() {
+                meta.push(format!("@{server}"));
+            }
             if row.launch_count > 0 {
-                meta_parts.push(if lang == Lang::Chinese {
-                    format!(
-                        "游玩 {} · {} 次启动",
-                        theme::format_playtime(row.play_time_secs, true),
-                        row.launch_count
-                    )
-                } else {
-                    format!(
-                        "{} played · {} launch(es)",
-                        theme::format_playtime(row.play_time_secs, false),
-                        row.launch_count
-                    )
-                });
+                meta.push(format!(
+                    "{} · {}×",
+                    theme::format_playtime(row.play_time_secs, lang == Lang::Chinese),
+                    row.launch_count
+                ));
             }
-            if let Some(java) = row.java_major {
-                meta_parts.push(format!("Java {java}"));
-            }
+            lines.push(line(&format!("  {}", meta.join(" · ")), p.text_dim));
         }
-        lines.push(Line::from(vec![Span::styled(
-            format!("  {}", meta_parts.join("  ·  ")),
-            Style::default().fg(p.text_dim).bg(p.surface),
-        )]));
-    }
-
-    if left.height >= 6 {
-        lines.push(Line::from(""));
-    }
-
-    if let Some(account) = app.current_account() {
-        let expiry = app.account_expiry_label(account);
-        lines.push(Line::from(vec![
-            Span::styled("◉ ", Style::default().fg(p.green).bg(p.surface)),
-            Span::styled(
-                account.username.clone(),
-                Style::default()
-                    .fg(p.text)
-                    .bg(p.surface)
-                    .add_modifier(Modifier::BOLD),
+    } else if app.versions.is_empty() {
+        lines.push(Line::styled(
+            lang.pick("◈ No instance yet.", "◈ 还没有游戏实例。"),
+            strong.fg(p.gold),
+        ));
+        lines.push(line(
+            lang.pick(
+                "  Enter: install · 2 → I: import",
+                "  回车下载 · 2 → I 导入",
             ),
-            Span::styled("  ", Style::default().bg(p.surface)),
-            soft_badge(
-                account_kind_label(lang, &account.kind),
-                if account.kind == "msa" {
-                    p.cyan
-                } else {
-                    p.green
-                },
-                p.surface_alt,
-            ),
-            Span::styled(
-                if expiry.is_empty() {
-                    String::new()
-                } else {
-                    format!("  ·  {expiry}")
-                },
-                Style::default().fg(p.text_faint).bg(p.surface),
-            ),
-        ]));
+            p.text_dim,
+        ));
     } else {
-        lines.push(Line::from(vec![
-            Span::styled("◌ ", Style::default().fg(p.red).bg(p.surface)),
-            Span::styled(
-                lang.pick("No account · press a to add one", "没有账号 · 按 a 添加"),
-                Style::default().fg(p.text_dim).bg(p.surface),
-            ),
-        ]));
+        lines.push(Line::styled(
+            lang.pick("◈ Choose an instance", "◈ 请选择当前实例"),
+            strong.fg(p.gold),
+        ));
+        lines.push(line(
+            lang.pick("  2 → ↑↓ → v to activate", "  2 → ↑↓ → v 设为当前"),
+            p.text_dim,
+        ));
     }
-
-    if left.height as usize > lines.len() + 1 {
+    if left.height >= 6 {
+        lines.push(Line::from(""))
+    }
+    if let Some(account) = account {
+        let kind = account_kind_label(lang, &account.kind);
+        let color = match account.kind.as_str() {
+            "msa" => p.cyan,
+            "yggdrasil" => p.purple,
+            _ => p.gold,
+        };
+        let limit = width.saturating_sub(theme::display_width(kind) + 6);
         lines.push(Line::from(vec![
-            Span::styled("  ", Style::default().bg(p.surface)),
-            Span::styled(
-                theme::truncate_chars(
-                    &app.game_dir.display().to_string(),
-                    left.width.saturating_sub(4) as usize,
+            Span::styled("◉ ", strong.fg(color)),
+            Span::styled(theme::truncate_width(&account.username, limit), strong),
+            Span::styled("  ", text),
+            soft_badge(kind, color, p.surface_alt),
+        ]));
+        let expiry = app.account_expiry_label(account);
+        let note = if account.kind == "offline" {
+            lang.pick("Offline · 5 to switch", "离线身份 · 5 切换账号")
+        } else if expiry.is_empty() {
+            lang.pick("5 to review account", "5 查看账号状态")
+        } else {
+            &expiry
+        };
+        if lines.len() < left.height as usize {
+            lines.push(line(&format!("  {note}"), p.text_dim));
+        }
+    } else {
+        lines.push(Line::styled(
+            lang.pick("◌ No account · 5 to add", "◌ 没有账号 · 按 5 添加"),
+            strong.fg(p.gold),
+        ));
+        if lines.len() < left.height as usize {
+            lines.push(line(
+                lang.pick("  m Microsoft · a offline", "  m 微软 · a 离线 · y 外置"),
+                p.text_dim,
+            ))
+        }
+    }
+    if lines.len() < left.height as usize {
+        let (next, color) = if let Some(job) = job {
+            (
+                if job.cancel_requested {
+                    lang.pick("Cancelling · please wait", "正在取消 · 请稍候")
+                } else {
+                    lang.pick("j task panel · c cancel", "j 任务面板 · c 取消")
+                },
+                p.gold,
+            )
+        } else if app.versions.is_empty() {
+            (
+                lang.pick(
+                    "n Download · drag files here to import",
+                    "n 下载版本 · 也可以直接拖入文件",
                 ),
-                Style::default().fg(p.text_faint).bg(p.surface),
-            ),
-        ]));
+                p.cyan,
+            )
+        } else if account.is_none() {
+            (
+                lang.pick("5 Accounts · 2 Instances", "5 管理账号 · 2 切换实例"),
+                p.cyan,
+            )
+        } else if !app.java_probing
+            && (app.java_major.is_none() || current.is_some_and(|v| v.java_major > app.java_major))
+        {
+            (
+                lang.pick("6 Java settings · 9 tools", "6 检查 Java 设置 · 9 安装"),
+                p.gold,
+            )
+        } else {
+            (
+                lang.pick("2 Switch instance · 6 Settings", "2 切换实例 · 6 启动设置"),
+                p.cyan,
+            )
+        };
+        lines.push(line(&format!("  {next}"), color));
     }
-
     frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: true })
-            .style(Style::default().bg(p.surface)),
+        Paragraph::new(lines).style(Style::default().bg(p.surface)),
         left,
     );
 
     // Right CTA card + concise runtime specs
-    let (cta_icon, cta_title, cta_hint, cta_color) = if app.versions.is_empty() {
+    let (cta_icon, cta_title, cta_hint, cta_color) = if let Some(job) = job {
+        if job.cancel_requested {
+            (
+                "…",
+                lang.pick("CANCELLING", "正在取消"),
+                lang.pick("Please wait", "请稍候"),
+                p.gold,
+            )
+        } else {
+            (
+                "…",
+                lang.pick("TASK ACTIVE", "任务进行中"),
+                lang.pick("j panel · c stop", "j 面板 · c 取消"),
+                p.gold,
+            )
+        }
+    } else if app.versions.is_empty() {
         (
             "↓",
             lang.pick("DOWNLOAD", "下载版本"),
-            lang.pick("press n or click", "按 n 或点击"),
+            lang.pick("Enter / n", "回车 / n"),
             p.gold,
         )
-    } else if app.current_account().is_none() {
+    } else if current.is_none() {
+        (
+            "▤",
+            lang.pick("SELECT INSTANCE", "选择实例"),
+            lang.pick("Enter / 2", "回车 / 2"),
+            p.cyan,
+        )
+    } else if account.is_none() {
         (
             "◉",
             lang.pick("ADD ACCOUNT", "添加账号"),
-            lang.pick("press a or click", "按 a 或点击"),
+            lang.pick("Enter / 5", "回车 / 5"),
             p.cyan,
         )
     } else {
@@ -346,7 +370,9 @@ fn hero(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         .style(Style::default().bg(cta_bg));
     let action_inner = action_block.inner(action_area);
     frame.render_widget(action_block, action_area);
-    register_mouse(action_area, MouseAction::DashboardPrimary);
+    if job.is_none() {
+        register_mouse(action_area, MouseAction::DashboardPrimary);
+    }
     let button_lines = vec![
         Line::from(vec![
             Span::styled(
@@ -451,7 +477,8 @@ fn guided_checklist(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let has_account = app.current_account().is_some();
     let has_version = !app.versions.is_empty();
     let has_loader = app.active_loader().is_some();
-    let ready = has_account && has_version;
+    let busy = app.job.as_ref().is_some_and(|j| j.is_running());
+    let ready = has_account && app.current_version().is_some() && !busy;
 
     let steps = [
         (
@@ -463,11 +490,8 @@ fn guided_checklist(frame: &mut Frame, app: &App, area: Rect, t: f64) {
                     .map(|a| a.username.clone())
                     .unwrap_or_default()
             } else {
-                lang.pick(
-                    "Microsoft login or offline profile",
-                    "微软正版登录或离线档案",
-                )
-                .into()
+                lang.pick("Microsoft, external or offline", "微软、外置或离线档案")
+                    .into()
             },
             QuickAction::Accounts,
         ),
@@ -500,8 +524,11 @@ fn guided_checklist(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             ready,
             "enter",
             lang.pick("4. Launch & play!", "4. 启动游戏！"),
-            if ready {
-                lang.pick("All set — press Enter to start", "已就绪 — 按回车立即启动")
+            if busy {
+                lang.pick("Wait for the current task", "请等待当前任务完成")
+                    .into()
+            } else if ready {
+                lang.pick("Press Enter for launch checks", "按回车进入启动检查")
                     .into()
             } else {
                 lang.pick("Complete steps 1 & 2 first", "请先完成第 1、2 步")
@@ -553,7 +580,7 @@ fn guided_checklist(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             Span::styled(
                 format!(
                     " {}",
-                    theme::truncate_chars(detail, inner.width.saturating_sub(38) as usize)
+                    theme::truncate_width(detail, inner.width.saturating_sub(38) as usize)
                 ),
                 Style::default().fg(p.text_faint).bg(p.surface),
             ),
@@ -564,7 +591,7 @@ fn guided_checklist(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         );
         if row_idx < 3 {
             register_mouse(row_rect, MouseAction::QuickAction(*action));
-        } else {
+        } else if !busy {
             register_mouse(row_rect, MouseAction::DashboardPrimary);
         }
     }
@@ -673,7 +700,7 @@ fn stats(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         .unwrap_or_else(|| "0".into());
     let mods_hint = if !app.mod_updates.is_empty() {
         if lang == Lang::Chinese {
-            format!("{} 个可更新 · 按 u 查看", app.mod_updates.len())
+            format!("{} 个可更新 · 按 u", app.mod_updates.len())
         } else {
             format!("{} update(s) · press u", app.mod_updates.len())
         }
@@ -805,7 +832,7 @@ fn quick_actions(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         return;
     }
 
-    let items: [(&str, &str, Color, QuickAction); 6] = [
+    let items: [(&str, &str, Color, QuickAction); 8] = [
         (
             "n",
             lang.pick("Download MC", "下载版本"),
@@ -823,6 +850,13 @@ fn quick_actions(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             lang.pick("Modrinth", "探索 Modrinth"),
             p.cyan,
             QuickAction::SearchMods,
+        ),
+        ("C", "CurseForge", p.orange, QuickAction::CurseForge),
+        (
+            "5",
+            lang.pick("Accounts", "管理账号"),
+            p.cyan,
+            QuickAction::Accounts,
         ),
         (
             "t",
@@ -2456,9 +2490,108 @@ fn push_content_hints(lines: &mut Vec<Line<'static>>, hints: &[(&str, &str, Colo
 // ── accounts ──────────────────────────────────────────────────────
 
 fn accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    if app.accounts.is_empty() {
+        account_onboarding(frame, app, area, t);
+        return;
+    }
     let (left, right) = split_master_detail(area, 40);
     list_accounts(frame, app, left, t);
     account_detail(frame, app, right, t);
+}
+
+/// With no account there is no selection to inspect. Show one set of choices,
+/// rather than a blank list and a second, contradictory "select an account".
+fn account_onboarding(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let lang = app.lang();
+    let p = theme::palette();
+    let block = panel(
+        lang.pick("ACCOUNTS · No accounts yet", "账号 · 还没有账号"),
+        p.gold,
+        true,
+        t,
+        p.surface,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let has_instance = app.current_version().is_some();
+    let choices = [
+        (
+            "m",
+            "Microsoft",
+            lang.pick(
+                "Browser or device code · approved client required",
+                "浏览器或设备码 · 需要获批的客户端",
+            ),
+            p.cyan,
+        ),
+        (
+            "a",
+            lang.pick("Offline", "离线档案"),
+            lang.pick(
+                "Local play · not a verified identity",
+                "本地游玩 · 不具备正版身份",
+            ),
+            p.gold,
+        ),
+        (
+            "y",
+            lang.pick("External", "外置账号"),
+            if has_instance {
+                lang.pick(
+                    "Trusted provider · active instance only",
+                    "仅绑定当前实例 · 核对提供方后登录",
+                )
+            } else {
+                lang.pick(
+                    "Select an instance first: 2 → v",
+                    "先在 2 选择实例并按 v 设为当前",
+                )
+            },
+            if has_instance { p.purple } else { p.text_dim },
+        ),
+    ];
+    let spacious = inner.height >= 8;
+    let mut lines = vec![];
+    for (key, title, help, color) in choices {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {key} "),
+                Style::default()
+                    .fg(p.text)
+                    .bg(p.surface_hi)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {title}"),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        if inner.height >= 6 {
+            lines.push(Line::styled(
+                format!(
+                    "     {}",
+                    theme::truncate_width(help, inner.width.saturating_sub(5) as usize)
+                ),
+                Style::default().fg(p.text_dim),
+            ));
+        }
+        if spacious {
+            lines.push(Line::from(""));
+        }
+    }
+    if inner.height >= 11 {
+        lines.push(Line::styled(
+            lang.pick(
+                "Never send a password or device code in chat.",
+                "不要把密码或设备码发到聊天中。",
+            ),
+            Style::default().fg(p.gold),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(p.surface)),
+        inner,
+    );
 }
 
 fn list_accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
@@ -2473,21 +2606,6 @@ fn list_accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if app.accounts.is_empty() {
-        empty_state(
-            frame,
-            area,
-            "◉",
-            lang.pick("No accounts yet", "还没有账号"),
-            &[
-                lang.pick("Press a to add an offline profile.", "按 a 添加离线档案。"),
-                lang.pick("Press m for Microsoft login.", "按 m 使用 Microsoft 登录。"),
-            ],
-            p.gold,
-            t,
-        );
-        return;
-    }
     let items: Vec<ListItem> = app
         .accounts
         .iter()
@@ -2499,7 +2617,9 @@ fn list_accounts(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
             } else {
                 p.surface
             };
-            let max = inner.width.saturating_sub(18) as usize;
+            let max = inner.width.saturating_sub(
+                5 + theme::display_width(account_kind_label(lang, &row.kind)).max(5) as u16,
+            ) as usize;
             let line = Line::from(vec![
                 Span::styled(
                     if row.default { " ● " } else { " ○ " },
@@ -2559,7 +2679,14 @@ fn account_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let p = theme::palette();
     let lang = app.lang();
     let block = panel(
-        lang.pick("ACCOUNT DETAIL", "账号详情"),
+        format!(
+            "{} · {}",
+            lang.pick("ACCOUNT DETAIL", "账号详情"),
+            theme::truncate_width(
+                app.settings.active_version.as_deref().unwrap_or("—"),
+                area.width.saturating_sub(21) as usize
+            )
+        ),
         p.gold,
         true,
         t,
@@ -2573,10 +2700,14 @@ fn account_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             area,
             "◉",
             lang.pick("Select an account", "选择一个账号"),
-            &[lang.pick(
-                "Set a default, add an offline name, or sign in.",
-                "设为默认、添加离线名称或登录。",
-            )],
+            &[
+                lang.pick(
+                    "m  Microsoft · browser / device",
+                    "m  微软 · 浏览器 / 设备码",
+                ),
+                lang.pick("y  External · instance only", "y  外置 · 仅当前实例"),
+                lang.pick("a  Offline · local play", "a  离线 · 本地游玩"),
+            ],
             p.gold,
             t,
         );
@@ -2586,7 +2717,7 @@ fn account_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let mut lines = vec![
         Line::from(vec![
             Span::styled(
-                row.username.clone(),
+                theme::truncate_width(&row.username, inner.width.saturating_sub(14) as usize),
                 Style::default()
                     .fg(theme::mix(p.gold, p.text, 0.2))
                     .bg(p.surface)
@@ -2645,20 +2776,32 @@ fn account_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             ),
             Style::default().fg(p.text_faint).bg(p.surface),
         )]));
+    } else if row.kind == "yggdrasil" {
+        if let Some(server) = &row.provider {
+            lines.push(Line::from(theme::truncate_width(
+                server,
+                inner.width as usize,
+            )));
+        }
+        lines.push(Line::from(
+            lang.pick("Instance only · not Microsoft", "仅限绑定实例，非微软账号"),
+        ));
+        lines.push(Line::from(
+            lang.pick("Y: unbind active instance", "Y：解绑当前活跃实例"),
+        ));
     } else {
-        lines.push(Line::from(vec![
-            Span::styled("◆ ", Style::default().fg(p.green).bg(p.surface)),
-            Span::styled(
-                lang.pick(
-                    "Offline accounts cannot join servers that require authentication.",
-                    "离线账号无法加入要求正版认证的服务器。",
-                ),
-                Style::default().fg(p.text_dim).bg(p.surface),
+        lines.push(Line::from(Span::styled(
+            lang.pick(
+                "Offline · no online-mode servers",
+                "离线档案无法加入正版验证服",
             ),
-        ]));
+            Style::default().fg(p.text_dim).bg(p.surface),
+        )));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
+        solid_badge("y/Y", p.cyan),
+        Span::raw(lang.pick(" bind/unbind  ", " 绑定/解绑  ")),
         solid_badge("d", p.gold),
         Span::styled(
             lang.pick(" default  ", " 设为默认  "),
@@ -6075,6 +6218,7 @@ fn short_bytes(size: u64) -> String {
 fn account_kind_label(lang: Lang, kind: &str) -> &'static str {
     match kind {
         "msa" => lang.pick("MSA", "微软"),
+        "yggdrasil" => lang.pick("EXT", "外置"),
         _ => lang.pick("OFFLINE", "离线"),
     }
 }

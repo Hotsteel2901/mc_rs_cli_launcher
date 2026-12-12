@@ -10,6 +10,20 @@ use std::time::{Duration, Instant};
 use crate::http;
 use crate::util;
 
+/// Java discovery and installer processors also spawn Java, not only the game.
+pub(crate) fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(path);
+    for name in [
+        "MC_LAUNCHER_CF_API_KEY",
+        "CURSEFORGE_API_KEY",
+        "HOT_RS_FIXTURE_ORIGIN",
+        "MC_LAUNCHER_CF_API_BASE",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
 const MOJANG_JAVA_MANIFEST: &str =
     "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
 
@@ -56,7 +70,7 @@ pub fn java_major(java_path: &str) -> Option<u32> {
 }
 
 fn probe_java_major(java_path: &str) -> Option<u32> {
-    let output = Command::new(java_path).arg("-version").output().ok()?;
+    let output = command(java_path).arg("-version").output().ok()?;
 
     if !output.status.success() {
         return None;
@@ -686,7 +700,7 @@ pub fn inspect_java(path: &str, origin: JavaOrigin) -> JavaInfo {
         info.major = major_from_version(&info.version);
     }
     if info.major.is_none() {
-        if let Ok(output) = Command::new(path).arg("-version").output() {
+        if let Ok(output) = command(path).arg("-version").output() {
             let text = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&output.stderr),

@@ -85,12 +85,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.104"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
-
-[[package]]
 name = "async-broadcast"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1040,7 +1034,7 @@ dependencies = [
 name = "hot-rs-launcher"
 version = "2.9.0"
 dependencies = [
- "anyhow",
+ "base64",
  "clap",
  "clap_complete",
  "crossterm",
@@ -1063,11 +1057,14 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "unicode-segmentation",
+ "unicode-width 0.2.0",
  "ureq",
  "url",
  "webbrowser",
  "which",
  "winreg",
+ "zeroize",
  "zip",
 ]
 

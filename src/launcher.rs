@@ -1,7 +1,7 @@
 //! Minecraft game launcher — classpath construction, JVM args, process launch.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::auth::MicrosoftAuth;
@@ -384,7 +384,14 @@ impl MinecraftLauncher {
             .unwrap_or("00000000-0000-0000-0000-000000000000")
             .to_string();
 
-        let access_token = if acc_type == "msa" {
+        let access_token = if acc_type == "yggdrasil" {
+            let token = crate::yggdrasil::ensure_session(&mut self.accounts, account_data)?;
+            username = account_data["username"]
+                .as_str()
+                .ok_or("Missing external profile")?
+                .to_owned();
+            token
+        } else if acc_type == "msa" {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -402,10 +409,9 @@ impl MinecraftLauncher {
                     .unwrap_or("")
                     .to_string();
 
-                if !auth.try_refresh(&refresh) {
-                    return Err(AppError::Generic(
-                        "Token refresh failed. Run 'login' again to re-authenticate.".into(),
-                    ));
+                auth.try_refresh(&refresh)?;
+                if !user_uuid.replace('-', "").eq_ignore_ascii_case(&auth.uuid) {
+                    return Err("[refresh] Player identity changed. Sign in again.".into());
                 }
 
                 // Update account_data in memory with new token
@@ -471,6 +477,16 @@ impl MinecraftLauncher {
             }
         });
 
+        let external_agent = if account_data["type"] == "yggdrasil" {
+            Some(crate::yggdrasil::agent_arg(
+                &self.game_dir,
+                version.as_deref().ok_or("Need an instance")?,
+                &account_data,
+                dry_run,
+            )?)
+        } else {
+            None
+        };
         // A dry run must not refresh tokens or otherwise touch the network for
         // account state; it only needs the resolved command line.
         let (acc_type, username, user_uuid, access_token) = if dry_run {
@@ -830,6 +846,8 @@ impl MinecraftLauncher {
                 "${user_type}",
                 if acc_type == "msa" {
                     "msa".into()
+                } else if acc_type == "yggdrasil" {
+                    "mojang".into()
                 } else {
                     "legacy".into()
                 },
@@ -901,7 +919,7 @@ impl MinecraftLauncher {
 
         for arg in jvm_args.iter().chain(game_args.iter()) {
             if arg.contains("${") {
-                crate::debug_msg!("Unresolved token: {}", arg);
+                crate::debug_msg!("Unresolved placeholder (argument hidden)");
             }
         }
 
@@ -931,6 +949,18 @@ impl MinecraftLauncher {
             game_args.push("--fullscreen".into());
         }
 
+        if let Some(agent) = external_agent {
+            if jvm_args
+                .iter()
+                .any(|s| s.starts_with("-javaagent:") || s.starts_with("-Dauthlibinjector."))
+            {
+                return Err("Refusing conflicting agents for an external identity.".into());
+            }
+            jvm_args.insert(0, agent);
+            if !dry_run {
+                jvm_args.insert(1, crate::yggdrasil::prefetched(&account_data)?);
+            }
+        }
         // Ensure -cp is present
         if !jvm_args.iter().any(|a| a == "-cp" || a == "-classpath") {
             jvm_args.push("-cp".into());
@@ -991,7 +1021,7 @@ impl MinecraftLauncher {
 
         crate::success!("Starting Minecraft...\n");
 
-        let mut child = Command::new(&java_path)
+        let mut child = java::command(&java_path)
             .args(&cmd_parts[1..]) // Skip java path since it's in Command::new
             .current_dir(&version_game_dir)
             .stdin(Stdio::inherit())

@@ -7,6 +7,7 @@ mod account;
 mod asset_import;
 mod auth;
 mod content;
+mod curseforge;
 mod diagnose;
 mod discover;
 mod error;
@@ -32,6 +33,7 @@ mod update;
 mod util;
 mod verify;
 mod version;
+mod yggdrasil;
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -207,11 +209,16 @@ fn build_cli() -> Command {
         .disable_version_flag(true)
         .version(env!("CARGO_PKG_VERSION"))
         .about(
-            "Hot-RS-Launcher -- a Rust Minecraft launcher: Microsoft + offline + \
-             Fabric/Forge/NeoForge + Modrinth mods + optional TUI",
+            "Hot-RS-Launcher -- a Rust Minecraft launcher: Microsoft, instance-bound external or offline accounts; \
+             Fabric/Quilt/Forge/NeoForge, Modrinth, CurseForge and optional terminal UI",
         )
         .after_help(
             "Examples:\n  \
+             hot-rs-launcher tui --lang en --mode guided --no-splash\n  \
+             hot-rs-launcher tui --lang zh --reduced-motion\n  \
+             hot-rs-launcher login --device-code --check --json  # Offline client check, NOT a sign-in\n  \
+             hot-rs-launcher login-yggdrasil -v 1.21.4    # Trusted provider; instance only\n  \
+             hot-rs-launcher cf-search sodium -v 1.21.4 --loader fabric --json\n  \
              hot-rs-launcher login                       # Microsoft login (browser)\n  \
              hot-rs-launcher login --device-code         # Device code login\n  \
              hot-rs-launcher offline Steve               # Offline mode\n  \
@@ -240,7 +247,7 @@ fn build_cli() -> Command {
              hot-rs-launcher logout                      # Clear saved session\n  \
              hot-rs-launcher list-java                   # Show detected Java runtimes\n  \
              hot-rs-launcher install-java --java-major 21\n  \
-             hot-rs-launcher remove-version -v 1.20.1 --keep-saves\n  \
+             hot-rs-launcher remove-version -v 1.20.1 --keep-saves --dry-run\n  \
              hot-rs-launcher rename-version -v 1.21.4 --name my-pack\n  \
              hot-rs-launcher export-modpack -v 1.21.4 -o pack.mrpack\n  \
              hot-rs-launcher import-modpack pack.mrpack\n  \
@@ -291,7 +298,7 @@ fn build_cli() -> Command {
                 .value_parser(["fabric", "quilt", "forge", "neoforge"]),
         )
         .arg(arg!(--"loader-version" <VERSION> "Specific loader version ID"))
-        .arg(arg!(--"mod-version" <ID> "Specific mod version ID"))
+        .arg(arg!(--"mod-version" <ID> "Modrinth version ID or CurseForge file ID"))
         .arg(
             arg!(-r --ram <RAM> "RAM allocation, 128M-64G (e.g. 4G, 2048M)")
                 .value_parser(parse_ram)
@@ -331,9 +338,13 @@ fn build_cli() -> Command {
             arg!(--theme <THEME> "TUI color theme: emerald, catppuccin, tokyo, nord, classic")
                 .value_parser(["emerald", "catppuccin", "tokyo", "nord", "classic"]),
         )
+        .arg(arg!(--lang <LANG> "TUI language: English or simplified Chinese").value_parser(["en", "zh"]))
+        .arg(arg!(--"no-splash" "Skip the TUI intro for this session").action(ArgAction::SetTrue))
+        .arg(arg!(--"reduced-motion" "Reduce TUI animation and skip the intro").action(ArgAction::SetTrue))
         .arg(arg!(--reset "Reset per-instance launch overrides (config)").action(ArgAction::SetTrue))
         .arg(arg!(--notes <TEXT> "Optional note saved on the instance (config)"))
-        .arg(arg!(--"device-code" "Use device code login").action(ArgAction::SetTrue))
+        .arg(arg!(--check "Validate Microsoft client settings offline").action(ArgAction::SetTrue))
+        .arg(arg!(--"device-code" "Microsoft device flow (requires an approved public client)").action(ArgAction::SetTrue))
         .arg(
             arg!(--limit <N> "Max search results")
                 .value_parser(value_parser!(u32).range(1..=100))
@@ -360,7 +371,7 @@ fn build_cli() -> Command {
                 .value_parser(parse_server_arg),
         )
         .arg(
-            arg!(--"dry-run" "Print the launch command without starting the game")
+            arg!(--"dry-run" "Preview supported actions (play, remove-version, import, ...) without applying")
                 .action(ArgAction::SetTrue),
         )
         .arg(
@@ -383,10 +394,10 @@ fn build_cli() -> Command {
         .arg(arg!(--"cf-api-key" <KEY> "CurseForge API key (also reads MC_LAUNCHER_CF_API_KEY / CURSEFORGE_API_KEY)"))
         .arg(arg!(--"manual-dir" <DIR> "Folder of manually downloaded CurseForge mods to reuse during import"))
         .arg(
-            arg!(--json "Print machine-readable JSON for list commands").action(ArgAction::SetTrue),
+            arg!(--json "Machine-readable output on supported commands").action(ArgAction::SetTrue),
         )
         .arg(
-            arg!(--yes "Confirm destructive operations and auto-install required mod dependencies")
+            arg!(--yes "Confirm requested changes; required for instance removal. May accept Modrinth dependencies")
                 .action(ArgAction::SetTrue),
         )
         .arg(
@@ -404,7 +415,7 @@ fn build_cli() -> Command {
                 .default_value("relevance"),
         )
         .arg(
-            arg!(--category <CAT> "Modrinth category filter (e.g. optimization)")
+            arg!(--category <CAT> "Modrinth category slug or numeric CurseForge category")
                 .value_parser(parse_component),
         )
         .arg(arg!(--browse "Browse popular projects without a query").action(ArgAction::SetTrue))
@@ -438,11 +449,15 @@ fn build_cli() -> Command {
                 .value_parser(["all", "release", "beta"])
                 .default_value("all"),
         )
+        .arg(arg!(--revoke "Invalidate the external session before unbinding"))
+        .arg(arg!(--"cf-kind" <KIND> "CurseForge category").value_parser(["mods","resourcepacks","shaders","modpacks"]))
         // Positional: action
         .arg(
             arg!([ACTION] "Action to perform")
                 .default_value("play")
                 .value_parser([
+                    "cf-search","cf-detail",
+                    "login-yggdrasil","logout-yggdrasil","install-injector",
                     "login",
                     "offline",
                     "play",
@@ -568,7 +583,9 @@ fn reset_sigpipe() {}
 fn main() {
     reset_sigpipe();
     let matches = build_cli().get_matches();
-    crate::log::set_verbose(matches.get_flag("verbose"));
+    let structured_output = matches.get_flag("json");
+    crate::log::set_quiet(structured_output);
+    crate::log::set_verbose(!structured_output && matches.get_flag("verbose"));
     // Must happen before the lazily-built HTTP agent handles its first request.
     if let Some(proxy) = matches.get_one::<String>("proxy") {
         http::set_proxy(Some(proxy)).unwrap_or_else(|error| crate::die!(error));
@@ -682,6 +699,98 @@ fn main() {
         .cloned()
         .unwrap_or_else(|| "all".into());
 
+    if matches!(action.as_str(), "cf-search" | "cf-detail") {
+        if !extra_queries.is_empty()
+            || dry_run
+            || matches.get_flag("check")
+            || matches.get_flag("revoke")
+        {
+            crate::die!("Use one quoted search term or project ID. For a preview use cf-detail without --install.")
+        }
+        curseforge::run(&matches, &game_dir).unwrap_or_else(|e| crate::die!(e));
+        return;
+    }
+    if matches.get_flag("revoke") && action != "logout-yggdrasil" {
+        crate::die!("--revoke only applies to logout-yggdrasil")
+    }
+    if matches!(
+        action.as_str(),
+        "login-yggdrasil" | "logout-yggdrasil" | "install-injector"
+    ) {
+        if !extra_queries.is_empty()
+            || action != "login-yggdrasil" && query.is_some()
+            || json_output
+            || dry_run
+            || matches.get_flag("check")
+        {
+            crate::die!("Use an explicit instance (-v) and no extra arguments. These actions are not available in preview or JSON mode.")
+        }
+        if action == "install-injector" {
+            let path = yggdrasil::injector(&game_dir, false).unwrap_or_else(|e| crate::die!(e));
+            println!(
+                "Verified {} · SHA-256 {}",
+                path.display(),
+                yggdrasil::SHA256
+            );
+            return;
+        }
+        let id = mc_version
+            .as_deref()
+            .unwrap_or_else(|| crate::die!("Specify the target instance with -v."));
+        let result = if action == "login-yggdrasil" {
+            yggdrasil::login(&game_dir, id, query.as_deref())
+        } else {
+            yggdrasil::logout(&game_dir, id, matches.get_flag("revoke"))
+        };
+        println!("{}", result.unwrap_or_else(|e| crate::die!(e)));
+        return;
+    }
+    if action == "accounts" && json_output {
+        println!(
+            "{}",
+            account::AccountManager::public_metadata(&game_dir).unwrap_or_else(|e| crate::die!(e))
+        );
+        return;
+    }
+    if matches.get_flag("check") {
+        if action != "login" {
+            crate::die!("--check applies to login only")
+        }
+        let report = auth::preflight(device_code);
+        if json_output {
+            println!("{report}")
+        } else {
+            println!(
+                "Microsoft · offline check only: {}",
+                report["hint"].as_str().unwrap_or_default()
+            )
+        }
+        if report["client_id_format_valid"] != true {
+            std::process::exit(1)
+        }
+        return;
+    }
+    if action == "login" && json_output {
+        crate::die!(
+            "Run login --check --json for a local check. Interactive login does not emit JSON."
+        )
+    }
+    if matches!(action.as_str(), "remove-version" | "delete-version") {
+        if query.is_some() && mc_version.is_some() && query != mc_version
+            || !extra_queries.is_empty()
+        {
+            crate::die!("Specify one unambiguous instance ID.")
+        }
+        let id = instance_arg(&query, &mc_version);
+        if !dry_run && !assume_yes {
+            crate::die!(
+                "Refusing to remove an instance without --yes.",
+                "Preview with --dry-run. Add --keep-saves or --keep-mods if needed."
+            )
+        }
+        cmd_remove_version(&game_dir, &id, keep_saves, keep_mods, dry_run, json_output);
+        return;
+    }
     // Resolve source mode: manual > auto-detect
     let manual_mode = if official_flag && bmcl_flag {
         crate::die!("Cannot use both --official and --bmcl.");
@@ -912,10 +1021,6 @@ fn main() {
         "download" => cmd_download(&mut launcher, mc_version.as_deref(), no_assets),
         "list-java" => cmd_list_java(&game_dir, mc_version.clone(), json_output),
         "install-java" => cmd_install_java(&game_dir, java_major, threads),
-        "remove-version" | "delete-version" => {
-            let id = instance_arg(&query, &mc_version);
-            cmd_remove_version(&game_dir, &id, keep_saves, keep_mods);
-        }
         "rename-version" => {
             let from = instance_arg(&query, &mc_version);
             let to = new_name.clone().unwrap_or_else(|| {
@@ -1236,7 +1341,7 @@ fn main() {
             }
 
             let options = crate::launcher::LaunchOptions {
-                version: mc_version.clone(),
+                version: effective_target,
                 ram_mb: eff_ram,
                 loader: eff_loader,
                 width: eff_width,
@@ -1319,7 +1424,9 @@ fn main() {
                 theme: theme_arg,
                 max_speed: max_speed_arg,
                 chunked: no_chunked.then_some(false),
-                no_splash: false,
+                no_splash: matches.get_flag("no-splash"),
+                language: matches.get_one::<String>("lang").cloned(),
+                reduced_motion: matches.get_flag("reduced-motion"),
             };
             tui::run(launcher, bootstrap)
                 .unwrap_or_else(|e| crate::die!(format!("TUI error: {e}")));
@@ -1386,6 +1493,9 @@ fn cmd_accounts(launcher: &MinecraftLauncher) {
         let acc_type = acc["type"].as_str().unwrap_or("?");
         let username = acc["username"].as_str().unwrap_or("?");
         println!("  [{}] {}{}", acc_type, username, is_default);
+        if acc_type == "yggdrasil" {
+            println!("      {} · {}", acc["instance"], acc["provider"]);
+        }
 
         if acc_type == "msa" {
             let now = SystemTime::now()
@@ -3361,7 +3471,13 @@ fn cmd_delete_resourcepack(game_dir: &std::path::Path, mc_version: Option<String
 }
 
 fn cmd_play(launcher: &mut MinecraftLauncher, options: crate::launcher::LaunchOptions) {
-    let account = launcher.accounts.get_default();
+    let account = launcher
+        .accounts
+        .for_instance(
+            options.version.as_deref().unwrap_or_default(),
+            options.dry_run,
+        )
+        .unwrap_or_else(|e| crate::die!(e));
     if account.is_none() && !options.dry_run {
         crate::die!(
             "No saved account. Run 'login' or 'offline <name>' first.",
@@ -3382,7 +3498,7 @@ fn instance_arg(query: &Option<String>, mc_version: &Option<String>) -> String {
         .unwrap_or_else(|| {
             crate::die!(
                 "Specify the instance id.",
-                "Example: hot-rs-launcher remove-version -v 1.20.1 --keep-saves"
+                "Example: hot-rs-launcher remove-version -v 1.20.1 --keep-saves --dry-run"
             )
         })
 }
@@ -3508,12 +3624,39 @@ fn cmd_install_java(game_dir: &std::path::Path, major: Option<u32>, threads: usi
     crate::info!("Use it with: hot-rs-launcher play --java {}", path);
 }
 
-fn cmd_remove_version(game_dir: &std::path::Path, id: &str, keep_saves: bool, keep_mods: bool) {
+fn cmd_remove_version(
+    game_dir: &std::path::Path,
+    id: &str,
+    keep_saves: bool,
+    keep_mods: bool,
+    dry_run: bool,
+    json: bool,
+) {
     let manager = InstanceManager::new(game_dir);
+    if dry_run {
+        let target = manager
+            .removal_target(id)
+            .unwrap_or_else(|e| crate::die!(e));
+        let summary = serde_json::json!({"dry_run":true,"id":id,"target":target,"keep_saves":keep_saves,"keep_mods":keep_mods,"size_before":instance::dir_size(&target)});
+        if json {
+            println!("{summary}")
+        } else {
+            println!("Preview only: {summary}")
+        }
+        return;
+    }
     crate::log::header(&format!("Remove Instance {}", id));
     let report = manager
         .remove(id, keep_saves, keep_mods)
         .unwrap_or_else(|e| crate::die!(format!("Remove failed: {e}")));
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"dry_run":false,"id":id,"removed":report.removed,"kept":report.kept,"freed_bytes":report.freed_bytes})
+        );
+        sync_active_version(game_dir, id, None);
+        return;
+    }
     for entry in &report.removed {
         println!("  removed: {}", entry);
     }
@@ -5154,6 +5297,7 @@ mod cli_tests {
             vec!["--max-speed", "invalid"],
             vec!["--mode", "invalid"],
             vec!["--theme", "invalid"],
+            vec!["tui", "--lang", "invalid"],
         ] {
             assert!(build_cli()
                 .try_get_matches_from(std::iter::once("hot-rs-launcher").chain(args))

@@ -3,7 +3,6 @@
 use crate::error::{AppError, AppResult};
 use crate::{java, util, version::VersionManager};
 use std::path::Path;
-use std::process::Command;
 
 pub fn install_profile(
     game_dir: &Path,
@@ -55,7 +54,7 @@ pub fn install_profile(
     }
     drop(archive);
     crate::info!("Running {loader} installer and its processors; this may take several minutes...");
-    let status = Command::new(java)
+    let status = java::command(java)
         .arg("-jar")
         .arg(&installer)
         .arg("--installClient")

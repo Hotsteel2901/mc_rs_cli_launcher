@@ -321,12 +321,18 @@ fn event_loop(
     tx: &jobs::EventSender,
 ) -> Result<(), String> {
     let mut suspended: Option<app::SuspendTask> = None;
-    let mut last_input = Instant::now();
+    let mut dirty = true;
+    let mut last_draw = Instant::now();
+    let mut compact = false;
+    let colors = theme::TerminalColors::detect();
     loop {
         app.tick();
         for _ in 0..256 {
             match rx.try_recv() {
-                Ok(event) => app.handle_backend(event),
+                Ok(event) => {
+                    app.handle_backend(event);
+                    dirty = true;
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             }
@@ -335,23 +341,52 @@ fn event_loop(
             break;
         }
 
-        session
-            .terminal
-            .draw(|frame| ui::render(frame, app))
-            .map_err(|e| format!("Cannot draw TUI: {e}"))?;
-
-        // Full frame rate only while something animates or right after input;
-        // an idle dashboard settles to ~8 FPS instead of 30.
-        let frame_wait = if app.settings.reduced_motion {
-            Duration::from_millis(100)
-        } else if app.wants_fast_frames() || last_input.elapsed() < Duration::from_millis(1500) {
-            Duration::from_millis(33)
+        // A redraw writes cursor/reset sequences even when the diff is empty.
+        // Wake immediately on user input; only sample the clock at 1 Hz while idle.
+        let animated = app.wants_fast_frames() || !app.particles.is_empty();
+        if dirty || animated || last_draw.elapsed() >= Duration::from_secs(1) {
+            session
+                .terminal
+                .draw(|frame| {
+                    let rect = frame.area();
+                    compact = rect.width < 52 || rect.height < 16;
+                    ui::render(frame, app);
+                    colors.apply(frame.buffer_mut());
+                })
+                .map_err(|e| format!("Cannot draw TUI: {e}"))?;
+            dirty = false;
+            last_draw = Instant::now();
+        }
+        let frame_wait = if animated {
+            Duration::from_millis(if app.settings.reduced_motion { 95 } else { 33 })
         } else {
-            Duration::from_millis(120)
+            Duration::from_millis(150)
+                .min(Duration::from_secs(1).saturating_sub(last_draw.elapsed()))
         };
         if event::poll(frame_wait).map_err(|e| format!("Input error: {e}"))? {
-            last_input = Instant::now();
-            match event::read().map_err(|e| format!("Input error: {e}"))? {
+            let input = event::read().map_err(|e| format!("Input error: {e}"))?;
+            if matches!(input,Event::Mouse(mouse) if mouse.kind==event::MouseEventKind::Moved) {
+                continue;
+            }
+            dirty = true;
+            if compact {
+                // Never dispatch destructive shortcuts, pasted paths, or a hidden dialog.
+                if let Event::Key(key) = input {
+                    if key.kind != KeyEventKind::Release {
+                        match key.code {
+                            event::KeyCode::Char('q')
+                                if !app.job.as_ref().is_some_and(|j| j.is_running()) =>
+                            {
+                                app.request_quit()
+                            }
+                            event::KeyCode::Char('c') => app.cancel_job(),
+                            _ => {}
+                        }
+                    }
+                }
+                continue;
+            }
+            match input {
                 Event::Key(key) => {
                     if key.kind != KeyEventKind::Release {
                         if let AppCommand::Suspend(task) = app.handle_key(key) {

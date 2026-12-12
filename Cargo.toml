@@ -7,6 +7,10 @@ authors = ["Hotsteel2901"]
 license = "GPL-3.0-only"
 
 [dependencies]
+base64 = "0.22"
+unicode-width = "0.2"
+unicode-segmentation = "1"
+zeroize = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 ureq = { version = "2", features = ["json"] }
@@ -26,7 +30,7 @@ glob = "0.3"
 dirs = "5"
 hex = "0.4"
 thiserror = "1"
-anyhow = "1"
+
 indicatif = "0.17"
 keyring = "2"
 tempfile = "3"
