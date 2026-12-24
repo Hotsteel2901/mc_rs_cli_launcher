@@ -2,7 +2,7 @@
 
 mod modals;
 mod screens;
-mod widgets;
+pub(super) mod widgets;
 
 use std::cell::RefCell;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +15,6 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Sparkline};
 use ratatui::Frame;
 
 use crate::tui::app::{App, ContentKind, JobView, LogLine, MouseAction, Screen, SearchFocus};
-use crate::tui::config::UxMode;
 use crate::tui::i18n;
 use crate::tui::jobs::LogLevel;
 use crate::tui::theme;
@@ -136,7 +135,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let footer_area = chunks[index];
 
     render_header(frame, app, header_area, t);
-    render_rule(frame, rule_area);
+    render_context(frame, app, rule_area);
     if let Some(tabs) = tabs_area {
         render_tabs(frame, app, tabs);
     }
@@ -177,173 +176,98 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
     let p = theme::palette();
     let lang = app.lang();
     frame.render_widget(Block::default().style(Style::default().bg(p.surface)), area);
-    let left_width = if area.width >= 100 {
-        38
-    } else if area.width >= 72 {
-        32
+    let base = Style::default().fg(p.text).bg(p.surface);
+    let bold = base.add_modifier(Modifier::BOLD);
+    let accent = screen_color(app.screen);
+    let [brand, page, account, palette] = Layout::horizontal([
+        Constraint::Length(if area.width >= 76 { 24 } else { 10 }),
+        Constraint::Min(10),
+        Constraint::Length(if area.width >= 76 { 22 } else { 15 }),
+        Constraint::Length(10),
+    ])
+    .areas(area);
+    let name = if area.width >= 76 {
+        format!(" Hot-RS-Launcher {}", env!("CARGO_PKG_VERSION"))
     } else {
-        area.width.saturating_sub(24).max(14)
+        " Hot-RS".into()
     };
-    let right_width = if area.width >= 100 {
-        48
+    frame.render_widget(Paragraph::new(name).style(bold.fg(p.bg).bg(p.green)), brand);
+    let page_name = if app.search.open {
+        lang.pick("Discover", "发现")
     } else {
-        area.width.saturating_sub(left_width).saturating_sub(1)
+        app.screen.title(lang)
     };
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(left_width),
-            Constraint::Min(0),
-            Constraint::Length(right_width),
-        ])
-        .split(area);
-
-    let mode = app.ux_mode();
-    let mode_color = match mode {
-        UxMode::Guided => p.gold,
-        UxMode::Standard => p.cyan,
-        UxMode::Expert => p.purple,
+    frame.render_widget(
+        Paragraph::new(format!("  {}  {}", app.screen.icon(), page_name)).style(bold.fg(accent)),
+        page,
+    );
+    let user = if app.current_account().is_some() {
+        account_name(app)
+    } else {
+        lang.pick("no account", "无账号").into()
     };
-    let mut brand_spans = vec![
-        Span::styled(
-            " ◆ ",
-            Style::default()
-                .fg(p.green)
-                .bg(p.surface)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "Hot-RS",
-            Style::default()
-                .fg(p.text)
-                .bg(p.surface)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("-Launcher", Style::default().fg(p.text_dim).bg(p.surface)),
-    ];
-    if left_width >= 30 {
-        brand_spans.push(Span::styled(
-            format!(" v{}", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(p.text_faint).bg(p.surface),
-        ));
-    }
-    if left_width >= 36 {
-        brand_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
-        brand_spans.push(badge(mode.badge(lang), mode_color, p.surface));
-    }
     frame.render_widget(
-        Paragraph::new(Line::from(brand_spans)).style(Style::default().bg(p.surface)),
-        chunks[0],
+        Paragraph::new(format!(
+            "● {}  ",
+            theme::truncate_width(&user, account.width.saturating_sub(4) as usize)
+        ))
+        .alignment(Alignment::Right)
+        .style(base.fg(p.gold)),
+        account,
     );
-
-    // Center active instance context pill on wider terminals
-    if chunks[1].width >= 14 {
-        let mut mid = Vec::new();
-        if let Some(version) = app.settings.active_version.as_deref() {
-            mid.push(Span::styled(
-                "● ",
-                Style::default().fg(p.cyan).bg(p.surface),
-            ));
-            mid.push(Span::styled(
-                theme::truncate_width(version, 18),
-                Style::default()
-                    .fg(p.text)
-                    .bg(p.surface)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            if let Some(loader) = app.active_loader() {
-                mid.push(Span::styled(
-                    format!(" · {loader}"),
-                    Style::default().fg(p.purple).bg(p.surface),
-                ));
-            }
-        } else {
-            mid.push(Span::styled(
-                lang.pick("CLI-ONLY · no instance", "纯终端 · 暂无实例"),
-                Style::default().fg(p.text_faint).bg(p.surface),
-            ));
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(mid))
-                .alignment(Alignment::Center)
-                .style(Style::default().bg(p.surface)),
-            chunks[1],
-        );
-    }
-
-    let has_account = app.current_account().is_some();
-    let mut right: Vec<Span<'static>> = vec![
-        Span::styled(
-            if has_account { "● " } else { "○ " },
-            Style::default()
-                .fg(if has_account { p.green } else { p.red })
-                .bg(p.surface),
-        ),
-        Span::styled(
-            if has_account {
-                theme::truncate_width(&account_name(app), 16)
-            } else {
-                lang.pick("no account", "无账号").to_string()
-            },
-            Style::default()
-                .fg(if has_account { p.text } else { p.text_dim })
-                .bg(p.surface)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
-    if area.width >= 76 {
-        right.push(Span::styled(
-            format!(
-                "  ·  {}",
-                match app.settings.source.as_str() {
-                    "official" => lang.pick("official", "官方"),
-                    "bmcl" => "BMCL",
-                    _ => lang.pick("auto", "自动"),
-                }
-            ),
-            Style::default().fg(p.text_faint).bg(p.surface),
-        ));
-    }
-    if area.width >= 88 {
-        right.push(Span::styled("  ", Style::default().bg(p.surface)));
-        right.push(Span::styled(
-            " ⌘ Ctrl+P ",
-            Style::default()
-                .fg(p.cyan)
-                .bg(p.surface_hi)
-                .add_modifier(Modifier::BOLD),
-        ));
-        let palette_w = 11u16.min(chunks[2].width);
-        register_mouse(
-            Rect {
-                x: chunks[2].x + chunks[2].width.saturating_sub(palette_w),
-                y: chunks[2].y,
-                width: palette_w,
-                height: 1,
-            },
-            MouseAction::OpenPalette,
-        );
-    }
+    register_mouse(account, MouseAction::Nav(Screen::Accounts));
     frame.render_widget(
-        Paragraph::new(Line::from(right))
-            .alignment(Alignment::Right)
-            .style(Style::default().bg(p.surface)),
-        chunks[2],
+        Paragraph::new(" Ctrl+P ")
+            .alignment(Alignment::Center)
+            .style(bold.fg(p.cyan).bg(p.surface_hi)),
+        palette,
     );
+    register_mouse(palette, MouseAction::OpenPalette);
 }
 
-/// Calm, architectural hairline separator tinted with the active theme accent.
-fn render_rule(frame: &mut Frame, area: Rect) {
+fn render_context(frame: &mut Frame, app: &App, area: Rect) {
     let p = theme::palette();
-    let width = area.width as usize;
-    let mut spans = Vec::with_capacity(width);
-    for index in 0..width {
-        let pos = index as f64 / width.max(1) as f64;
-        let accent = theme::mix(p.green, p.cyan, pos);
-        let color = theme::mix(p.border, accent, 0.28);
-        spans.push(Span::styled("─", Style::default().fg(color).bg(p.bg)));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let lang = app.lang();
+    let base = Style::default().fg(p.text_dim).bg(p.surface_alt);
+    let [actions, context, status] = Layout::horizontal([
+        Constraint::Length(if area.width >= 76 { 24 } else { 14 }),
+        Constraint::Min(12),
+        Constraint::Length(if area.width >= 76 { 24 } else { 14 }),
+    ])
+    .areas(area);
+    frame.render_widget(
+        Paragraph::new(lang.pick(" F2  Actions", " F2  全部操作")).style(base.fg(p.cyan)),
+        actions,
+    );
+    let version = app
+        .settings
+        .active_version
+        .as_deref()
+        .unwrap_or(lang.pick("No instance", "暂无实例"));
+    let loader = app.active_loader().unwrap_or_default();
+    frame.render_widget(
+        Paragraph::new(format!(
+            "  {}  {}",
+            theme::truncate_width(version, context.width.saturating_sub(4) as usize),
+            loader
+        ))
+        .style(base),
+        context,
+    );
+    register_mouse(context, MouseAction::Nav(Screen::Versions));
+    let info = if area.width >= 76 {
+        format!(
+            "{}  /  {}  ",
+            app.settings.source,
+            app.ux_mode().label(lang)
+        )
+    } else {
+        format!("{}  ", app.ux_mode().badge(lang))
+    };
+    frame.render_widget(
+        Paragraph::new(info).alignment(Alignment::Right).style(base),
+        status,
+    );
 }
 
 fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
@@ -425,68 +349,18 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
 fn render_sidebar(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
     let p = theme::palette();
     let lang = app.lang();
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(p.border).bg(p.surface))
-        .style(Style::default().fg(p.text).bg(p.surface));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width < 8 || inner.height < 8 {
-        return;
-    }
-
-    let show_brand = inner.height >= 17;
-    let brand_height = if show_brand { 3 } else { 0 };
-    let footer_height = if inner.height >= 15 { 4 } else { 0 };
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(brand_height),
-            Constraint::Min(9),
-            Constraint::Length(footer_height),
-        ])
-        .split(inner);
-
-    if show_brand {
-        let brand_lines = vec![
-            Line::from(vec![
-                Span::styled(
-                    " ◈ ",
-                    Style::default()
-                        .fg(p.green)
-                        .bg(p.surface)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "HOT-RS",
-                    Style::default()
-                        .fg(p.text)
-                        .bg(p.surface)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" CLI", Style::default().fg(p.cyan).bg(p.surface)),
-            ]),
-            Line::from(vec![Span::styled(
-                format!("   {}", lang.pick("terminal-native", "纯终端启动器")),
-                Style::default().fg(p.text_faint).bg(p.surface),
-            )]),
-            Line::from(vec![Span::styled(
-                "─".repeat(inner.width as usize),
-                Style::default()
-                    .fg(theme::mix(p.border, p.surface, 0.35))
-                    .bg(p.surface),
-            )]),
-        ];
-        frame.render_widget(
-            Paragraph::new(brand_lines).style(Style::default().bg(p.surface)),
-            sections[0],
-        );
-    }
-
+    let inner = area;
+    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), area);
+    let footer_height = if inner.height >= 17 { 4 } else { 0 };
+    let sections = Layout::vertical([
+        Constraint::Length(0),
+        Constraint::Min(9),
+        Constraint::Length(footer_height),
+    ])
+    .split(inner);
     // Grouped modern navigation rail
     let nav_area = sections[1];
-    let show_groups = nav_area.height >= 15;
+    let show_groups = nav_area.height >= 12;
     let groups: [(&str, &[Screen]); 3] = [
         (
             lang.pick("PLAY", "游玩"),
@@ -506,7 +380,7 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect, _t: f64) {
     let bottom = nav_area.y + nav_area.height;
     for (group_idx, (group_label, screens)) in groups.iter().enumerate() {
         if show_groups {
-            if group_idx > 0 && y < bottom && nav_area.height >= 17 {
+            if group_idx > 0 && y < bottom && nav_area.height >= 14 {
                 y += 1;
             }
             if y >= bottom {
@@ -2324,7 +2198,7 @@ mod tests {
         }
         assert!(render_at(&mut app, 100, 30).contains("offline"));
         app.modal = Some(Modal::Login { selected: 0 });
-        assert!(render_at(&mut app, 100, 30).contains("Device code"));
+        assert!(render_at(&mut app, 100, 30).contains("Manual callback"));
 
         app.modal = None;
         app.splash_until = Some(Instant::now() + Duration::from_millis(1200));
@@ -3232,7 +3106,7 @@ mod tests {
         let (mut app, _dir) = app_with_data();
         app.splash_until = None;
 
-        // Login modal must show full descriptions for both Browser and Device code.
+        // Login modal must show full descriptions for both Browser and Manual callback.
         app.modal = Some(Modal::Login { selected: 0 });
         let login_text = render_at(&mut app, 100, 30);
         assert!(
@@ -3240,8 +3114,8 @@ mod tests {
             "Browser description clipped: {login_text}"
         );
         assert!(
-            login_text.contains("verification URL") || login_text.contains("验证网址"),
-            "Device code description clipped: {login_text}"
+            login_text.contains("redirect URL") || login_text.contains("回调网址"),
+            "Manual callback description clipped: {login_text}"
         );
         app.modal = None;
 

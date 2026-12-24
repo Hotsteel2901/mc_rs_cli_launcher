@@ -1824,7 +1824,7 @@ fn login_preflight_is_local_redacted_and_scriptable() {
         "780b5c81-2d65-40a0-8f95-65d1671a980a",
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_hot-rs-launcher"))
-            .args(["login", "--check", "--device-code", "--json"])
+            .args(["login", "--check", "--manual-callback", "--json"])
             .env("MC_LAUNCHER_CLIENT_ID", id)
             .output()
             .unwrap();
@@ -1909,7 +1909,7 @@ fn public_client_settings_are_local_redacted_and_never_replace_an_account() {
     assert_eq!(fs::read_to_string(&file).unwrap(), APP);
     for mode in [
         &["login", "--check"][..],
-        &["login", "--device-code", "--check"],
+        &["login", "--manual-callback", "--check"],
     ] {
         let status = exec(mode, None, true);
         assert_eq!(status["client_id_source"], "saved");
@@ -1942,7 +1942,7 @@ fn public_client_settings_are_local_redacted_and_never_replace_an_account() {
 fn invalid_environment_blocks_login_before_creating_files_or_opening_a_browser() {
     let root = tempfile::tempdir().unwrap();
     let game = root.path().join("nonexistent");
-    for args in [vec!["login"], vec!["login", "--device-code"]] {
+    for args in [vec!["login"], vec!["login", "--manual-callback"]] {
         let out = Command::new(env!("CARGO_BIN_EXE_hot-rs-launcher"))
             .args(args)
             .args(["--lang", "zh", "--dir"])
@@ -1959,5 +1959,31 @@ fn invalid_environment_blocks_login_before_creating_files_or_opening_a_browser()
         );
         assert!(!text.contains("A browser window will open") && !text.contains("/authorize?"));
         assert!(!game.exists());
+    }
+}
+
+#[test]
+fn browser_callbacks_have_distinct_registration_targets() {
+    for (flags, uri) in [
+        (vec![], "http://localhost"),
+        (
+            vec!["--manual-callback"],
+            "https://login.microsoftonline.com/common/oauth2/nativeclient",
+        ),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_hot-rs-launcher"))
+            .args(["login", "--check", "--json"])
+            .args(flags)
+            .env(
+                "MC_LAUNCHER_CLIENT_ID",
+                "780b5c81-2d65-40a0-8f95-65d1671a980a",
+            )
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["mode"], "browser");
+        assert_eq!(report["redirect_uri"], uri);
+        assert_eq!(report["network"], false);
     }
 }

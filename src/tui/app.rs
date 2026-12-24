@@ -327,7 +327,7 @@ pub enum QuickAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginMode {
     Browser,
-    DeviceCode,
+    ManualBrowser,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,6 +353,7 @@ pub enum MouseAction {
     OpenPalette,
     PaletteRow(usize),
     DashboardPrimary,
+    ActivateInstance(usize),
     DashboardActivity,
     QuickAction(QuickAction),
     StatVersions,
@@ -2021,9 +2022,7 @@ impl App {
                         loaders.push(label.to_string());
                     }
                 }
-                let mods = ModManager::new(&game_dir).list_mods(id);
-                let mods_enabled = mods.iter().filter(|(_, enabled, _)| *enabled).count();
-                let mods_disabled = mods.len() - mods_enabled;
+                let (mods_enabled, mods_disabled) = ModManager::new(&game_dir).mod_counts(id);
                 let metadata = std::fs::read(version_dir.join(format!("{id}.json")))
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
@@ -2185,29 +2184,29 @@ impl App {
                 })
                 .collect();
             self.shader_loaders =
-                crate::content::ContentManager::new(&self.game_dir).shader_loader_status(version);
+                crate::content::ContentManager::new(&self.game_dir).refresh_shader_status(version);
         } else {
             self.shader_loaders = crate::content::ShaderLoaderStatus::default();
         }
-        for row in self.mods.iter_mut() {
-            row.update = self
-                .mod_updates
-                .iter()
-                .find(|update| {
-                    update
-                        .file
-                        .file_name()
-                        .map(|name| name.to_string_lossy().to_string())
-                        .as_deref()
-                        == Some(row.file.as_str())
-                })
-                .map(|update| update.latest.clone());
+        let mut updates = HashMap::with_capacity(self.mod_updates.len());
+        for update in &self.mod_updates {
+            if let Some(name) = update.file.file_name().and_then(|n| n.to_str()) {
+                updates.entry(name).or_insert(&update.latest);
+            }
         }
-        self.mods.sort_by(|a, b| {
-            b.enabled
-                .cmp(&a.enabled)
-                .then_with(|| a.display.to_lowercase().cmp(&b.display.to_lowercase()))
-        });
+        for row in &mut self.mods {
+            row.update = updates.get(row.file.as_str()).copied().cloned();
+        }
+        self.mods
+            .sort_by_cached_key(|m| (!m.enabled, m.display.to_lowercase()));
+        if let Some(row) = self
+            .versions
+            .iter_mut()
+            .find(|v| Some(&v.id) == self.settings.active_version.as_ref())
+        {
+            row.mods_enabled = self.mods.iter().filter(|m| m.enabled).count();
+            row.mods_disabled = self.mods.len() - row.mods_enabled;
+        }
         self.mod_sel = previous
             .and_then(|file| self.mods.iter().position(|row| row.file == file))
             .unwrap_or(0)
@@ -3484,6 +3483,11 @@ impl App {
                     return self.execute_palette_command(cmd_id);
                 }
             }
+            MouseAction::ActivateInstance(idx) => {
+                if let Some(row) = self.versions.get(idx) {
+                    self.set_active_version(row.id.clone());
+                }
+            }
             MouseAction::DashboardPrimary => return self.play_active(),
             MouseAction::DashboardActivity => self.screen = Screen::Logs,
             MouseAction::QuickAction(quick) => match quick {
@@ -3723,7 +3727,7 @@ impl App {
                         chosen = Some(if index == 0 {
                             LoginMode::Browser
                         } else {
-                            LoginMode::DeviceCode
+                            LoginMode::ManualBrowser
                         });
                     } else {
                         *selected = index.min(1);
@@ -3889,6 +3893,21 @@ impl App {
     }
     fn handle_dashboard_key(&mut self, key: KeyEvent) -> AppCommand {
         match key.code {
+            KeyCode::Up | KeyCode::Down if self.versions.len() > 1 => {
+                let pos = self
+                    .versions
+                    .iter()
+                    .position(|v| Some(&v.id) == self.settings.active_version.as_ref())
+                    .unwrap_or_default();
+                let n = self.versions.len();
+                let next = if key.code == KeyCode::Up {
+                    (pos + n - 1) % n
+                } else {
+                    (pos + 1) % n
+                };
+                self.set_active_version(self.versions[next].id.clone());
+                AppCommand::None
+            }
             KeyCode::Enter | KeyCode::Char('p') => self.play_active(),
             KeyCode::Char('u') => {
                 // The dashboard update badge opens the known results. Checking
@@ -5864,7 +5883,7 @@ impl App {
                     let mode = if *selected == 0 {
                         LoginMode::Browser
                     } else {
-                        LoginMode::DeviceCode
+                        LoginMode::ManualBrowser
                     };
                     request = Some(ModalRequest::Login(mode));
                     close = true;
@@ -10475,8 +10494,8 @@ impl App {
             LoginMode::Browser => auth
                 .login(&self.game_dir)
                 .map_err(|e| login_error(e.to_string()))?,
-            LoginMode::DeviceCode => auth
-                .device_code_login(&self.game_dir)
+            LoginMode::ManualBrowser => auth
+                .browser_login(&self.game_dir, true)
                 .map_err(|e| login_error(e.to_string()))?,
         };
         let uid = crate::util::format_uuid(&auth.uuid);

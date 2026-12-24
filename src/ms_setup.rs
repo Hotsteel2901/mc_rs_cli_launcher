@@ -82,8 +82,8 @@ pub fn guide(client: &Client, lang: Lang) -> Vec<&'static str> {
             "保存只查格式，不验证审核或游戏权益。",
         ),
         lang.pick(
-            "Browser only: register this desktop redirect:",
-            "仅浏览器登录需登记桌面应用回调：",
+            "Register this desktop redirect for auto-return:",
+            "浏览器自动返回需登记桌面应用回调：",
         ),
         crate::auth::MS_REDIRECT,
         lang.pick(

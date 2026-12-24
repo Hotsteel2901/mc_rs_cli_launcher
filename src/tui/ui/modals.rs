@@ -1480,16 +1480,16 @@ fn login(frame: &mut Frame, lang: Lang, selected: usize, area: Rect, t: f64) {
         (
             lang.pick("Browser", "浏览器"),
             lang.pick(
-                "Opens your default browser (PKCE). Paste the returned URL.",
-                "浏览器 + PKCE；粘贴完整回调网址（不回显）。",
+                "Opens your default browser (PKCE). Auto return.",
+                "PKCE · 授权后自动返回 localhost",
             ),
             lang.pick("fastest · recommended", "最快 · 推荐"),
         ),
         (
-            lang.pick("Device code", "设备码"),
+            lang.pick("Manual callback", "手动回调"),
             lang.pick(
-                "Use the Microsoft verification URL shown with the code.",
-                "使用设备码旁显示的微软验证网址。",
+                "Paste the full nativeclient redirect URL (hidden).",
+                "粘贴完整回调网址（不回显）",
             ),
             lang.pick(
                 "works on remote/headless-ish terminals",

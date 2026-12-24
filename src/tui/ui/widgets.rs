@@ -33,11 +33,11 @@ pub fn panel(
         p.text_dim
     };
     Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
+        .border_type(BorderType::Plain)
         .border_style(Style::default().fg(border).bg(bg))
         .title(Line::from(vec![Span::styled(
-            format!(" {title} "),
+            format!(" {} {title} ", if focused { "▰" } else { "·" }),
             Style::default()
                 .fg(title_color)
                 .bg(bg)

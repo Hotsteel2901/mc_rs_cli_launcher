@@ -12,6 +12,7 @@ mod input;
 mod jobs;
 pub mod theme;
 mod ui;
+mod workbench;
 
 use std::io::{self, IsTerminal, Write};
 use std::panic;
@@ -320,10 +321,12 @@ fn event_loop(
     rx: &std::sync::mpsc::Receiver<BackendEvent>,
     tx: &jobs::EventSender,
 ) -> Result<(), String> {
+    let mut desk: Option<workbench::Desk> = None;
     let mut suspended: Option<app::SuspendTask> = None;
     let mut dirty = true;
     let mut last_draw = Instant::now();
     let mut compact = false;
+    let mut typing = false;
     let colors = theme::TerminalColors::detect();
     loop {
         app.tick();
@@ -343,14 +346,23 @@ fn event_loop(
 
         // A redraw writes cursor/reset sequences even when the diff is empty.
         // Wake immediately on user input; only sample the clock at 1 Hz while idle.
-        let animated = app.wants_fast_frames() || !app.particles.is_empty();
-        if dirty || animated || last_draw.elapsed() >= Duration::from_secs(1) {
+        let animated = desk.is_none() && (app.wants_fast_frames() || !app.particles.is_empty());
+        // Coalesce already queued text input, never wait for the next keystroke.
+        let burst = typing
+            && last_draw.elapsed() < Duration::from_millis(16)
+            && event::poll(Duration::ZERO).map_err(|e| e.to_string())?;
+        typing = false;
+        if !burst && (dirty || animated || last_draw.elapsed() >= Duration::from_secs(1)) {
             session
                 .terminal
                 .draw(|frame| {
                     let rect = frame.area();
                     compact = rect.width < 52 || rect.height < 16;
-                    ui::render(frame, app);
+                    if let Some(d) = desk.as_mut().filter(|_| !compact) {
+                        d.draw(frame, app)
+                    } else {
+                        ui::render(frame, app);
+                    }
                     colors.apply(frame.buffer_mut());
                 })
                 .map_err(|e| format!("Cannot draw TUI: {e}"))?;
@@ -365,6 +377,7 @@ fn event_loop(
         };
         if event::poll(frame_wait).map_err(|e| format!("Input error: {e}"))? {
             let input = event::read().map_err(|e| format!("Input error: {e}"))?;
+            typing = matches!(input,Event::Key(k) if matches!(k.code,event::KeyCode::Char(_)|event::KeyCode::Backspace));
             if matches!(input,Event::Mouse(mouse) if mouse.kind==event::MouseEventKind::Moved) {
                 continue;
             }
@@ -383,6 +396,53 @@ fn event_loop(
                             _ => {}
                         }
                     }
+                }
+                continue;
+            }
+            if let Some(d) = desk.as_mut() {
+                match d.input(input, app) {
+                    workbench::Outcome::Stay => (),
+                    workbench::Outcome::Close => desk = None,
+                    workbench::Outcome::Run(args) => {
+                        session.suspend()?;
+                        let status = std::env::current_exe().and_then(|exe| {
+                            workbench::Desk::command(exe, &app.game_dir, &args).status()
+                        });
+                        desk = None;
+                        let message = match status {
+                            Ok(s) => s.to_string(),
+                            Err(e) => e.to_string(),
+                        };
+                        println!(
+                            "\n  {} · {} · {}",
+                            args[0],
+                            message,
+                            app.lang().pick("Enter to return", "回车返回")
+                        );
+                        let _ = io::stdin().read_line(&mut String::new());
+                        session.resume()?;
+                        app.refresh_local();
+                        app.add_log(jobs::LogLevel::Info, format!("{} · {}", args[0], message));
+                    }
+                }
+                continue;
+            }
+            let open_desk = matches!(input,Event::Key(k) if k.code==event::KeyCode::F(2)&&k.kind==KeyEventKind::Press)
+                || matches!(input,Event::Mouse(m) if m.kind==event::MouseEventKind::Down(event::MouseButton::Left)&&m.row==1&&m.column<14);
+            if open_desk
+                && !app.inline_filter_active()
+                && app.modal.is_none()
+                && !app.search.open
+                && !app.splash_active()
+            {
+                if app.job.as_ref().is_some_and(|j| j.is_running()) {
+                    app.toast(
+                        jobs::LogLevel::Warn,
+                        app.lang()
+                            .pick("Wait for the current task", "请等待当前任务完成"),
+                    );
+                } else {
+                    desk = Some(workbench::Desk::new(app.lang()))
                 }
                 continue;
             }

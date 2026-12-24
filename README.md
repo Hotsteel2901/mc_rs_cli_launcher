@@ -4,6 +4,10 @@
 
 # Hot-RS-Launcher
 
+**F2 · 全部操作**　在主界面按 F2，输入命令名或中文分类筛选。Enter 进入参数表，输入关键词筛选参数，Enter 编辑或开关，Del 移除，F4 填入当前版本。QUERY 是第一个位置参数，EXTRA 用引号分隔其余路径。F10 预览，再按 F10 在当前游戏目录执行同一 CLI。回车返回并刷新。Esc 逐层返回。首页 ↑↓ 可直接切换实例。
+
+微软登录默认打开浏览器，应用需登记桌面回调 `http://localhost`。远程终端可选 `login --manual-callback`，详见[登录指南](docs/MICROSOFT.md)。
+
 [English](README.en.md) · **[中文完整教程](docs/USER-GUIDE.zh-CN.md)** · **[English guide](docs/USER-GUIDE.en.md)** · [TUI 快捷键](docs/TUI.md) · [验证方法](docs/REPRODUCE.md)
 
 用同一个 Rust 程序下载、配置和启动 Minecraft Java 版。写脚本用普通命令和 JSON；在终端里选实例、看进度、查日志，用 `hot-rs-launcher tui --lang zh`。不需要启动器图形界面或 WebView。
@@ -15,7 +19,7 @@
 |我想做什么|从这里开始|
 |---|---|
 |第一次安装 / 安全试跑|[构建、工作区、Java 与首次启动](docs/USER-GUIDE.zh-CN.md)|
-|登录或排查授权|[微软浏览器与设备码](docs/MICROSOFT.md) · [外置账号](docs/SERVICES.md)|
+|登录或排查授权|[微软浏览器与手动回调](docs/MICROSOFT.md) · [外置账号](docs/SERVICES.md)|
 |安装模组和整合包|[Modrinth 与 CurseForge](docs/USER-GUIDE.zh-CN.md) · [API 授权与分发限制](docs/SERVICES.md)|
 |升级前核对风险|[备份、恢复和删除保护](docs/USER-GUIDE.zh-CN.md) · [测试范围](docs/REPRODUCE.md)|
 
@@ -29,7 +33,7 @@
 
 ## 新入口与兼容性
 
-- **Microsoft**：先读 [注册、设备码与排错](docs/MICROSOFT.md)。账号页按 **5 → m**，缺少配置时会打开引导；**5 → i** 可随时管理当前游戏目录的客户端 ID。保存后按 **m** 再选设备码或浏览器。没有获批应用时，可用 **5 → a** 明确创建本地离线档案；它不授予正版权益。
+- **Microsoft**：先读 [注册、手动回调与排错](docs/MICROSOFT.md)。账号页按 **5 → m**，缺少配置时会打开引导；**5 → i** 可随时管理当前游戏目录的客户端 ID。保存后按 **m** 再选浏览器自动或手动回调。没有获批应用时，可用 **5 → a** 明确创建本地离线档案；它不授予正版权益。
 - **外置登录和 CurseForge**：[使用手册](docs/SERVICES.md)。TUI 账号页按 `y` 绑定、`Y` 解绑；首页、模组或内容页按大写 `C` 搜索 CurseForge。只通过终端交互，不新增 GUI。
 - **脚本迁移**：`remove-version` 与 `delete-version` 建议先预览；实际删除均须明确传入 `--yes`。旧的不带确认参数的删除脚本会报错，不会删除。
 - **验证与复现**：[平台构建与基准](docs/REPRODUCE.md)。本地模拟通过不等于线上账号授权、实际游戏兼容性或公网提速保证。
@@ -84,9 +88,9 @@ hot-rs-launcher stats --json
 # Microsoft 账号：把 CLIENT_UUID 替换成获准的应用程序（客户端）ID，不是密钥
 hot-rs-launcher microsoft-client CLIENT_UUID --dir ./minecraft
 hot-rs-launcher microsoft-client --json --dir ./minecraft
-hot-rs-launcher login --device-code --check --json --dir ./minecraft
+hot-rs-launcher login --check --json --dir ./minecraft
 hot-rs-launcher login --dir ./minecraft
-hot-rs-launcher login --device-code --dir ./minecraft
+hot-rs-launcher login --manual-callback --dir ./minecraft
 hot-rs-launcher accounts --dir ./minecraft
 hot-rs-launcher logout --dir ./minecraft
 

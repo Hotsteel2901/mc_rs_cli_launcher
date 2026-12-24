@@ -109,7 +109,7 @@ def main(binary):
         assert "hot-rs-launcher" in run("--launcher-version")
         assert "--reduced-motion" in run("--help")
         assert (
-            call("login", "--device-code", "--check", "--json")["registration_verified"]
+            call("login", "--manual-callback", "--check", "--json")["registration_verified"]
             is False
         )
         call("offline", "Pixel")

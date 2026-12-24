@@ -25,13 +25,9 @@ fn replay_flow(
         local: Some(format!("http://{}", listener.local_addr()?)),
     };
     let thread = thread::spawn(move || {
-        let mut sequence = if first == "device" {
-            vec!["device", "poll", "poll"]
-        } else {
-            vec![first]
-        };
+        let mut sequence = vec![first];
         sequence.extend(["xbox", "xsts", "minecraft", "ownership", "profile"]);
-        let mut pending = true;
+
         for stage in sequence {
             let (mut conn, _) = listener.accept().unwrap();
             conn.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
@@ -54,28 +50,10 @@ fn replay_flow(
             let mut payload = vec![0; len];
             buf.read_exact(&mut payload).unwrap();
             let payload = String::from_utf8(payload).unwrap();
-            if matches!(stage, "device" | "browser" | "poll" | "refresh") {
+            if matches!(stage, "browser" | "refresh") {
                 assert!(payload.contains(&format!("client_id={APP}")));
             }
             let mut reply = match stage {
-                "device" => {
-                    assert!(payload.contains("scope=XboxLive.signin+XboxLive.offline_access"));
-                    json!({"verification_uri":"https://www.microsoft.com/link","user_code":"DEMO-ONLY","device_code":"synthetic+opaque","expires_in":900,"interval":7})
-                }
-                "poll" => {
-                    assert!(
-                        payload.contains("device_code=synthetic%2Bopaque")
-                            && payload.contains(
-                                "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
-                            )
-                    );
-                    if pending {
-                        pending = false;
-                        json!({"error":"authorization_pending"})
-                    } else {
-                        json!({"access_token":"access","refresh_token":"rotated"})
-                    }
-                }
                 "browser" => {
                     assert!(
                         payload.contains("grant_type=authorization_code")
@@ -139,42 +117,8 @@ fn replay_flow(
         }
     });
     let result = match first {
-        "device" => {
-            struct Screen {
-                shown: bool,
-                delays: Vec<u64>,
-            }
-            impl device::Ui for Screen {
-                fn display(&mut self, uri: &str, code: &str, lifetime: u64) -> AppResult<()> {
-                    assert_eq!(
-                        (uri, code, lifetime),
-                        ("https://www.microsoft.com/link", "DEMO-ONLY", 900)
-                    );
-                    self.shown = true;
-                    Ok(())
-                }
-                fn elapsed(&self) -> Duration {
-                    Duration::from_secs(self.delays.iter().sum())
-                }
-                fn wait(&mut self, d: Duration) -> AppResult<()> {
-                    assert!(self.shown);
-                    self.delays.push(d.as_secs());
-                    Ok(())
-                }
-            }
-            let mut screen = Screen {
-                shown: false,
-                delays: vec![],
-            };
-            let result = device::authorize_with(&service, &app, &mut screen)
-                .and_then(|token| service.finish(token, None, &app));
-            if fail.is_none() {
-                assert_eq!(screen.delays, [7, 7])
-            }
-            result
-        }
         "browser" => service
-            .exchange(&app, "test+code", "synthetic-verifier")
+            .exchange(&app, "test+code", "synthetic-verifier", MANUAL_REDIRECT)
             .and_then(|token| service.finish(token, None, &app)),
         _ => service.refresh(&app, "old+value"),
     };
@@ -235,31 +179,13 @@ fn aad_errors_only_show_actionable_identifiers() {
     let error = Reply {
         status: 400,
         value: json!({"error_codes":[7000218],"error_description":"private-secret"}),
-        after: 0,
     }
-    .checked("device")
+    .checked("browser")
     .unwrap_err()
     .to_string();
     assert!(error.contains("AADSTS7000218") && !error.contains("private-secret"));
 }
 
-#[test]
-fn device_form_and_pending_reach_real_http_entitlement_and_profile_handlers() {
-    let auth = replay_flow("device", None, false).unwrap();
-    assert_eq!(auth.refresh_token, "rotated");
-    assert_eq!(auth.username, "Alex");
-    for stage in ["device", "poll", "ownership", "profile"] {
-        let error = replay_flow("device", Some(stage), false)
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(
-            error.contains(stage)
-                && !error.contains("synthetic+")
-                && !error.contains("private-secret")
-        );
-    }
-}
 #[test]
 fn browser_pkce_exchange_reaches_same_http_handlers() {
     let result = replay_flow("browser", None, false).unwrap();
