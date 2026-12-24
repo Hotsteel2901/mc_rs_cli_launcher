@@ -42,6 +42,19 @@ pub fn render_screen(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
 // ── dashboard ─────────────────────────────────────────────────────
 
 fn dashboard(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    // The library stays visible alongside launch details on spacious terminals.
+    let area = if area.width >= 84 && area.height >= 15 && app.versions.len() > 1 {
+        let [library, _, main] = Layout::horizontal([
+            Constraint::Length((area.width / 3).min(34)),
+            Constraint::Length(1),
+            Constraint::Min(54),
+        ])
+        .areas(area);
+        instance_library(frame, app, library, t);
+        main
+    } else {
+        area
+    };
     let mode = app.ux_mode();
     if area.height <= 10 {
         hero(frame, app, area, t);
@@ -117,13 +130,99 @@ fn dashboard(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
     }
 }
 
+fn instance_library(frame: &mut Frame, app: &App, area: Rect, t: f64) {
+    let p = theme::palette();
+    let lang = app.lang();
+    let active = app
+        .versions
+        .iter()
+        .position(|row| Some(&row.id) == app.settings.active_version.as_ref())
+        .unwrap_or(0);
+    let title = format!(
+        "{}   {}/{}",
+        lang.pick("LIBRARY", "实例库"),
+        active + 1,
+        app.versions.len()
+    );
+    let block = panel(title, p.cyan, false, t, p.surface_alt);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let count = (inner.height as usize - 2) / 3;
+    let start = active
+        .saturating_sub(count / 2)
+        .min(app.versions.len().saturating_sub(count));
+    for (slot, (idx, v)) in app
+        .versions
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(count)
+        .enumerate()
+    {
+        let selected = idx == active;
+        let bg = if selected {
+            theme::mix(p.surface, p.green, 0.16)
+        } else {
+            p.surface_alt
+        };
+        let style = Style::default().bg(bg).fg(p.text_dim);
+        let row = Rect::new(inner.x, inner.y + slot as u16 * 3, inner.width, 3);
+        let loader = v
+            .loaders
+            .first()
+            .map(String::as_str)
+            .unwrap_or(lang.pick("Vanilla", "原版"));
+        let detail = format!(
+            "  {loader} · {} {}",
+            v.mods_enabled,
+            lang.pick("mods", "模组")
+        );
+        let time = theme::format_playtime(v.play_time_secs, lang == Lang::Chinese);
+        let lines = vec![
+            Line::styled(
+                format!(
+                    "{} {}",
+                    if selected { "▌" } else { " " },
+                    theme::truncate_width(&v.id, inner.width as usize - 3)
+                ),
+                style
+                    .fg(if selected { p.green } else { p.text })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(theme::truncate_width(&detail, inner.width as usize), style),
+            Line::styled(
+                format!("  {}×  ·  {time}", v.launch_count),
+                style.fg(p.text_faint),
+            ),
+        ];
+        frame.render_widget(Paragraph::new(lines).style(style), row);
+        register_mouse(row, MouseAction::ActivateInstance(idx));
+    }
+    let bottom = Rect::new(inner.x, inner.bottom() - 2, inner.width, 2);
+    frame.render_widget(
+        Paragraph::new(lang.pick(
+            " ↑↓ Switch   2 Manage\n + n  Download",
+            " ↑↓ 切换   2 管理实例\n + n  下载版本",
+        ))
+        .style(Style::default().fg(p.cyan).bg(p.surface)),
+        bottom,
+    );
+    register_mouse(
+        Rect::new(bottom.x, bottom.y, bottom.width, 1),
+        MouseAction::Nav(Screen::Versions),
+    );
+    register_mouse(
+        Rect::new(bottom.x, bottom.y + 1, bottom.width, 1),
+        MouseAction::QuickAction(QuickAction::Download),
+    );
+}
 fn hero(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let p = theme::palette();
     let lang = app.lang();
     let block = panel(
         format!(
             "{} · {}",
-            lang.pick("LAUNCH DECK", "启动台"),
+            lang.pick("LAUNCH DECK  ↑↓", "启动台  ↑↓"),
             app.ux_mode().label(lang)
         ),
         p.green,
@@ -356,7 +455,7 @@ fn hero(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             p.green,
         )
     };
-    let cta_bg = theme::mix(p.surface, cta_color, 0.16);
+    let cta_bg = cta_color;
     let action_area = Rect {
         x: right.x,
         y: right.y,
@@ -366,7 +465,7 @@ fn hero(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let action_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(cta_color).bg(cta_bg))
+        .border_style(Style::default().fg(cta_bg).bg(cta_bg))
         .style(Style::default().bg(cta_bg));
     let action_inner = action_block.inner(action_area);
     frame.render_widget(action_block, action_area);
@@ -378,21 +477,21 @@ fn hero(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             Span::styled(
                 format!("{cta_icon} "),
                 Style::default()
-                    .fg(cta_color)
+                    .fg(p.bg)
                     .bg(cta_bg)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 cta_title,
                 Style::default()
-                    .fg(p.text)
+                    .fg(p.bg)
                     .bg(cta_bg)
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![Span::styled(
             cta_hint,
-            Style::default().fg(p.text_dim).bg(cta_bg),
+            Style::default().fg(p.bg).bg(cta_bg),
         )]),
     ];
     frame.render_widget(
@@ -702,7 +801,7 @@ fn stats(frame: &mut Frame, app: &App, area: Rect, t: f64) {
         if lang == Lang::Chinese {
             format!("{} 个可更新 · 按 u", app.mod_updates.len())
         } else {
-            format!("{} update(s) · press u", app.mod_updates.len())
+            format!("↑{} press u", app.mod_updates.len())
         }
     } else {
         active_mods
@@ -1398,7 +1497,55 @@ fn version_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 
 // ── mods ──────────────────────────────────────────────────────────
 
+fn instance_actions(frame: &mut Frame, app: &App, area: Rect) -> Rect {
+    if area.height < 12 || area.width < 58 {
+        return area;
+    }
+    let [row, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+    let [switch, config, options] = Layout::horizontal([
+        Constraint::Min(16),
+        Constraint::Length(22),
+        Constraint::Length(20),
+    ])
+    .areas(row);
+    let p = theme::palette();
+    let lang = app.lang();
+    for (rect, text, color, action) in [
+        (
+            switch,
+            lang.pick(" F6  Switch", " F6  切换实例").to_owned(),
+            p.cyan,
+            MouseAction::PickInstance,
+        ),
+        (
+            config,
+            lang.pick(" F7  Instance settings", " F7  实例启动设置")
+                .to_owned(),
+            p.purple,
+            MouseAction::InstanceConfigShortcut,
+        ),
+        (
+            options,
+            lang.pick(" F8  Game options", " F8  游戏选项").to_owned(),
+            p.orange,
+            MouseAction::GameOptionsShortcut,
+        ),
+    ] {
+        frame.render_widget(
+            Paragraph::new(text).style(
+                Style::default()
+                    .fg(color)
+                    .bg(theme::mix(p.surface, color, 0.09)),
+            ),
+            rect,
+        );
+        register_mouse(rect, action);
+    }
+    body
+}
+
 fn mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let area = instance_actions(frame, app, area);
     let (left, right) = split_master_detail(area, 52);
     list_mods(frame, app, left, t);
     mod_detail(frame, app, right, t);
@@ -1767,6 +1914,7 @@ fn mod_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 // ── content (saves / resource packs / shaders) ───────────────────
 
 fn content(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let area = instance_actions(frame, app, area);
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(4)])
@@ -2519,8 +2667,8 @@ fn account_onboarding(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             "m",
             "Microsoft",
             lang.pick(
-                "Browser / device code · i to set client ID",
-                "浏览器或设备码 · 按 i 配置客户端 ID",
+                "Browser PKCE · i to set client ID",
+                "浏览器 PKCE · 按 i 配置客户端 ID",
             ),
             p.cyan,
         ),
@@ -2594,8 +2742,8 @@ fn account_onboarding(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     if inner.height >= 11 {
         lines.push(Line::styled(
             lang.pick(
-                "Never send a password or device code in chat.",
-                "不要把密码或设备码发到聊天中。",
+                "Never send a password or redirect URL in chat.",
+                "不要把密码或手动回调发到聊天中。",
             ),
             Style::default().fg(p.gold),
         ));
@@ -2713,10 +2861,7 @@ fn account_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             "◉",
             lang.pick("Select an account", "选择一个账号"),
             &[
-                lang.pick(
-                    "m  Microsoft · browser / device",
-                    "m  微软 · 浏览器 / 设备码",
-                ),
+                lang.pick("m  Microsoft · browser PKCE", "m  微软 · 浏览器 PKCE"),
                 lang.pick("y  External · instance only", "y  外置 · 仅当前实例"),
                 lang.pick("a  Offline · local play", "a  离线 · 本地游玩"),
             ],
@@ -4136,6 +4281,7 @@ fn about(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 // ── settings ──────────────────────────────────────────────────────
 
 fn settings(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let area = instance_actions(frame, app, area);
     if area.width < 84 {
         settings_fields(frame, app, area, t);
         return;
@@ -4156,7 +4302,7 @@ fn settings_fields(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let p = theme::palette();
     let lang = app.lang();
     let block = panel(
-        lang.pick("PREFERENCES", "偏好设置"),
+        lang.pick("GLOBAL PREFERENCES", "全局偏好设置"),
         p.blue,
         true,
         t,

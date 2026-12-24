@@ -46,7 +46,8 @@ def run(opt):
         def view(t, keys=b"", shot=None):
             if keys:
                 t.send(keys)
-            t.drain(0.17)
+            t.expect("Hot-RS")
+            t.drain(0.30)
             raw = bytes(t.data)
             assert not any(
                 value.encode() in raw
@@ -55,7 +56,7 @@ def run(opt):
                     OTHER,
                     "private-error",
                     "/authorize?",
-                    "Device sign-in",
+                    "Waiting for browser authorization",
                 ]
             )
             screen = pyte.Screen(*t.size)
@@ -79,7 +80,7 @@ def run(opt):
         assert (
             cli(game, "microsoft-client")["client_id_source"] == "missing"
         ), "Use a stock build without embedded credentials."
-        assert not cli(game, "login", "--device-code", "--check", ok=False)["network"]
+        assert not cli(game, "login", "--manual-callback", "--check", ok=False)["network"]
         with Pty(tui("zh"), env, 52, 16) as t:
             view(t)
             assert "还没有账号" in view(t, "\r", "zh-accounts")
@@ -93,12 +94,12 @@ def run(opt):
             view(t, b"\x1b[200~" + APP.encode() + b"\x1b[201~")
             assert "保存的 ID" in view(t, "\r", "zh-saved")
             assert saved.read_text() == APP
-            assert "设备码" in view(t, "m", "zh-choices")
+            assert "手动回调" in view(t, "m", "zh-choices")
             view(t, b"\x1b[B")
             view(t, b"\x1b")
             quit(t)
         assert not (game / ACCOUNT).exists()
-        for options in [[], ["--device-code"]]:
+        for options in [[], ["--manual-callback"]]:
             state = cli(game, "login", "--check", *options)
             assert (
                 state["client_id_source"] == "saved"
@@ -113,7 +114,7 @@ def run(opt):
         )
         with Pty(tui("en"), env, 110, 32) as t:
             view(t)
-            assert "Device code" in view(t, "5m")
+            assert "Manual callback" in view(t, "5m")
             assert "Using ID saved" in view(t, "i", "en-setup")
             assert "Replace saved" in view(t, "\r" + OTHER + "\r", "en-confirm")
             view(t, "n")
@@ -204,8 +205,10 @@ def run(opt):
                     if selection == "2":
                         t.send(b"\x1b")
                     else:
-                        t.line("private-error")
-                        t.expect("格式错误" if lang == "zh" else "Invalid UUID")
+                        pos = t.line("private-error")
+                        t.expect("格式错误" if lang == "zh" else "Invalid UUID", pos)
+                        # Wait until the next raw input prompt before sending the UUID.
+                        t.expect("不回显" if lang == "zh" else "hidden; Enter skips", pos)
                         t.line(APP)
                         t.expect("已保存客户端" if lang == "zh" else "Client ID saved")
                         if selection == "4":
@@ -218,12 +221,12 @@ def run(opt):
                 raw = t.finish()
                 assert not any(
                     v.encode() in raw
-                    for v in [APP, "private-error", "/authorize?", "Device sign-in"]
+                    for v in [APP, "private-error", "/authorize?", "Waiting for browser authorization"]
                 )
                 assert not (directory / ACCOUNT).exists()
                 assert (directory / SETTING).exists() == (selection in ["4", "5"])
         print(
-            "PASS bilingual wizard · device then no authorization, browser Esc, setup only, skip, masked invalid input, restored terminals",
+            "PASS bilingual wizard · manual callback then no authorization, browser Esc, setup only, skip, masked invalid input, restored terminals",
             flush=True,
         )
 

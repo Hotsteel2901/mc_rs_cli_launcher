@@ -632,33 +632,13 @@ impl ContentManager {
         Ok(())
     }
 
-    fn optifine_installed(&self, id: &str) -> bool {
-        let Ok(dir) = self.instance_dir(id) else {
-            return false;
-        };
-        if dir.join("optionsof.txt").is_file() {
-            return true;
-        }
-        if let Ok(entries) = fs::read_dir(dir.join("mods")) {
-            for entry in entries.flatten() {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains("optifine")
-                {
-                    return true;
-                }
-            }
-        }
-        fs::read(dir.join(format!("{id}.json")))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|value| value["id"].as_str().map(|value| value.to_ascii_lowercase()))
-            .is_some_and(|value| value.contains("optifine"))
-    }
-
     pub fn shader_loader_status(&self, id: &str) -> ShaderLoaderStatus {
+        self.cached_shader_status(id, false)
+    }
+    pub(crate) fn refresh_shader_status(&self, id: &str) -> ShaderLoaderStatus {
+        self.cached_shader_status(id, true)
+    }
+    fn cached_shader_status(&self, id: &str, force: bool) -> ShaderLoaderStatus {
         // Unit tests create and inspect the same instance within milliseconds;
         // caching there would hide their own writes and leak between tests.
         if cfg!(test) {
@@ -670,7 +650,7 @@ impl ContentManager {
         let key = format!("{}|{id}", self.game_dir.display());
         if let Ok(guard) = CACHE.lock() {
             if let Some((cached_key, at, status)) = guard.as_ref() {
-                if cached_key == &key && at.elapsed() < Duration::from_millis(1500) {
+                if !force && cached_key == &key && at.elapsed() < Duration::from_millis(1500) {
                     return *status;
                 }
             }
@@ -694,6 +674,9 @@ impl ContentManager {
         if let Ok(entries) = fs::read_dir(dir.join("mods")) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if !name.ends_with(".jar") || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
                 if name.contains("iris") || name.contains("oculus") {
                     status.iris = true;
                 }
@@ -721,7 +704,7 @@ impl ContentManager {
         let dir = self.instance_dir(id)?;
         let mut files = vec![dir.join(OPTIONS_FILE)];
         let optionsof = dir.join("optionsof.txt");
-        if optionsof.exists() || self.optifine_installed(id) {
+        if optionsof.exists() || self.shader_loader_status(id).optifine {
             files.push(optionsof);
         }
         Ok(files)
@@ -1946,6 +1929,14 @@ mod tests {
         assert!(!manager.shader_loader_status("1.21.4").optifine);
 
         fs::create_dir_all(dir.join("mods")).unwrap();
+        fs::write(dir.join("mods/iris.jar.disabled"), b"jar").unwrap();
+        fs::create_dir(dir.join("mods/OptiFine.jar")).unwrap();
+        assert_eq!(
+            crate::mod_manager::ModManager::new(root).mod_counts("1.21.4"),
+            (0, 1)
+        );
+        assert!(!manager.shader_loader_status("1.21.4").iris);
+        assert!(!manager.shader_loader_status("1.21.4").optifine);
         fs::write(dir.join("mods").join("iris-fabric-1.8.8.jar"), b"jar").unwrap();
         let status = manager.shader_loader_status("1.21.4");
         assert!(status.iris);

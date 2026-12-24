@@ -6,6 +6,7 @@
 mod account;
 mod asset_import;
 mod auth;
+mod completion;
 mod content;
 mod curseforge;
 mod diagnose;
@@ -28,6 +29,7 @@ mod neoforge;
 mod ping;
 mod progress;
 mod quilt;
+mod selection;
 mod servers;
 mod tui;
 mod update;
@@ -215,15 +217,16 @@ fn build_cli() -> Command {
         )
         .after_help(
             "Examples:\n  \
+             hot-rs-launcher completions bash            # Shell integration: bash/zsh/fish/powershell/elvish\n  \
              hot-rs-launcher tui --lang en --mode guided --no-splash\n  \
              hot-rs-launcher tui --lang zh --reduced-motion\n  \
              hot-rs-launcher microsoft-client CLIENT_UUID # Save approved public ID in this --dir\n  \
              hot-rs-launcher microsoft-client --json     # Local source only; --reset clears saved ID\n  \
-             hot-rs-launcher login --device-code --check --json  # Offline client check, NOT a sign-in\n  \
+             hot-rs-launcher login --check --json  # Offline client check, NOT a sign-in\n  \
              hot-rs-launcher login-yggdrasil -v 1.21.4    # Trusted provider; instance only\n  \
              hot-rs-launcher cf-search sodium -v 1.21.4 --loader fabric --json\n  \
              hot-rs-launcher login                       # Microsoft login (browser)\n  \
-             hot-rs-launcher login --device-code         # Device code login\n  \
+             hot-rs-launcher login --manual-callback         # Browser login via pasted redirect URL\n  \
              hot-rs-launcher offline Steve               # Offline mode\n  \
              hot-rs-launcher play                        # Launch with saved account\n  \
              hot-rs-launcher play -v 1.21.4              # Launch specific version\n  \
@@ -242,6 +245,7 @@ fn build_cli() -> Command {
              hot-rs-launcher install-forge -v 1.20.1     # Install Forge\n  \
              hot-rs-launcher install-neoforge -v 1.21.4  # Install NeoForge\n  \
              hot-rs-launcher install-mod sodium -v 1.21.4\n  \
+             hot-rs-launcher select [ID]                 # Choose default instance for CLI and TUI\n  \
              hot-rs-launcher list-installed              # List installed versions\n  \
              hot-rs-launcher list-mods -v 1.21.4         # List mods\n  \
              hot-rs-launcher disable-mod sodium -v 1.21.4\n  \
@@ -344,10 +348,10 @@ fn build_cli() -> Command {
         .arg(arg!(--lang <LANG> "TUI and Microsoft setup language: English or simplified Chinese").value_parser(["en", "zh"]))
         .arg(arg!(--"no-splash" "Skip the TUI intro for this session").action(ArgAction::SetTrue))
         .arg(arg!(--"reduced-motion" "Reduce TUI animation and skip the intro").action(ArgAction::SetTrue))
-        .arg(arg!(--reset "Reset instance overrides (config) or local app ID (microsoft-client)").action(ArgAction::SetTrue))
+        .arg(arg!(--reset "Clear selection (select), reset instance overrides (config) or local app ID (microsoft-client)").action(ArgAction::SetTrue))
         .arg(arg!(--notes <TEXT> "Optional note saved on the instance (config)"))
         .arg(arg!(--check "Validate Microsoft client settings offline").action(ArgAction::SetTrue))
-        .arg(arg!(--"device-code" "Microsoft device flow (requires an approved public client)").action(ArgAction::SetTrue))
+        .arg(arg!(--"manual-callback" "Use a manually pasted nativeclient browser redirect instead of localhost").action(ArgAction::SetTrue))
         .arg(
             arg!(--limit <N> "Max search results")
                 .value_parser(value_parser!(u32).range(1..=100))
@@ -383,7 +387,7 @@ fn build_cli() -> Command {
         )
         .arg(arg!(--apply "Apply available mod updates").action(ArgAction::SetTrue))
         .arg(arg!(--all "Include disabled mods when checking updates").action(ArgAction::SetTrue))
-        .arg(arg!(-o --output <PATH> "Output file for export-modpack / backup"))
+        .arg(arg!(-o --output <PATH> "Output file for export-modpack / backup-save / completions"))
         .arg(arg!(--name <NAME> "New instance id (rename/copy) or pack name (import)"))
         .arg(
             arg!(--"keep-saves" "Keep saves/ when removing an instance").action(ArgAction::SetTrue),
@@ -472,6 +476,7 @@ fn build_cli() -> Command {
                     "list-versions",
                     "list-loaders",
                     "list-installed",
+                    "select",
                     "list-mods",
                     "search",
                     "search-more",
@@ -586,7 +591,40 @@ fn reset_sigpipe() {}
 
 fn main() {
     reset_sigpipe();
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__complete")) {
+        let mut args = std::env::args_os()
+            .skip(2)
+            .map(|s| s.to_string_lossy().into_owned());
+        if let Some(current) = args.next() {
+            if let Some(prefix) = current.strip_prefix(':') {
+                for candidate in completion::candidates(prefix, &args.collect::<Vec<_>>()) {
+                    println!("{candidate}")
+                }
+            }
+        }
+        return;
+    }
     let matches = build_cli().get_matches();
+    if matches
+        .get_one::<String>("ACTION")
+        .is_some_and(|a| a == "completions")
+    {
+        let shell = matches
+            .get_one::<String>("QUERY")
+            .map(String::as_str)
+            .unwrap_or_default();
+        let Some(script) = completion::script(shell) else {
+            crate::die!("Specify a shell: bash, zsh, fish, powershell or elvish.")
+        };
+        if let Some(path) = matches.get_one::<String>("output") {
+            completion::save(script, std::path::Path::new(path))
+                .unwrap_or_else(|err| crate::die!(format!("Cannot create {path}: {err}")));
+            println!("Saved {path}");
+        } else {
+            print!("{script}");
+        }
+        return;
+    }
     let structured_output = matches.get_flag("json");
     crate::log::set_quiet(structured_output);
     crate::log::set_verbose(!structured_output && matches.get_flag("verbose"));
@@ -633,7 +671,7 @@ fn main() {
     let width = matches.get_one::<u32>("width").copied();
     let height = matches.get_one::<u32>("height").copied();
     let no_assets = matches.get_flag("no-assets");
-    let device_code = matches.get_flag("device-code");
+    let manual_callback = matches.get_flag("manual-callback");
     let official_flag = matches.get_flag("official");
     let bmcl_flag = matches.get_flag("bmcl");
     let fabric_flag = matches.get_flag("fabric");
@@ -706,10 +744,19 @@ fn main() {
     let setup_lang = matches
         .get_one::<String>("lang")
         .map(|s| tui::i18n::Lang::from_code(s));
+    if action == "select" {
+        selection::run(&game_dir, &matches).unwrap_or_else(|e| crate::die!(e));
+        return;
+    }
+    let mc_version = if mc_version.is_none() && selection::uses_active(&action, query.is_some()) {
+        selection::active(&game_dir).unwrap_or_else(|e| crate::die!(e))
+    } else {
+        mc_version
+    };
     if action == "microsoft-client" {
         if !extra_queries.is_empty()
             || dry_run
-            || device_code
+            || manual_callback
             || matches.get_flag("check")
             || matches.get_flag("revoke")
             || reset_flag && query.is_some()
@@ -735,7 +782,8 @@ fn main() {
         {
             crate::die!("Use one quoted search term or project ID. For a preview use cf-detail without --install.")
         }
-        curseforge::run(&matches, &game_dir).unwrap_or_else(|e| crate::die!(e));
+        curseforge::run(&matches, &game_dir, mc_version.as_deref())
+            .unwrap_or_else(|e| crate::die!(e));
         return;
     }
     if matches.get_flag("revoke") && action != "logout-yggdrasil" {
@@ -784,7 +832,7 @@ fn main() {
         if action != "login" {
             crate::die!("--check applies to login only")
         }
-        let report = auth::preflight(&game_dir, device_code);
+        let report = auth::preflight(&game_dir, manual_callback);
         if json_output {
             println!("{report}")
         } else if setup_lang == Some(tui::i18n::Lang::Chinese) {
@@ -1061,7 +1109,7 @@ fn main() {
         "disable-mod" => cmd_disable_mod(&game_dir, query, mc_version, include_disabled),
         "enable-mod" => cmd_enable_mod(&game_dir, query, mc_version, include_disabled),
         "uninstall-mod" => cmd_uninstall_mod(&game_dir, query, mc_version),
-        "login" => cmd_login(&mut launcher, device_code),
+        "login" => cmd_login(&mut launcher, manual_callback),
         "offline" => cmd_offline(&mut launcher, query.as_deref().unwrap_or("Steve")),
         "download" => cmd_download(&mut launcher, mc_version.as_deref(), no_assets),
         "list-java" => cmd_list_java(&game_dir, mc_version.clone(), json_output),
@@ -1445,7 +1493,7 @@ fn main() {
         }
         "stats" | "disk-usage" => cmd_stats(&game_dir, json_output),
         "wizard" | "init" => cmd_wizard(&mut launcher, &game_dir, setup_lang),
-        "completions" => cmd_completions(query.as_deref()),
+
         "tui" => {
             let explicit_ram = matches.value_source("ram") == Some(ValueSource::CommandLine);
             let explicit_threads =
@@ -1621,6 +1669,7 @@ fn cmd_list_loaders() {
 }
 
 fn cmd_list_installed(game_dir: &std::path::Path, launcher: &MinecraftLauncher, json: bool) {
+    let active = selection::saved(game_dir).ok().flatten();
     let instances = InstanceManager::new(game_dir).list();
     // Read account metadata without touching the OS keychain: listing must not
     // trigger a keychain prompt or a slow D-Bus round trip.
@@ -1644,6 +1693,7 @@ fn cmd_list_installed(game_dir: &std::path::Path, launcher: &MinecraftLauncher, 
             .unwrap_or(serde_json::Value::Null);
         let value = serde_json::json!({
             "account": account,
+            "active_version":active,
             "total": instances.len(),
             "instances": instances.iter().map(|detail| serde_json::json!({
                 "id": detail.id,
@@ -1689,6 +1739,9 @@ fn cmd_list_installed(game_dir: &std::path::Path, launcher: &MinecraftLauncher, 
                 .unwrap_or_else(|| "Java ?".into()),
             loaders
         )];
+        if active.as_ref() == Some(&detail.id) {
+            tags.push("[active]".into());
+        }
         let mods = detail.mods_enabled + detail.mods_disabled;
         if mods > 0 {
             tags.push(format!("{mods} mod(s)"));
@@ -3205,24 +3258,12 @@ fn cmd_uninstall_mod(
     }
 }
 
-fn cmd_login(launcher: &mut MinecraftLauncher, device_code: bool) {
+fn cmd_login(launcher: &mut MinecraftLauncher, manual_callback: bool) {
     let mut auth = MicrosoftAuth::new();
 
-    if device_code {
-        auth.device_code_login(&launcher.game_dir)
-            .unwrap_or_else(|e| {
-                crate::die!(format!("Login failed: {}", e));
-            });
-    } else {
-        crate::log::header("Microsoft Login (Browser)");
-        crate::info!("A browser window will open. Log in with your Microsoft account.");
-        crate::info!("Make sure your Microsoft account owns Minecraft!\n");
-        crate::info!("Tip: use --device-code for device code login.\n");
-        auth.login(&launcher.game_dir).unwrap_or_else(|e| {
-            crate::die!(format!("Login failed: {}", e));
-        });
-    }
-
+    crate::log::header("Microsoft Login (Browser)");
+    auth.browser_login(&launcher.game_dir, manual_callback)
+        .unwrap_or_else(|e| crate::die!(format!("Login failed: {}", e)));
     let uid = crate::util::format_uuid(&auth.uuid);
     launcher
         .accounts
@@ -3568,14 +3609,8 @@ fn format_size(bytes: u64) -> String {
 
 /// Keep the TUI's active instance pointing at something that exists.
 fn sync_active_version(game_dir: &std::path::Path, from: &str, to: Option<&str>) {
-    let path = crate::tui::config::Settings::path(game_dir);
-    if !path.exists() {
-        return;
-    }
-    let (mut settings, _) = crate::tui::config::Settings::load(&path);
-    if settings.active_version.as_deref() == Some(from) {
-        settings.active_version = to.map(|value| value.to_string());
-        if let Err(error) = settings.save(&path) {
+    if selection::saved(game_dir).ok().flatten().as_deref() == Some(from) {
+        if let Err(error) = selection::save(game_dir, to) {
             crate::warn_msg!("{}", error);
         }
     }
@@ -5128,8 +5163,8 @@ fn cmd_wizard(
     if launcher.accounts.get_default().is_none() {
         println!();
         let choice=prompt_line(lang.pick(
-            "Account setup: [1] Offline username, [2] Microsoft browser, [3] Skip, [4] Device code, [5] Client ID only",
-            "设置账号：[1] 离线档案 [2] 微软浏览器 [3] 跳过 [4] 设备码 [5] 仅配置客户端 ID"),"3");
+            "Account setup: [1] Offline username, [2] Microsoft browser, [3] Skip, [4] Browser (manual redirect), [5] Client ID only",
+            "设置账号：[1] 离线档案 [2] 微软浏览器 [3] 跳过 [4] 浏览器（手动回调） [5] 仅配置客户端 ID"),"3");
         match choice.as_str() {
             "1" => {
                 println!(
@@ -5224,29 +5259,6 @@ fn cmd_wizard(
     println!("  hot-rs-launcher play      # Launch directly from CLI");
     println!("  hot-rs-launcher tui       # Open the modern terminal UI");
     println!("  hot-rs-launcher doctor    # Check environment health");
-}
-
-fn cmd_completions(shell: Option<&str>) {
-    use clap_complete::{generate, shells};
-    let shell = shell.unwrap_or_else(|| {
-        crate::die!(
-            "Specify a shell.",
-            "Example: hot-rs-launcher completions fish > ~/.config/fish/completions/hot-rs-launcher.fish"
-        )
-    });
-    let mut command = build_cli();
-    let bin = command.get_name().to_string();
-    let mut stdout = std::io::stdout();
-    match shell {
-        "bash" => generate(shells::Bash, &mut command, bin, &mut stdout),
-        "zsh" => generate(shells::Zsh, &mut command, bin, &mut stdout),
-        "fish" => generate(shells::Fish, &mut command, bin, &mut stdout),
-        "powershell" | "pwsh" => generate(shells::PowerShell, &mut command, bin, &mut stdout),
-        "elvish" => generate(shells::Elvish, &mut command, bin, &mut stdout),
-        other => crate::die!(format!(
-            "Unsupported shell '{other}'. Use bash, zsh, fish, powershell or elvish."
-        )),
-    }
 }
 
 fn cmd_backup(game_dir: &std::path::Path, id: &str, with_mods: bool) {

@@ -1824,7 +1824,7 @@ fn login_preflight_is_local_redacted_and_scriptable() {
         "780b5c81-2d65-40a0-8f95-65d1671a980a",
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_hot-rs-launcher"))
-            .args(["login", "--check", "--device-code", "--json"])
+            .args(["login", "--check", "--manual-callback", "--json"])
             .env("MC_LAUNCHER_CLIENT_ID", id)
             .output()
             .unwrap();
@@ -1909,7 +1909,7 @@ fn public_client_settings_are_local_redacted_and_never_replace_an_account() {
     assert_eq!(fs::read_to_string(&file).unwrap(), APP);
     for mode in [
         &["login", "--check"][..],
-        &["login", "--device-code", "--check"],
+        &["login", "--manual-callback", "--check"],
     ] {
         let status = exec(mode, None, true);
         assert_eq!(status["client_id_source"], "saved");
@@ -1942,7 +1942,7 @@ fn public_client_settings_are_local_redacted_and_never_replace_an_account() {
 fn invalid_environment_blocks_login_before_creating_files_or_opening_a_browser() {
     let root = tempfile::tempdir().unwrap();
     let game = root.path().join("nonexistent");
-    for args in [vec!["login"], vec!["login", "--device-code"]] {
+    for args in [vec!["login"], vec!["login", "--manual-callback"]] {
         let out = Command::new(env!("CARGO_BIN_EXE_hot-rs-launcher"))
             .args(args)
             .args(["--lang", "zh", "--dir"])
@@ -1960,4 +1960,212 @@ fn invalid_environment_blocks_login_before_creating_files_or_opening_a_browser()
         assert!(!text.contains("A browser window will open") && !text.contains("/authorize?"));
         assert!(!game.exists());
     }
+}
+
+#[test]
+fn browser_callbacks_have_distinct_registration_targets() {
+    for (flags, uri) in [
+        (vec![], "http://localhost"),
+        (
+            vec!["--manual-callback"],
+            "https://login.microsoftonline.com/common/oauth2/nativeclient",
+        ),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_hot-rs-launcher"))
+            .args(["login", "--check", "--json"])
+            .args(flags)
+            .env(
+                "MC_LAUNCHER_CLIENT_ID",
+                "780b5c81-2d65-40a0-8f95-65d1671a980a",
+            )
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["mode"], "browser");
+        assert_eq!(report["redirect_uri"], uri);
+        assert_eq!(report["network"], false);
+    }
+}
+
+#[test]
+fn shell_completion_is_local_contextual_and_read_only() {
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("有 空格");
+    let complete = |current: &str, before: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_hot-rs-launcher"))
+            .arg("__complete")
+            .arg(format!(":{current}"))
+            .arg("--dir")
+            .arg(&root)
+            .args(before)
+            .env("MC_LAUNCHER_CLIENT_ID", "must-not-be-printed")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(complete("-lne", &["play"]), ["-lneoforge"]);
+    assert_eq!(complete("compl", &[]), ["completions"]);
+    assert_eq!(complete("pw", &["completions"]), ["pwsh"]);
+    assert_eq!(complete("--loader=ne", &["play"]), ["--loader=neoforge"]);
+    assert_eq!(complete("f", &["play", "-l"]), ["fabric", "forge"]);
+    assert_eq!(complete("zh", &["tui", "--lang"]), ["zh"]);
+    let flags = complete("--", &["play", "--quilt", "--bmcl"]);
+    for absent in [
+        "--quilt",
+        "--forge",
+        "--fabric",
+        "--loader",
+        "--official",
+        "--bmcl",
+    ] {
+        assert!(!flags.iter().any(|f| f == absent));
+    }
+    assert!(complete("", &["play", "-v"]).is_empty());
+    assert!(!root.exists());
+    let version = root.join("versions/测试 1");
+    fs::create_dir_all(version.join("mods")).unwrap();
+    fs::write(version.join("测试 1.json"), "{}").unwrap();
+    fs::write(version.join("mods/one.jar"), "").unwrap();
+    fs::write(version.join("mods/two.jar.disabled"), "").unwrap();
+    fs::create_dir_all(version.join("saves/New World")).unwrap();
+    fs::write(version.join("saves/New World/level.dat"), "").unwrap();
+    fs::write(
+        root.join("launcher_servers.json"),
+        r#"{"servers":[{"name":"Test","address":"example.com:25565"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("version_manifest_v2.json"),
+        r#"{"versions":[{"id":"测试 1"},{"id":"1.20.4"},{"id":"../bad"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(complete("", &["play", "-v"]), ["测试 1"]);
+    assert_eq!(
+        complete("", &["download", "--version"]),
+        ["测试 1", "1.20.4", "latest", "latest-snapshot"]
+    );
+    assert_eq!(complete("one", &["disable-mod", "-v测试 1"]), ["one.jar"]);
+    assert_eq!(complete("测", &["copy-version"]), ["测试 1"]);
+    assert_eq!(
+        complete("", &["disable-mod", "--version=测试 1"]),
+        ["one.jar"]
+    );
+    assert_eq!(
+        complete("", &["enable-mod", "-v", "测试 1"]),
+        ["two.jar.disabled"]
+    );
+    assert_eq!(complete("New", &["backup-save"]), ["New World"]);
+    assert_eq!(complete("ex", &["play", "--server"]), ["example.com:25565"]);
+    assert!(complete("one", &["disable-mod", "-v", ".."]).is_empty());
+    assert!(complete("", &["cf-search", "--cf-api-key"]).is_empty());
+    assert!(!root.join("launcher_accounts.json").exists());
+}
+
+#[test]
+fn completion_scripts_export_without_clobbering_existing_files() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("nonexistent");
+    for shell in ["bash", "fish", "zsh", "powershell", "pwsh", "elvish"] {
+        let script = run(&root, &["completions", shell]);
+        assert!(
+            script.status.success()
+                && String::from_utf8_lossy(&script.stdout).contains("__complete")
+        );
+        let path = home.path().join("scripts").join(shell);
+        let args = ["completions", shell, "--output", path.to_str().unwrap()];
+        assert!(run(&root, &args).status.success());
+        assert_eq!(std::fs::read(&path).unwrap(), script.stdout);
+        std::fs::write(&path, "existing").unwrap();
+        assert!(!run(&root, &args).status.success());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing");
+    }
+    assert!(!root.exists());
+}
+
+#[test]
+fn selection_scopes_settings_mods_content_and_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for id in ["1.20.1", "1.21.4"] {
+        make_instance(root, id);
+    }
+    let settings = root.join("launcher_tui.json");
+    std::fs::write(
+        &settings,
+        r#"{"active_version":"1.21.4","active_loader":"fabric","future":42}"#,
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| {
+        let r = run(root, args);
+        assert!(r.status.success(), "{args:?}: {r:?}");
+        r.stdout
+    };
+    let json = |args: &[&str]| serde_json::from_slice::<serde_json::Value>(&invoke(args)).unwrap();
+    assert_eq!(
+        json(&["select", "1.20.1", "--json"])["active_version"],
+        "1.20.1"
+    );
+    let data: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(data["future"], 42);
+    assert!(data["active_loader"].is_null());
+    assert_eq!(
+        json(&["list-installed", "--json"])["active_version"],
+        "1.20.1"
+    );
+    assert_eq!(json(&["config", "--ram", "3G", "--json"])["ram_mb"], 3072);
+    assert_eq!(
+        json(&["config", "1.21.4", "--json"])["has_overrides"],
+        false
+    );
+    assert_eq!(
+        json(&["list-mods", "-v", "1.21.4", "--json"])["instance"],
+        "1.21.4"
+    );
+    assert_eq!(json(&["list-mods", "--json"])["instance"], "1.20.1");
+    invoke(&["disable-mod", "--all"]);
+    invoke(&["options", "renderDistance=9"]);
+    let a = root.join("versions/1.20.1");
+    let b = root.join("versions/1.21.4");
+    assert!(a.join("mods/example.jar.disabled").exists());
+    assert!(b.join("mods/example.jar").exists());
+    assert!(std::fs::read_to_string(a.join("options.txt"))
+        .unwrap()
+        .contains("renderDistance:9"));
+    assert!(!b.join("options.txt").exists());
+    assert_eq!(
+        invoke(&["__complete", ":ex", "enable-mod"]),
+        b"example.jar.disabled\n"
+    );
+    assert_eq!(invoke(&["__complete", ":1.20", "select"]), b"1.20.1\n");
+    invoke(&["select", "-v", "1.21.4", "--dry-run"]);
+    for args in [
+        &["select", "missing"][..],
+        &["select", "../escape"],
+        &["select", "--reset", "1.21.4"],
+        &["remove-version", "--yes"],
+    ] {
+        assert!(!run(root, args).status.success());
+    }
+    assert_eq!(json(&["select", "--json"])["active_version"], "1.20.1");
+    invoke(&["rename-version", "--name", "old-pack"]);
+    assert_eq!(json(&["select", "--json"])["active_version"], "old-pack");
+    std::fs::remove_dir_all(root.join("versions/old-pack")).unwrap();
+    assert!(!run(root, &["disable-mod", "--all"]).status.success());
+    assert!(b.join("mods/example.jar").exists());
+    assert!(json(&["select", "--reset", "--json"])["active_version"].is_null());
+    assert_eq!(json(&["list-mods", "--json"])["instance"], "1.21.4");
+    std::fs::write(&settings, b"broken").unwrap();
+    assert!(!run(root, &["select", "1.21.4"]).status.success());
+    assert_eq!(std::fs::read(&settings).unwrap(), b"broken");
 }

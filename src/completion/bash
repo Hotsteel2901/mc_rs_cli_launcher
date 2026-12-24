@@ -1,0 +1,24 @@
+_hot_rs_launcher() {
+    local cur="${COMP_WORDS[COMP_CWORD]}" word candidate
+    local -a before=()
+    local i
+    COMPREPLY=()
+    # Bash splits --key=value at '='. Reconstruct previous options without eval.
+    for ((i=1; i<COMP_CWORD; i++)); do
+        word="${COMP_WORDS[i]}"
+        [[ $word == = ]] && continue
+        word="${word#\'}"; word="${word%\'}"
+        word="${word#\"}"; word="${word%\"}"
+        before+=("${word//\\ / }")
+    done
+    [[ $cur == = ]] && cur=''
+    cur="${cur#\'}"; cur="${cur#\"}"
+    while IFS= read -r candidate; do
+        COMPREPLY+=("$candidate")
+    done < <(command hot-rs-launcher __complete ":${cur//\\ / }" "${before[@]}")
+    compopt -o filenames 2>/dev/null || :
+    if [[ ${#COMPREPLY[@]} == 1 && ${COMPREPLY[0]} == */ ]]; then
+        compopt -o nospace 2>/dev/null || :
+    fi
+}
+complete -F _hot_rs_launcher hot-rs-launcher

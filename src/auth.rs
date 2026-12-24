@@ -1,4 +1,4 @@
-//! Microsoft consumer public-client OAuth. Device, PKCE and refresh share
+//! Microsoft consumer public-client OAuth. Browser PKCE and refresh share
 //! the same authority, registration, scopes and downstream checks.
 use crate::error::AppResult;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -10,14 +10,15 @@ use std::{
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+mod browser;
 pub mod client;
-mod device;
 #[cfg(test)]
 mod fixtures;
 
 const AUTHORITY: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0";
 const MS_SCOPE: &str = "XboxLive.signin XboxLive.offline_access";
-pub const MS_REDIRECT: &str = "https://login.microsoftonline.com/common/oauth2/nativeclient";
+pub const MS_REDIRECT: &str = "http://localhost";
+const MANUAL_REDIRECT: &str = "https://login.microsoftonline.com/common/oauth2/nativeclient";
 pub fn validate_client(id: &str) -> AppResult<&str> {
     let id = id.trim();
     if id.len() != 36
@@ -34,12 +35,12 @@ pub fn validate_client(id: &str) -> AppResult<&str> {
     }
     Ok(id)
 }
-pub fn preflight(dir: &Path, device: bool) -> Value {
+pub fn preflight(dir: &Path, manual: bool) -> Value {
     let client = client::Client::load(dir);
-    json!({"mode":if device{"device"}else{"browser"},"authority":AUTHORITY,"scope":MS_SCOPE,
+    json!({"mode":"browser","authority":AUTHORITY,"scope":MS_SCOPE,
         "client_id_format_valid":client.valid(),"registration_verified":false,"network":false,
         "client_id_source":client.source.key(),"saved_client":client.saved,
-        "redirect_uri":if device{None}else{Some(MS_REDIRECT)},"hint":client.hint()})
+        "redirect_uri":if manual{MANUAL_REDIRECT}else{MS_REDIRECT},"hint":client.hint()})
 }
 fn random() -> AppResult<[u8; 32]> {
     let mut bytes = [0; 32];
@@ -65,7 +66,7 @@ fn parse_redirect(redirect: &str, expected_state: &str) -> AppResult<String> {
         }
     }
     url.set_query(None);
-    if url.as_str() != MS_REDIRECT
+    if url.as_str() != MANUAL_REDIRECT
         || states != [expected_state]
         || codes.len() != 1
         || codes[0].is_empty()
@@ -155,7 +156,6 @@ fn required<'a>(data: &'a Value, key: &str, stage: &str) -> AppResult<&'a str> {
 struct Reply {
     status: u16,
     value: Value,
-    after: u64,
 }
 impl Reply {
     fn checked(self, stage: &str) -> AppResult<Value> {
@@ -172,7 +172,7 @@ impl Reply {
             (_, Some(700016), _) => {
                 "AADSTS700016: confirm your app ID and personal-account audience."
             }
-            (_, Some(50011), _) => "AADSTS50011: register the exact nativeclient redirect URI.",
+            (_, Some(50011), _) => "AADSTS50011: register the matching desktop redirect URI.",
             ("invalid_scope", _, _) | (_, Some(70011), _) => {
                 "invalid_scope: confirm XboxLive.signin and XboxLive.offline_access."
             }
@@ -181,7 +181,7 @@ impl Reply {
             }
             ("authorization_declined" | "access_denied", _, _) => "Authorization denied.",
             ("bad_verification_code" | "expired_token" | "code_expired", _, _) => {
-                "Expired or invalid device code; restart login."
+                "Expired or invalid authorization code; restart login."
             }
             ("invalid_grant", _, _) => "Grant expired or revoked; sign in again.",
             (_, _, Some(2148916235)) => "Xbox services are unavailable in this account region.",
@@ -213,13 +213,19 @@ struct Service {
     local: Option<String>,
 }
 impl Service {
-    fn exchange(&self, id: &str, code: &str, verifier: &str) -> AppResult<Value> {
+    fn exchange(
+        &self,
+        id: &str,
+        code: &str,
+        verifier: &str,
+        redirect_uri: &str,
+    ) -> AppResult<Value> {
         self.call(
             "browser",
             Body::Form(&[
                 ("client_id", id),
                 ("grant_type", "authorization_code"),
-                ("redirect_uri", MS_REDIRECT),
+                ("redirect_uri", redirect_uri),
                 ("scope", MS_SCOPE),
                 ("code", code),
                 ("code_verifier", verifier),
@@ -228,8 +234,7 @@ impl Service {
     }
     fn request(&self, stage: &str, body: Body<'_>, timeout: Duration) -> AppResult<Reply> {
         let endpoint = match stage {
-            "device" => format!("{AUTHORITY}/devicecode"),
-            "browser" | "poll" | "refresh" => format!("{AUTHORITY}/token"),
+            "browser" | "refresh" => format!("{AUTHORITY}/token"),
             "xbox" => "https://user.auth.xboxlive.com/user/authenticate".into(),
             "xsts" => "https://xsts.auth.xboxlive.com/xsts/authorize".into(),
             "minecraft" => {
@@ -283,10 +288,6 @@ impl Service {
             }
         };
         let status = response.status();
-        let after = response
-            .header("Retry-After")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
         let mut buf = Vec::new();
         response
             .into_reader()
@@ -300,11 +301,7 @@ impl Service {
         if status == 200 && !value.is_object() {
             return Err(format!("[{stage}] Invalid JSON").into());
         }
-        Ok(Reply {
-            status,
-            value,
-            after,
-        })
+        Ok(Reply { status, value })
     }
     fn call(&self, stage: &str, body: Body<'_>) -> AppResult<Value> {
         self.request(stage, body, Duration::from_secs(25))?
@@ -421,14 +418,27 @@ impl MicrosoftAuth {
         Ok(id)
     }
     pub fn login(&mut self, dir: &Path) -> AppResult<()> {
+        self.browser_login(dir, false)
+    }
+    pub fn browser_login(&mut self, dir: &Path, manual: bool) -> AppResult<()> {
         let id = Self::interactive(dir)?;
+        let listener = if manual {
+            None
+        } else {
+            Some(browser::Callback::bind()?)
+        };
+        let uri = match &listener {
+            Some(l) => l.uri()?,
+            None => MANUAL_REDIRECT.to_owned(),
+        };
+        let redirect_uri = uri.as_str();
         let state = hex::encode(random()?);
         let verifier = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.encode(random()?));
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let args = form(&[
             ("client_id", &id),
             ("scope", MS_SCOPE),
-            ("redirect_uri", MS_REDIRECT),
+            ("redirect_uri", redirect_uri),
             ("response_type", "code"),
             ("prompt", "select_account"),
             ("state", &state),
@@ -438,21 +448,20 @@ impl MicrosoftAuth {
         let url = format!("{AUTHORITY}/authorize?{args}");
         println!("  Open the following link in your browser:\n  {url}");
         let _ = webbrowser::open(&url);
-        let redirect = read_entry(
-            "  Paste the complete redirect URL (hidden, Esc cancels): ",
-            true,
-        );
-        let redirect = zeroize::Zeroizing::new(redirect?);
-        let code = zeroize::Zeroizing::new(parse_redirect(redirect.trim(), &state)?);
+        let code = zeroize::Zeroizing::new(if let Some(listener) = listener {
+            println!(
+                "  Waiting for browser authorization / 等待浏览器授权 (Esc cancels, 5 min)..."
+            );
+            listener.wait(&state)?
+        } else {
+            let redirect = zeroize::Zeroizing::new(read_entry(
+                "  Paste the complete redirect URL (hidden, Esc cancels): ",
+                true,
+            )?);
+            parse_redirect(redirect.trim(), &state)?
+        });
         let service = Service::default();
-        let token = service.exchange(&id, &code, &verifier)?;
-        *self = service.finish(token, None, &id)?;
-        Ok(())
-    }
-    pub fn device_code_login(&mut self, dir: &Path) -> AppResult<()> {
-        let id = Self::interactive(dir)?;
-        let service = Service::default();
-        let token = device::authorize(&service, &id)?;
+        let token = service.exchange(&id, &code, &verifier, redirect_uri)?;
         *self = service.finish(token, None, &id)?;
         Ok(())
     }
@@ -474,7 +483,7 @@ mod tests {
     fn redirect_origin_state_and_code_are_required() {
         assert_eq!(
             parse_redirect(
-                &format!("{MS_REDIRECT}?code=hello%2Bworld&state=nonce"),
+                &format!("{MANUAL_REDIRECT}?code=hello%2Bworld&state=nonce"),
                 "nonce"
             )
             .unwrap(),
@@ -486,7 +495,7 @@ mod tests {
             "?state=nonce",
             "?code=x&state=nonce&state=nonce",
         ] {
-            assert!(parse_redirect(&format!("{MS_REDIRECT}{suffix}"), "nonce").is_err());
+            assert!(parse_redirect(&format!("{MANUAL_REDIRECT}{suffix}"), "nonce").is_err());
         }
         assert!(parse_redirect(
             "https://example.org/oauth20_desktop.srf?code=x&state=nonce",

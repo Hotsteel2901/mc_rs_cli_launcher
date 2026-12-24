@@ -4,6 +4,12 @@
 
 # Hot-RS-Launcher
 
+**选择实例**　运行 `hot-rs-launcher select` 或在 TUI 按 F6。模组、内容和启动共用当前实例。F7 修改独立启动设置，F8 调整游戏选项。
+
+**F2 · 全部操作**　在主界面按 F2，输入命令名或中文分类筛选。Enter 进入参数表，F3 切换常用与全部参数，Enter 编辑或开关，Tab 补全，Del 移除，F4 填入当前版本。QUERY 是第一个位置参数，EXTRA 用引号分隔其余路径。F10 预览，再按 F10 在当前游戏目录执行同一 CLI。回车返回并刷新。Esc 逐层返回。首页 ↑↓ 可直接切换实例。
+
+微软登录默认打开浏览器，应用需登记桌面回调 `http://localhost`。远程终端可选 `login --manual-callback`，详见[登录指南](docs/MICROSOFT.md)。
+
 [English](README.en.md) · **[中文完整教程](docs/USER-GUIDE.zh-CN.md)** · **[English guide](docs/USER-GUIDE.en.md)** · [TUI 快捷键](docs/TUI.md) · [验证方法](docs/REPRODUCE.md)
 
 用同一个 Rust 程序下载、配置和启动 Minecraft Java 版。写脚本用普通命令和 JSON；在终端里选实例、看进度、查日志，用 `hot-rs-launcher tui --lang zh`。不需要启动器图形界面或 WebView。
@@ -15,7 +21,7 @@
 |我想做什么|从这里开始|
 |---|---|
 |第一次安装 / 安全试跑|[构建、工作区、Java 与首次启动](docs/USER-GUIDE.zh-CN.md)|
-|登录或排查授权|[微软浏览器与设备码](docs/MICROSOFT.md) · [外置账号](docs/SERVICES.md)|
+|登录或排查授权|[微软浏览器与手动回调](docs/MICROSOFT.md) · [外置账号](docs/SERVICES.md)|
 |安装模组和整合包|[Modrinth 与 CurseForge](docs/USER-GUIDE.zh-CN.md) · [API 授权与分发限制](docs/SERVICES.md)|
 |升级前核对风险|[备份、恢复和删除保护](docs/USER-GUIDE.zh-CN.md) · [测试范围](docs/REPRODUCE.md)|
 
@@ -29,7 +35,7 @@
 
 ## 新入口与兼容性
 
-- **Microsoft**：先读 [注册、设备码与排错](docs/MICROSOFT.md)。账号页按 **5 → m**，缺少配置时会打开引导；**5 → i** 可随时管理当前游戏目录的客户端 ID。保存后按 **m** 再选设备码或浏览器。没有获批应用时，可用 **5 → a** 明确创建本地离线档案；它不授予正版权益。
+- **Microsoft**：先读 [注册、手动回调与排错](docs/MICROSOFT.md)。账号页按 **5 → m**，缺少配置时会打开引导；**5 → i** 可随时管理当前游戏目录的客户端 ID。保存后按 **m** 再选浏览器自动或手动回调。没有获批应用时，可用 **5 → a** 明确创建本地离线档案；它不授予正版权益。
 - **外置登录和 CurseForge**：[使用手册](docs/SERVICES.md)。TUI 账号页按 `y` 绑定、`Y` 解绑；首页、模组或内容页按大写 `C` 搜索 CurseForge。只通过终端交互，不新增 GUI。
 - **脚本迁移**：`remove-version` 与 `delete-version` 建议先预览；实际删除均须明确传入 `--yes`。旧的不带确认参数的删除脚本会报错，不会删除。
 - **验证与复现**：[平台构建与基准](docs/REPRODUCE.md)。本地模拟通过不等于线上账号授权、实际游戏兼容性或公网提速保证。
@@ -84,9 +90,9 @@ hot-rs-launcher stats --json
 # Microsoft 账号：把 CLIENT_UUID 替换成获准的应用程序（客户端）ID，不是密钥
 hot-rs-launcher microsoft-client CLIENT_UUID --dir ./minecraft
 hot-rs-launcher microsoft-client --json --dir ./minecraft
-hot-rs-launcher login --device-code --check --json --dir ./minecraft
+hot-rs-launcher login --check --json --dir ./minecraft
 hot-rs-launcher login --dir ./minecraft
-hot-rs-launcher login --device-code --dir ./minecraft
+hot-rs-launcher login --manual-callback --dir ./minecraft
 hot-rs-launcher accounts --dir ./minecraft
 hot-rs-launcher logout --dir ./minecraft
 
@@ -116,7 +122,7 @@ hot-rs-launcher doctor --dir ./minecraft
 hot-rs-launcher prune --dir ./minecraft            # 只预览
 hot-rs-launcher prune --yes --dir ./minecraft      # 真正删除未引用缓存
 hot-rs-launcher repair --dir ./minecraft --deep    # 校验并重下损坏文件
-hot-rs-launcher completions fish > ~/.config/fish/completions/hot-rs-launcher.fish
+hot-rs-launcher completions fish --output ~/.config/fish/completions/hot-rs-launcher.fish
 ```
 
 默认目录是可执行文件所在目录下的 `minecraft/`。`-v` / `--version` 指 **Minecraft 版本**；启动器版本使用 `--launcher-version`。`latest` 和 `latest-snapshot` 分别解析最新正式版和快照版。省略命令等同 `play`。
@@ -236,6 +242,23 @@ hot-rs-launcher play -v 1.21.4 --java /path/to/java
 - 启动时优先选择与版本要求精确匹配的本机 JDK，其次才下载 Mojang runtime，最后回退到系统 Java。用 `--java` 显式指定时会提示版本不符。
 
 ## 实例管理
+
+选择的是本地实例 ID。即使两个整合包使用相同的 Minecraft 版本，也可以分别配置。
+
+```sh
+hot-rs-launcher select 1.20.1
+hot-rs-launcher config --ram 4G --gc g1
+hot-rs-launcher options renderDistance=10
+hot-rs-launcher list-mods
+hot-rs-launcher list-saves
+hot-rs-launcher list-mods -v 1.21.4
+hot-rs-launcher select --json
+hot-rs-launcher select --reset
+```
+
+- 在交互终端直接执行 `select`，输入序号选择，直接回车取消。脚本用 `select --json` 查询。按 Tab 可补全本地实例 ID。
+- 上例只有倒数第三条命令临时查看 1.21.4。每个 `--dir` 单独记录选择，`select --reset` 清除记录，`config --reset` 清除当前实例的启动覆盖。
+- 磁盘上的实例丢失时，依赖已保存选择的命令会停止。用 `select <ID>` 重新选择。删除整个实例仍需指定 ID 并加 `--yes`。
 
 ```sh
 hot-rs-launcher list-installed
@@ -425,7 +448,27 @@ hot-rs-launcher completions bash       # 也可指定 zsh、fish、powershell �
 - `doctor` 探测宿主机物理内存并给出智能 `-Xmx` 建议，报告当前下载源/分片/限速配置；从不访问钥匙串，也不会创建账号或密钥文件；网络检查失败只记为警告，离线实例仍可启动。设置 `MC_LAUNCHER_NO_NETWORK=1` 可完全跳过联网探测。
 - `prune` 默认只预览，`--yes` 才删除。它先解析每个已安装实例的版本 JSON，只删除没有任何实例引用的 `libraries/**`（保留加载器 profile JSON）与 `assets/objects/**`；任一实例元数据无法解析时会拒绝执行，避免误删。
 - `repair` 的默认检查只看文件是否存在，`--deep` 会重算 SHA-1。确认损坏后按 `--yes` 调用与 `download` 相同的幂等下载流程，不会改变实例存档或模组。
-- `completions` 输出对应 shell 的补全脚本，包含全部动作与参数。
+
+## 终端 Tab 补全
+
+先确认 `hot-rs-launcher` 已在 `PATH` 中。选择自己的 Shell，在交互终端执行对应的命令。需要每次启动时生效，可把同一行写入相应配置文件。
+
+| Shell | 当前会话启用 | 配置文件 |
+|---|---|---|
+| Bash | `source <(hot-rs-launcher completions bash)` | `~/.bashrc` |
+| Zsh | `source <(hot-rs-launcher completions zsh)` | `~/.zshrc`，放在 `compinit` 或框架初始化之后 |
+| Fish | `hot-rs-launcher completions fish \| source` | `~/.config/fish/config.fish` |
+| PowerShell | `hot-rs-launcher completions pwsh \| Out-String \| Invoke-Expression` | `$PROFILE` |
+| Elvish | `eval (hot-rs-launcher completions elvish \| slurp)` | `~/.config/elvish/rc.elv` |
+
+Zsh 尚未初始化补全时，先执行 `autoload -Uz compinit && compinit`。只加载自己信任的启动器生成的脚本。也可以用 `--output 路径` 保存脚本，自动创建父目录并拒绝覆盖已有文件。升级旧版静态脚本后需重新加载。
+
+试着在以下位置按 Tab。补全只读取本地数据，使用光标前的 `--dir` 和 `-v`，不会下载清单、登录或初始化游戏目录。
+
+- `hot-rs-launcher ins` 补全安装命令，`play --loader=ne` 补成 `--loader=neoforge`。
+- `hot-rs-launcher --dir ./minecraft play -v ` 列出本地实例。下载和安装加载器时还会读取已有的版本清单缓存。
+- `hot-rs-launcher disable-mod -v 1.21.4 ` 只列启用中的模组。换成 `enable-mod` 只列已禁用的模组。
+- `backup-save`、`enable-resourcepack`、`enable-shader`、`restore-backup` 和 `ping` 可补全存档、资源包、光影、备份和服务器书签。
 
 ## 启动参数
 

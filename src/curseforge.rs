@@ -522,12 +522,12 @@ fn display(value: &Value) {
         value["page"], value["total"]
     );
 }
-pub fn run(matches: &clap::ArgMatches, dir: &Path) -> AppResult<()> {
+pub fn run(matches: &clap::ArgMatches, dir: &Path, selected: Option<&str>) -> AppResult<()> {
     let field = |k: &str| matches.get_one::<String>(k).map(String::as_str);
     let arg = field("QUERY").unwrap_or_default();
     let action = field("ACTION").unwrap_or_default();
     let api = Catalogue::new(field("cf-api-key"))?;
-    let version = field("version").map(|v| instance::instance_base(dir, v));
+    let version = selected.map(|v| instance::instance_base(dir, v));
     let filter = Filter {
         version: version.as_deref(),
         loader: field("loader"),
@@ -563,7 +563,7 @@ pub fn run(matches: &clap::ArgMatches, dir: &Path) -> AppResult<()> {
             identifier(arg)?,
             file,
             Install {
-                instance: field("version"),
+                instance: selected,
                 game_dir: dir,
                 manual_dir: field("manual-dir").map(PathBuf::from),
                 threads: *matches.get_one("threads").unwrap_or(&8),

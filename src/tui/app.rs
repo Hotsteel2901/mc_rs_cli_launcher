@@ -252,6 +252,11 @@ pub enum InputAction {
     ImportResourcePack,
     ImportShader,
     InstanceRam,
+    InstanceJava,
+    InstanceJvm,
+    InstanceGc,
+    InstanceWidth,
+    InstanceHeight,
     InstanceServer,
     InstanceNotes,
     PingServer,
@@ -275,6 +280,7 @@ pub enum ConfirmAction {
         loader_override: Option<String>,
     },
     ResetSettings,
+    ResetInstance(String),
     RemoveVersion(String),
     BackupInstance(String),
     ApplyUpdates,
@@ -327,7 +333,7 @@ pub enum QuickAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginMode {
     Browser,
-    DeviceCode,
+    ManualBrowser,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,9 +356,13 @@ pub enum AppCommand {
 pub enum MouseAction {
     Noop,
     Nav(Screen),
+    PickInstance,
+    InstanceConfigShortcut,
+    GameOptionsShortcut,
     OpenPalette,
     PaletteRow(usize),
     DashboardPrimary,
+    ActivateInstance(usize),
     DashboardActivity,
     QuickAction(QuickAction),
     StatVersions,
@@ -763,6 +773,28 @@ pub fn palette_commands(lang: Lang) -> Vec<CommandItem> {
             keywords: "disk usage storage stats size playtime space",
         },
         CommandItem {
+            id: "select",
+            category: tr("INSTANCE", "实例"),
+            title: tr("Select instance", "选择当前实例"),
+            hint: tr(
+                "Switch the CLI and TUI target",
+                "切换 CLI 和 TUI 的当前版本",
+            ),
+            shortcut: "F6",
+            keywords: "select switch version instance 切换版本",
+        },
+        CommandItem {
+            id: "instance-config",
+            category: tr("INSTANCE", "实例"),
+            title: tr("Instance launch settings", "实例启动设置"),
+            hint: tr(
+                "RAM, Java, JVM, GC, window and server",
+                "内存、Java、JVM、GC、窗口和服务器",
+            ),
+            shortcut: "F7",
+            keywords: "config java ram gc server settings",
+        },
+        CommandItem {
             id: "game-options",
             category: tr("INSTANCE", "实例"),
             title: tr("Edit Minecraft options.txt", "编辑 Minecraft options.txt"),
@@ -770,7 +802,7 @@ pub fn palette_commands(lang: Lang) -> Vec<CommandItem> {
                 "Apply FPS presets or edit render distance, FOV and language",
                 "一键应用帧率预设或修改视距、帧率上限与语言",
             ),
-            shortcut: "o",
+            shortcut: "F8",
             keywords: "options txt preset performance balanced quality fps render distance fov",
         },
         CommandItem {
@@ -1651,6 +1683,9 @@ pub struct App {
     pub show_job_panel: bool,
     pub job: Option<JobView>,
     pub versions: Vec<VersionRow>,
+    selection_required: bool,
+    loaded_instance: Option<String>,
+    log_target: Option<String>,
     pub version_sel: usize,
     pub version_state: ListState,
     pub mods: Vec<ModRow>,
@@ -1818,6 +1853,9 @@ impl App {
             show_job_panel: true,
             job: None,
             versions: Vec::new(),
+            selection_required: false,
+            loaded_instance: None,
+            log_target: None,
             version_sel: 0,
             version_state: ListState::default(),
             mods: Vec::new(),
@@ -1922,6 +1960,9 @@ impl App {
         app.refresh_local();
         if let Some(version) = bootstrap.version {
             if app.versions.iter().any(|row| row.id == version) {
+                if app.settings.active_version.as_ref() != Some(&version) {
+                    app.settings.active_loader = None;
+                }
                 app.settings.active_version = Some(version.clone());
                 app.save_settings_silent();
                 app.refresh_local();
@@ -1982,7 +2023,7 @@ impl App {
         let mut valid_ids = Vec::with_capacity(installed.len());
         let mut skipped_invalid = 0usize;
         for id in installed.into_iter().rev() {
-            if crate::util::validate_component(&id).is_err() {
+            if crate::selection::check(&self.game_dir, &id).is_err() {
                 skipped_invalid += 1;
                 continue;
             }
@@ -2021,9 +2062,7 @@ impl App {
                         loaders.push(label.to_string());
                     }
                 }
-                let mods = ModManager::new(&game_dir).list_mods(id);
-                let mods_enabled = mods.iter().filter(|(_, enabled, _)| *enabled).count();
-                let mods_disabled = mods.len() - mods_enabled;
+                let (mods_enabled, mods_disabled) = ModManager::new(&game_dir).mod_counts(id);
                 let metadata = std::fs::read(version_dir.join(format!("{id}.json")))
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
@@ -2098,19 +2137,27 @@ impl App {
             );
         }
 
+        if let Some(active) = self.settings.active_version.as_deref() {
+            self.selection_required = !self.versions.iter().any(|row| row.id == active);
+            if self.selection_required {
+                let message = if self.lang() == Lang::Chinese {
+                    format!("实例 {active} 不可用，按 F6 重新选择")
+                } else {
+                    format!("{active} unavailable · F6 to choose an instance")
+                };
+                self.log_and_toast(LogLevel::Warn, message);
+                self.settings.active_version = None;
+                self.settings.active_loader = None;
+            }
+        }
         if self.versions.is_empty() {
             self.version_sel = 0;
             self.version_state = ListState::default();
-            self.settings.active_version = None;
         } else {
-            if self
-                .settings
-                .active_version
-                .as_deref()
-                .is_none_or(|active| !self.versions.iter().any(|row| row.id == active))
-            {
+            if self.settings.active_version.is_none() && !self.selection_required {
+                // An automatic choice stays local until the user explicitly selects it.
+                self.settings.active_loader = None;
                 self.settings.active_version = Some(self.versions[0].id.clone());
-                self.save_settings_silent();
             }
             self.version_sel = previous_sel
                 .and_then(|id| self.versions.iter().position(|row| row.id == id))
@@ -2159,6 +2206,23 @@ impl App {
     pub fn refresh_mods(&mut self) {
         use rayon::prelude::*;
 
+        if self.loaded_instance != self.settings.active_version {
+            self.loaded_instance = self.settings.active_version.clone();
+            self.mods.clear();
+            self.mod_sel = 0;
+            self.mods_filter.clear();
+            self.mods_filtering = false;
+            self.save_sel = 0;
+            self.pack_sel = 0;
+            self.shader_sel = 0;
+            self.mod_updates.clear();
+            self.updates_request = self.updates_request.wrapping_add(1);
+            self.updates_loading = false;
+            self.game_log = None;
+            self.game_log_scroll = 0;
+            self.game_log_loading = false;
+            self.log_target = None;
+        }
         let previous = self.mods.get(self.mod_sel).map(|row| row.file.clone());
         self.mods.clear();
         if let Some(version) = self.settings.active_version.as_deref() {
@@ -2185,29 +2249,29 @@ impl App {
                 })
                 .collect();
             self.shader_loaders =
-                crate::content::ContentManager::new(&self.game_dir).shader_loader_status(version);
+                crate::content::ContentManager::new(&self.game_dir).refresh_shader_status(version);
         } else {
             self.shader_loaders = crate::content::ShaderLoaderStatus::default();
         }
-        for row in self.mods.iter_mut() {
-            row.update = self
-                .mod_updates
-                .iter()
-                .find(|update| {
-                    update
-                        .file
-                        .file_name()
-                        .map(|name| name.to_string_lossy().to_string())
-                        .as_deref()
-                        == Some(row.file.as_str())
-                })
-                .map(|update| update.latest.clone());
+        let mut updates = HashMap::with_capacity(self.mod_updates.len());
+        for update in &self.mod_updates {
+            if let Some(name) = update.file.file_name().and_then(|n| n.to_str()) {
+                updates.entry(name).or_insert(&update.latest);
+            }
         }
-        self.mods.sort_by(|a, b| {
-            b.enabled
-                .cmp(&a.enabled)
-                .then_with(|| a.display.to_lowercase().cmp(&b.display.to_lowercase()))
-        });
+        for row in &mut self.mods {
+            row.update = updates.get(row.file.as_str()).copied().cloned();
+        }
+        self.mods
+            .sort_by_cached_key(|m| (!m.enabled, m.display.to_lowercase()));
+        if let Some(row) = self
+            .versions
+            .iter_mut()
+            .find(|v| Some(&v.id) == self.settings.active_version.as_ref())
+        {
+            row.mods_enabled = self.mods.iter().filter(|m| m.enabled).count();
+            row.mods_disabled = self.mods.len() - row.mods_enabled;
+        }
         self.mod_sel = previous
             .and_then(|file| self.mods.iter().position(|row| row.file == file))
             .unwrap_or(0)
@@ -3313,6 +3377,30 @@ impl App {
         {
             return self.open_curseforge();
         }
+        if key.code == KeyCode::F(6) {
+            self.open_installed_version_picker();
+            return AppCommand::None;
+        }
+        if matches!(
+            self.screen,
+            Screen::Dashboard
+                | Screen::Mods
+                | Screen::Content
+                | Screen::Settings
+                | Screen::Versions
+        ) {
+            match key.code {
+                KeyCode::F(7) | KeyCode::Char('K') => {
+                    self.open_instance_config_picker();
+                    return AppCommand::None;
+                }
+                KeyCode::F(8) => {
+                    self.open_game_options_picker();
+                    return AppCommand::None;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Char('q') => {
                 self.request_quit();
@@ -3460,6 +3548,9 @@ impl App {
     fn apply_mouse_action(&mut self, action: MouseAction, double_click: bool) -> AppCommand {
         match action {
             MouseAction::Noop => {}
+            MouseAction::PickInstance => self.open_installed_version_picker(),
+            MouseAction::InstanceConfigShortcut => self.open_instance_config_picker(),
+            MouseAction::GameOptionsShortcut => self.open_game_options_picker(),
             MouseAction::Nav(screen) => {
                 self.screen = screen;
                 self.search.open = false;
@@ -3482,6 +3573,11 @@ impl App {
                 if let Some(cmd_id) = chosen {
                     self.modal = None;
                     return self.execute_palette_command(cmd_id);
+                }
+            }
+            MouseAction::ActivateInstance(idx) => {
+                if let Some(row) = self.versions.get(idx) {
+                    self.set_active_version(row.id.clone());
                 }
             }
             MouseAction::DashboardPrimary => return self.play_active(),
@@ -3723,7 +3819,7 @@ impl App {
                         chosen = Some(if index == 0 {
                             LoginMode::Browser
                         } else {
-                            LoginMode::DeviceCode
+                            LoginMode::ManualBrowser
                         });
                     } else {
                         *selected = index.min(1);
@@ -3889,6 +3985,21 @@ impl App {
     }
     fn handle_dashboard_key(&mut self, key: KeyEvent) -> AppCommand {
         match key.code {
+            KeyCode::Up | KeyCode::Down if self.versions.len() > 1 => {
+                let pos = self
+                    .versions
+                    .iter()
+                    .position(|v| Some(&v.id) == self.settings.active_version.as_ref())
+                    .unwrap_or_default();
+                let n = self.versions.len();
+                let next = if key.code == KeyCode::Up {
+                    (pos + n - 1) % n
+                } else {
+                    (pos + 1) % n
+                };
+                self.set_active_version(self.versions[next].id.clone());
+                AppCommand::None
+            }
             KeyCode::Enter | KeyCode::Char('p') => self.play_active(),
             KeyCode::Char('u') => {
                 // The dashboard update badge opens the known results. Checking
@@ -4024,15 +4135,21 @@ impl App {
                 self.open_remote_picker();
                 AppCommand::None
             }
-            KeyCode::Char('i') => {
-                if let Some(version) = self.selected_version().map(|row| row.id.clone()) {
-                    if self.settings.active_version.as_deref() != Some(version.as_str()) {
-                        self.settings.active_version = Some(version);
-                        self.save_settings_silent();
-                        self.refresh_mods();
+            KeyCode::Char('i' | 'm' | 'w' | 's') => {
+                if let Some(version) = self.selected_version().map(|v| v.id.clone()) {
+                    if self.settings.active_version.as_ref() != Some(&version) {
+                        self.set_active_version(version.clone());
+                        if self.settings.active_version.as_ref() != Some(&version) {
+                            return AppCommand::None;
+                        }
+                    }
+                    match key.code {
+                        KeyCode::Char('m') => self.screen = Screen::Mods,
+                        KeyCode::Char('w') => self.screen = Screen::Content,
+                        KeyCode::Char('s') => self.open_search(),
+                        _ => self.open_loader_picker(),
                     }
                 }
-                self.open_loader_picker();
                 AppCommand::None
             }
             KeyCode::Char('r') => {
@@ -4041,10 +4158,6 @@ impl App {
                     LogLevel::Info,
                     self.lang().pick("Version list refreshed", "版本列表已刷新"),
                 );
-                AppCommand::None
-            }
-            KeyCode::Char('s') => {
-                self.open_search();
                 AppCommand::None
             }
             KeyCode::Char('d') => {
@@ -4094,10 +4207,7 @@ impl App {
                 self.confirm_backup_instance();
                 AppCommand::None
             }
-            KeyCode::Char('K') => {
-                self.open_instance_config_picker();
-                AppCommand::None
-            }
+
             _ => AppCommand::None,
         }
     }
@@ -5450,6 +5560,8 @@ impl App {
                 self.tools_cursor = 10;
                 self.begin_disk_stats();
             }
+            "select" => self.open_installed_version_picker(),
+            "instance-config" => self.open_instance_config_picker(),
             "game-options" => self.open_game_options_picker(),
             "mods-enable-all" => self.confirm_set_all_mods(true),
             "mods-disable-all" => self.confirm_set_all_mods(false),
@@ -5864,7 +5976,7 @@ impl App {
                     let mode = if *selected == 0 {
                         LoginMode::Browser
                     } else {
-                        LoginMode::DeviceCode
+                        LoginMode::ManualBrowser
                     };
                     request = Some(ModalRequest::Login(mode));
                     close = true;
@@ -6102,6 +6214,24 @@ impl App {
                 self.begin_mod_install(slug, title, version_id, loader_override);
                 AppCommand::None
             }
+            ConfirmAction::ResetInstance(target) => {
+                let manager = InstanceManager::new(&self.game_dir);
+                let mut marker = manager.read_config(&target);
+                marker.clear_overrides();
+                if let Err(e) = manager.write_config(&target, &marker) {
+                    self.log_and_toast(LogLevel::Error, e.to_string());
+                } else {
+                    self.refresh_local();
+                    self.log_and_toast(
+                        LogLevel::Ok,
+                        format!(
+                            "{} · {target}",
+                            self.lang().pick("Overrides cleared", "已清除独立设置")
+                        ),
+                    );
+                }
+                AppCommand::None
+            }
             ConfirmAction::ResetSettings => {
                 self.reset_settings();
                 AppCommand::None
@@ -6135,10 +6265,6 @@ impl App {
                     self.game_dir.clone(),
                     version.clone(),
                 );
-                if self.settings.active_version.as_deref() == Some(version.as_str()) {
-                    self.settings.active_version = None;
-                    self.save_settings_silent();
-                }
                 AppCommand::None
             }
             ConfirmAction::ApplyUpdates => {
@@ -6598,6 +6724,73 @@ impl App {
                 self.open_drop_import(existing);
                 Ok(())
             }
+            field @ (InputAction::InstanceJava
+            | InputAction::InstanceJvm
+            | InputAction::InstanceGc
+            | InputAction::InstanceWidth
+            | InputAction::InstanceHeight) => {
+                let lang = self.lang();
+                let id = self
+                    .config_target
+                    .clone()
+                    .ok_or_else(|| lang.pick("No instance selected", "未选择实例").to_owned())?;
+                let manager = InstanceManager::new(&self.game_dir);
+                let mut marker = manager.read_config(&id);
+                let raw = value.trim();
+                let text = (!raw.is_empty()).then(|| raw.to_owned());
+                match field {
+                    InputAction::InstanceJava => {
+                        marker.java = text
+                            .as_deref()
+                            .map(crate::java::executable_path)
+                            .transpose()
+                            .map_err(|e| e.to_string())?;
+                    }
+                    InputAction::InstanceJvm => {
+                        crate::split_args(raw)?;
+                        marker.jvm_args = text;
+                    }
+                    InputAction::InstanceGc => {
+                        if !raw.is_empty() {
+                            crate::launcher::GcPreset::parse(raw)?;
+                        }
+                        marker.gc = text.filter(|v| !v.eq_ignore_ascii_case("auto"));
+                    }
+                    InputAction::InstanceWidth | InputAction::InstanceHeight => {
+                        let n = text
+                            .map(|v| {
+                                v.parse::<std::num::NonZeroU32>()
+                                    .map(|n| n.get())
+                                    .map_err(|_| {
+                                        lang.pick(
+                                            "Enter a positive pixel count",
+                                            "请输入正整数像素值",
+                                        )
+                                        .to_owned()
+                                    })
+                            })
+                            .transpose()?;
+                        if field == InputAction::InstanceWidth {
+                            marker.width = n;
+                        } else {
+                            marker.height = n;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                manager
+                    .write_config(&id, &marker)
+                    .map_err(|e| e.to_string())?;
+                self.refresh_local();
+                self.log_and_toast(
+                    LogLevel::Ok,
+                    format!(
+                        "{} · {id}",
+                        lang.pick("Instance settings saved", "已保存实例设置")
+                    ),
+                );
+                Ok(())
+            }
             InputAction::InstanceRam => {
                 let lang = self.lang();
                 let id = self
@@ -6876,7 +7069,7 @@ impl App {
                 let Some(target) = self
                     .config_target
                     .clone()
-                    .or_else(|| self.selected_version().map(|v| v.id.clone()))
+                    .or_else(|| self.instance_target().map(|v| v.id.clone()))
                 else {
                     return AppCommand::None;
                 };
@@ -6966,22 +7159,37 @@ impl App {
                         });
                     }
                     "reset" => {
-                        marker.clear_overrides();
-                        if let Err(error) = manager.write_config(&target, &marker) {
-                            self.log_and_toast(LogLevel::Error, error.to_string());
-                        } else {
-                            self.refresh_local();
-                            self.log_and_toast(
-                                LogLevel::Ok,
-                                if lang == Lang::Chinese {
-                                    format!("已清除实例 {target} 的所有独立覆盖配置")
-                                } else {
-                                    format!("Cleared all overrides for instance {target}")
-                                },
-                            );
+                        let prompt = lang.pick("Reset instance settings?", "重置实例独立设置？");
+                        let detail = lang.pick(
+                            "Restore global launch settings. Keep notes, stats and game options.",
+                            "恢复全局启动设置。保留备注、游玩统计和游戏选项。",
+                        );
+                        self.modal = Some(Modal::Confirm {
+                            title: format!("{prompt} · {target}"),
+                            lines: vec![detail.into()],
+                            action: ConfirmAction::ResetInstance(target),
+                            danger: true,
+                        });
+                    }
+                    key => {
+                        if let Some(f) = instance_fields(&marker, lang)
+                            .into_iter()
+                            .find(|f| f.key == key)
+                        {
+                            self.modal = Some(Modal::Input {
+                                title: format!("{} · {target}", f.label),
+                                hint: format!(
+                                    "{} · {}",
+                                    f.hint,
+                                    lang.pick("Empty inherits global", "留空跟随全局")
+                                ),
+                                input: TextInput::new(f.value.unwrap_or_default())
+                                    .with_max_chars(4096),
+                                action: f.action,
+                                error: None,
+                            });
                         }
                     }
-                    _ => {}
                 }
             }
             PickerKind::GameOptions => {
@@ -6989,7 +7197,7 @@ impl App {
                 let Some(target) = self
                     .option_target_version
                     .clone()
-                    .or_else(|| self.selected_version().map(|v| v.id.clone()))
+                    .or_else(|| self.instance_target().map(|v| v.id.clone()))
                     .or_else(|| self.settings.active_version.clone())
                 else {
                     return AppCommand::None;
@@ -7269,31 +7477,22 @@ impl App {
             );
             return;
         }
+        if let Err(error) = crate::selection::save(&self.game_dir, Some(&version)) {
+            self.log_and_toast(LogLevel::Error, error);
+            return;
+        }
+        if self.settings.active_version.as_ref() != Some(&version) {
+            self.settings.active_loader = None;
+        }
+        self.selection_required = false;
         self.settings.active_version = Some(version.clone());
+        if !self.versions_filter.value().is_empty() {
+            self.versions_filter.clear();
+        }
         if let Some(index) = self.versions.iter().position(|row| row.id == version) {
             self.version_sel = index;
             self.version_state.select(Some(index));
         }
-        let loaders = self
-            .versions
-            .iter()
-            .find(|row| row.id == version)
-            .map(|row| row.loaders.clone())
-            .unwrap_or_default();
-        if let Some(preference) = self.settings.active_loader.as_deref() {
-            let label = loader_label(preference);
-            if !loaders
-                .iter()
-                .any(|value| value.eq_ignore_ascii_case(label))
-            {
-                self.settings.active_loader = None;
-            }
-        }
-        self.settings_autosave_blocked = false;
-        self.save_settings_silent();
-        self.mod_updates.clear();
-        self.game_log = None;
-        self.game_log_scroll = 0;
         self.refresh_mods();
         self.refresh_content();
         let lang = self.lang();
@@ -7349,6 +7548,12 @@ impl App {
             );
             return AppCommand::None;
         }
+        if self.settings.active_version.as_ref() != Some(&version) {
+            self.set_active_version(version.clone());
+            if self.settings.active_version.as_ref() != Some(&version) {
+                return AppCommand::None;
+            }
+        }
         let Some(account) = self.account_for(Some(&version)) else {
             self.screen = Screen::Accounts;
             // The empty-state choices are already actionable; a toast would
@@ -7368,8 +7573,6 @@ impl App {
             self.open_client_setup();
             return AppCommand::None;
         }
-        self.settings.active_version = Some(version);
-        self.save_settings_silent();
         AppCommand::Suspend(SuspendTask::Launch)
     }
 
@@ -7740,13 +7943,17 @@ impl App {
         );
     }
 
+    fn instance_target(&self) -> Option<&VersionRow> {
+        if self.screen == Screen::Versions {
+            self.selected_version()
+        } else {
+            self.current_version()
+        }
+    }
+
     pub fn confirm_backup_instance(&mut self) {
         let lang = self.lang();
-        let Some(version) = self
-            .selected_version()
-            .or_else(|| self.current_version())
-            .map(|row| row.id.clone())
-        else {
+        let Some(version) = self.instance_target().map(|row| row.id.clone()) else {
             self.toast(
                 LogLevel::Warn,
                 lang.pick("No instance selected", "未选择实例"),
@@ -7778,11 +7985,7 @@ impl App {
 
     pub fn open_instance_config_picker(&mut self) {
         let lang = self.lang();
-        let Some(version) = self
-            .selected_version()
-            .or_else(|| self.current_version())
-            .map(|row| row.id.clone())
-        else {
+        let Some(version) = self.instance_target().map(|row| row.id.clone()) else {
             self.toast(
                 LogLevel::Warn,
                 lang.pick("No instance selected", "未选择实例"),
@@ -7808,7 +8011,7 @@ impl App {
             .notes
             .clone()
             .unwrap_or_else(|| lang.pick("none", "无").into());
-        let items = vec![
+        let mut items = vec![
             PickerItem {
                 id: "ram".into(),
                 label: lang
@@ -7863,6 +8066,25 @@ impl App {
                 installed: false,
             },
         ];
+        for f in instance_fields(&marker, lang) {
+            let custom = f.value.is_some();
+            items.insert(
+                items.len() - 1,
+                PickerItem {
+                    id: f.key.into(),
+                    label: f.label.into(),
+                    meta: f
+                        .value
+                        .unwrap_or_else(|| lang.pick("global default", "跟随全局").into()),
+                    tag: if custom {
+                        "custom".into()
+                    } else {
+                        String::new()
+                    },
+                    installed: custom,
+                },
+            );
+        }
         self.modal = Some(Modal::Picker(PickerState::new(
             if lang == Lang::Chinese {
                 format!("实例独立配置 · {version}")
@@ -8236,11 +8458,7 @@ impl App {
 
     pub fn open_game_options_picker(&mut self) {
         let lang = self.lang();
-        let Some(version) = self
-            .selected_version()
-            .or_else(|| self.current_version())
-            .map(|row| row.id.clone())
-        else {
+        let Some(version) = self.instance_target().map(|row| row.id.clone()) else {
             self.toast(
                 LogLevel::Warn,
                 lang.pick("No instance selected", "未选择实例"),
@@ -8511,6 +8729,7 @@ impl App {
         if self.game_log_loading {
             return;
         }
+        self.log_target = Some(version.clone());
         self.game_log_loading = true;
         jobs::start_load_game_log(
             self.tx.clone(),
@@ -8922,15 +9141,24 @@ impl App {
             })
             .collect();
         let lang = self.lang();
-        self.modal = Some(Modal::Picker(PickerState::new(
-            lang.pick("Active Minecraft version", "活跃 Minecraft 版本"),
+        let mut picker = PickerState::new(
+            lang.pick("Select instance", "选择当前实例"),
             lang.pick(
-                "Used by the mods and launch screens · enter select · esc close",
-                "用于模组和启动界面 · 回车选择 · esc 关闭",
+                "Type to filter · Enter applies to CLI & TUI · Esc cancel",
+                "输入筛选 · 回车同步 CLI 和 TUI · Esc 取消",
             ),
             PickerKind::InstalledVersions,
             items,
-        )));
+        );
+        if let Some(index) = picker
+            .items
+            .iter()
+            .position(|item| Some(&item.id) == active.as_ref())
+        {
+            picker.selected = index;
+            picker.list_state.select(Some(index));
+        }
+        self.modal = Some(Modal::Picker(picker));
     }
 
     pub fn open_search(&mut self) {
@@ -9955,6 +10183,9 @@ impl App {
                 );
             }
             BackendEvent::GameLog { instance, snapshot } => {
+                if self.log_target.as_deref() != Some(&instance) {
+                    return;
+                }
                 self.game_log_loading = false;
                 let lang = self.lang();
                 match snapshot {
@@ -10226,6 +10457,7 @@ impl App {
                 self.spawn_particles(theme::palette().green, 34);
                 let activated = self.pending_activate.take();
                 if let Some(version) = activated.as_ref() {
+                    self.settings.active_loader = None;
                     self.settings.active_version = Some(version.clone());
                     self.save_settings_silent();
                 }
@@ -10475,8 +10707,8 @@ impl App {
             LoginMode::Browser => auth
                 .login(&self.game_dir)
                 .map_err(|e| login_error(e.to_string()))?,
-            LoginMode::DeviceCode => auth
-                .device_code_login(&self.game_dir)
+            LoginMode::ManualBrowser => auth
+                .browser_login(&self.game_dir, true)
                 .map_err(|e| login_error(e.to_string()))?,
         };
         let uid = crate::util::format_uuid(&auth.uuid);
@@ -10646,6 +10878,54 @@ fn version_kind_label(lang: Lang, kind: &str) -> String {
         "snapshot" => lang.pick("snapshot", "快照").to_string(),
         other => other.to_string(),
     }
+}
+
+struct InstanceField {
+    key: &'static str,
+    label: &'static str,
+    hint: &'static str,
+    value: Option<String>,
+    action: InputAction,
+}
+
+fn instance_fields(marker: &crate::instance::InstanceMarker, lang: Lang) -> [InstanceField; 5] {
+    [
+        InstanceField {
+            key: "java",
+            label: lang.pick("Java executable", "Java 可执行文件"),
+            hint: lang.pick("Path to Java", "Java 路径"),
+            value: marker.java.clone(),
+            action: InputAction::InstanceJava,
+        },
+        InstanceField {
+            key: "jvm",
+            label: lang.pick("JVM arguments", "JVM 参数"),
+            hint: "-Dkey=value",
+            value: marker.jvm_args.clone(),
+            action: InputAction::InstanceJvm,
+        },
+        InstanceField {
+            key: "gc",
+            label: lang.pick("Garbage collector", "垃圾回收器"),
+            hint: "g1 / zgc / parallel / serial / none",
+            value: marker.gc.clone(),
+            action: InputAction::InstanceGc,
+        },
+        InstanceField {
+            key: "width",
+            label: lang.pick("Window width", "窗口宽度"),
+            hint: "px",
+            value: marker.width.map(|n| n.to_string()),
+            action: InputAction::InstanceWidth,
+        },
+        InstanceField {
+            key: "height",
+            label: lang.pick("Window height", "窗口高度"),
+            hint: "px",
+            value: marker.height.map(|n| n.to_string()),
+            action: InputAction::InstanceHeight,
+        },
+    ]
 }
 
 fn loader_label(id: &str) -> &'static str {
@@ -11446,13 +11726,47 @@ mod tests {
             download_sha1: None,
         });
 
-        app.set_active_version("1.20.1".into());
+        app.mods_filter.insert_str("old");
+        app.screen = Screen::Versions;
+        app.version_sel = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Content);
+        assert!(app.mods_filter.value().is_empty());
+        assert_eq!(
+            crate::selection::active(dir.path()).unwrap().as_deref(),
+            Some("1.20.1")
+        );
+        app.version_sel = 0;
+        app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE));
+        assert_eq!(app.config_target.as_deref(), Some("1.20.1"));
+        app.modal = None;
+        assert!(app.apply_input(InputAction::InstanceWidth, "0").is_err());
+        assert!(app.apply_input(InputAction::InstanceGc, "invalid").is_err());
+        app.apply_input(InputAction::InstanceGc, "g1").unwrap();
+        app.apply_input(InputAction::InstanceWidth, "1280").unwrap();
+        app.apply_input(InputAction::InstanceJvm, "-Dfoo=bar")
+            .unwrap();
+        let manager = InstanceManager::new(dir.path());
+        let cfg = manager.read_config("1.20.1");
+        assert_eq!(cfg.width, Some(1280));
+        assert_eq!(cfg.gc.as_deref(), Some("g1"));
+        assert_eq!(cfg.jvm_args.as_deref(), Some("-Dfoo=bar"));
+        assert!(manager.read_config("1.21.4").width.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        assert_eq!(app.option_target_version.as_deref(), Some("1.20.1"));
+        app.modal = None;
+
         assert!(
             app.mod_updates.is_empty(),
             "stale mod_updates must be cleared"
         );
         assert_eq!(app.resourcepacks.len(), 1);
         assert_eq!(app.resourcepacks[0].file, "only-1201");
+        std::fs::remove_dir_all(dir.path().join("versions/1.20.1")).unwrap();
+        app.refresh_local();
+        app.refresh_local();
+        assert!(app.settings.active_version.is_none());
+        assert!(app.resourcepacks.is_empty());
     }
 
     #[test]

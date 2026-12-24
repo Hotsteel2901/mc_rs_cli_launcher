@@ -234,6 +234,7 @@ pub fn start_remove_version(
         let report = crate::instance::InstanceManager::new(&game_dir)
             .remove(&version, false, false)
             .map_err(|error| error.to_string())?;
+        crate::sync_active_version(&game_dir, &version, None);
         Ok(format!(
             "Deleted {version} ({} freed)",
             crate::tui::theme::format_bytes(report.freed_bytes)

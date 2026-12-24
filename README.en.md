@@ -4,6 +4,10 @@
 
 # Hot-RS-Launcher
 
+**Select an instance** with `hot-rs-launcher select` or F6. Use `select ID` to persist a local instance per game directory, `select --json` to inspect it and `select --reset` to clear it. Launch, mods, content, settings and completion share this target. An explicit `-v ID` overrides it for one operation. On the Versions page press v to select, m for mods or w for content. F7 edits instance launch settings and F8 edits game options.
+
+**F2 · All actions** opens a searchable list and option editor. F3 switches between common and all options. Enter edits or toggles, Tab completes values, Del clears, F4 adds the active version and F10 reviews. Press F10 again to run the CLI in the current game directory. Enter returns and refreshes. Switch instances with ↑↓ on the dashboard. Register `http://localhost` for automatic browser sign-in.
+
 [简体中文](README.md) · **[Full English guide](docs/USER-GUIDE.en.md)** · **[中文使用教程](docs/USER-GUIDE.zh-CN.md)** · [Verification](docs/REPRODUCE.md)
 
 A Rust launcher for Minecraft Java Edition. Use normal commands and JSON in scripts or open the keyboard-first Ratatui interface in the same executable. No launcher GUI or WebView.
@@ -40,7 +44,7 @@ The download needs network access. Review the Java requirement and preview befor
 
 |Goal|Where to start|
 |---|---|
-|Microsoft|Press **5 → m** for setup if needed, or **5 → i** to manage the ID. Save an approved public application UUID with `microsoft-client CLIENT_UUID --dir ./minecraft`. Runtime `MC_LAUNCHER_CLIENT_ID` overrides the saved ID, then the build default. Invalid overrides block fallback. `login --device-code --check --json --dir ./minecraft` is a local syntax check, not approval or ownership. See [setup, Fish and recovery](docs/USER-GUIDE.en.md).|
+|Microsoft|Press **5 → m** for setup if needed, or **5 → i** to manage the ID. Save an approved public application UUID with `microsoft-client CLIENT_UUID --dir ./minecraft`. Runtime `MC_LAUNCHER_CLIENT_ID` overrides the saved ID, then the build default. Invalid overrides block fallback. `login --check --json --dir ./minecraft` is a local syntax check, not approval or ownership. See [setup, Fish and recovery](docs/USER-GUIDE.en.md).|
 |External identities|On 2 select an instance with v. Use 5 → y to bind, Y to unbind. Only use a trusted compatible provider. A pinned, verified authlib-injector is required; no Microsoft identity is created.|
 |Java and instances|Select a Java executable in Settings (6) or manage runtimes in Tools (9). On Versions use K for overrides, B for backups and i for Fabric, Quilt, Forge or NeoForge.|
 |Content|s browses Modrinth. Uppercase C on Dashboard, Mods or Content opens the terminal CurseForge selector. Provide an authorized API key via `MC_LAUNCHER_CF_API_KEY` at runtime. No guessed CDN URLs. Check dependencies manually for CurseForge.|
@@ -59,6 +63,18 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 cargo test --locked preview_dashboard_for_manual_review -- --ignored
 ```
+
+## Shell completion
+
+Put `hot-rs-launcher` on PATH. Run the matching line in your shell or add it to the shell profile. In Zsh, initialize completion with `autoload -Uz compinit && compinit` first if needed.
+
+- Bash — `source <(hot-rs-launcher completions bash)`
+- Zsh — `source <(hot-rs-launcher completions zsh)`
+- Fish — `hot-rs-launcher completions fish | source`
+- PowerShell — `hot-rs-launcher completions pwsh | Out-String | Invoke-Expression`
+- Elvish — `eval (hot-rs-launcher completions elvish | slurp)`
+
+Only load scripts from a trusted executable. Add `--output PATH` to save a script without overwriting existing files. Regenerate old static scripts after upgrading. Press Tab after `hot-rs-launcher --dir ./minecraft play -v ` or `hot-rs-launcher disable-mod -v 1.21.4 `. Completion uses local instances, cached download versions, mod state, worlds, packs, backups and bookmarks. Place the game directory and version before the cursor. No network or login is required.
 
 See [the complete tutorial](docs/USER-GUIDE.en.md) for account setup, install and recovery examples. The [verification guide](docs/REPRODUCE.md) includes local HTTP and PTY replay commands. No third-party credentials are bundled.
 

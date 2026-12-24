@@ -872,26 +872,54 @@ impl ModManager {
     }
 
     /// List installed mods for a version.
+    fn mod_entries(
+        &self,
+        version: &str,
+    ) -> impl Iterator<Item = (std::fs::DirEntry, String, bool)> {
+        std::fs::read_dir(self.mods_dir(version))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let enabled = name.ends_with(".jar");
+                if !(enabled || name.ends_with(".jar.disabled"))
+                    || !entry.file_type().ok()?.is_file()
+                {
+                    return None;
+                }
+                Some((entry, name, enabled))
+            })
+    }
+
+    /// The instance library only needs counts. Skip size lookups and sorting.
+    pub fn mod_counts(&self, version: &str) -> (usize, usize) {
+        self.mod_entries(version)
+            .fold((0, 0), |(on, off), (_, _, enabled)| {
+                if enabled {
+                    (on + 1, off)
+                } else {
+                    (on, off + 1)
+                }
+            })
+    }
+
     pub fn list_mods(&self, mc_version: &str) -> Vec<(String, bool, u64)> {
-        let mods_dir = self.mods_dir(mc_version);
-        let mut results = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&mods_dir) {
-            let mut files: Vec<_> = entries.flatten().collect();
-            files.sort_by_key(|e| e.file_name());
-            for f in files {
-                let name = f.file_name().to_string_lossy().to_string();
-                if !f.file_type().is_ok_and(|kind| kind.is_file()) {
-                    continue;
+        let mut entries: Vec<_> = self.mod_entries(mc_version).collect();
+        entries.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+        entries
+            .into_iter()
+            .map(|(entry, mut name, enabled)| {
+                if !enabled {
+                    name.truncate(name.len() - ".disabled".len())
                 }
-                let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-                if name.ends_with(".jar.disabled") {
-                    results.push((name[..name.len() - 9].to_string(), false, size));
-                } else if name.ends_with(".jar") {
-                    results.push((name, true, size));
-                }
-            }
-        }
-        results
+                (
+                    name,
+                    enabled,
+                    entry.metadata().map(|m| m.len()).unwrap_or(0),
+                )
+            })
+            .collect()
     }
 
     /// An exact filename wins; fuzzy queries must identify exactly one regular file.

@@ -313,14 +313,14 @@ def run(args):
         runcli("offline", "Local")
         runcli("tui", ok=False)
         trial = dict(env, MC_LAUNCHER_CLIENT_ID="11111111-1111-4111-b111-111111111111")
-        for option in [[], ["--device-code"]]:
+        for option in [[], ["--manual-callback"]]:
             cfg = json.loads(
                 runcli("login", "--check", "--json", *option, custom=trial)
             )
             assert cfg["network"] is False and not cfg["registration_verified"]
         runcli(
             "login",
-            "--device-code",
+            "--manual-callback",
             "--check",
             "--json",
             ok=False,
