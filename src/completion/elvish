@@ -1,0 +1,4 @@
+set edit:completion:arg-completer[hot-rs-launcher] = {|@words|
+    var before = $words[1..-1]
+    put (hot-rs-launcher __complete :$words[-1] $@before)
+}

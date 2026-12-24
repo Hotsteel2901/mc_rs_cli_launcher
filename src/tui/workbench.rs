@@ -56,6 +56,12 @@ pub struct Desk {
     values: BTreeMap<String, String>,
     filter: TextInput,
     edit: Option<TextInput>,
+    all_fields: bool,
+    choices: Vec<String>,
+    suggestions: Vec<String>,
+    choice_rows: std::ops::Range<u16>,
+    choice_offset: usize,
+    suggestion: Option<usize>,
     review: bool,
     sel: usize,
     error: String,
@@ -133,56 +139,7 @@ impl Desk {
         desk
     }
     fn prioritize(&mut self) {
-        let preferred: &[&str] = match self.action.as_str() {
-            "login" => &["--check", "--manual-callback", "--lang", "--json"],
-            "microsoft-client" => &["QUERY", "--reset", "--lang", "--json", "--yes"],
-            "play" | "launch" => &[
-                "--version",
-                "--loader",
-                "--ram",
-                "--java",
-                "--server",
-                "--dry-run",
-                "--jvm-args",
-            ],
-            "download" => &[
-                "--version",
-                "--threads",
-                "--official",
-                "--bmcl",
-                "--no-assets",
-            ],
-            "config" => &[
-                "--version",
-                "--notes",
-                "--ram",
-                "--gc",
-                "--server",
-                "--reset",
-            ],
-            "import" => &["QUERY", "EXTRA", "--version", "--dry-run"],
-            "logs" => &["--version", "--errors", "--crash", "--filter"],
-            "servers" => &["--ping", "--json"],
-            "accounts" | "list-installed" | "stats" | "doctor" => &["--json"],
-            a if a.starts_with("cf-") => &[
-                "QUERY",
-                "--cf-kind",
-                "--version",
-                "--loader",
-                "--cf-api-key",
-                "--json",
-            ],
-            a if a.contains("search") => &[
-                "QUERY",
-                "--version",
-                "--loader",
-                "--browse",
-                "--category",
-                "--limit",
-                "--interactive",
-            ],
-            _ => &["QUERY", "--version", "--loader", "--dry-run", "--json"],
-        };
+        let preferred = crate::completion::preferred(&self.action);
         self.fields.sort_by_key(|f| {
             preferred
                 .iter()
@@ -197,11 +154,14 @@ impl Desk {
             &self.fields
         };
         let q = self.filter.value().to_lowercase();
+        let preferred = crate::completion::preferred(&self.action);
         let mut rows: Vec<_> = list
             .iter()
             .filter(|i| {
                 if self.review {
                     self.values.contains_key(&i.name)
+                } else if !self.action.is_empty() && !self.all_fields && q.is_empty() {
+                    preferred.contains(&i.name.as_str()) || self.values.contains_key(&i.name)
                 } else {
                     i.name.to_lowercase().contains(&q) || i.help.to_lowercase().contains(&q)
                 }
@@ -277,10 +237,45 @@ impl Desk {
         }
         cmd
     }
+    pub fn failed(&mut self, lang: Lang, reason: &str) {
+        self.review = false;
+        self.reset();
+        self.error = format!(
+            "{} · {reason}",
+            lang.pick(
+                "Command failed. Edit the retained fields and review again",
+                "执行失败，参数已保留，可修改后重新预览"
+            )
+        );
+    }
     fn reset(&mut self) {
         self.filter.clear();
         self.sel = 0;
         self.error.clear()
+    }
+    fn suggest(&mut self, app: &App, key: &str, prefix: &str) {
+        self.suggestion = None;
+        self.suggestions = crate::completion::values(
+            &self.action,
+            key,
+            &app.game_dir,
+            self.values.get("--version").map(String::as_str),
+            prefix,
+        );
+    }
+    // Filter a field snapshot while typing. Only explicit completion requests
+    // re-read the filesystem when the snapshot has no matching entry.
+    fn filter_choices(&mut self) {
+        self.suggestion = None;
+        self.suggestions.clear();
+        if let Some(edit) = &self.edit {
+            self.suggestions.extend(
+                self.choices
+                    .iter()
+                    .filter(|s| s.starts_with(edit.value()))
+                    .cloned(),
+            );
+        }
     }
     pub fn input(&mut self, event: Event, app: &App) -> Outcome {
         let (key, ctrl) = match event {
@@ -290,10 +285,23 @@ impl Desk {
             {
                 (k.code, k.modifiers.contains(KeyModifiers::CONTROL))
             }
-            Event::Mouse(m) if self.edit.is_none() => match m.kind {
+            Event::Mouse(m) => match m.kind {
                 MouseEventKind::ScrollUp => (K::Up, false),
                 MouseEventKind::ScrollDown => (K::Down, false),
-                MouseEventKind::Down(MouseButton::Left) if self.visible.contains(&m.row) => {
+                MouseEventKind::Down(MouseButton::Left)
+                    if self.edit.is_some() && self.choice_rows.contains(&m.row) =>
+                {
+                    let index = self.choice_offset + usize::from(m.row - self.choice_rows.start);
+                    if let (Some(edit), Some(value)) = (&mut self.edit, self.suggestions.get(index))
+                    {
+                        edit.set(value.clone());
+                        self.suggestion = Some(index);
+                    }
+                    return Outcome::Stay;
+                }
+                MouseEventKind::Down(MouseButton::Left)
+                    if self.edit.is_none() && self.visible.contains(&m.row) =>
+                {
                     self.sel = self.first + usize::from(m.row - self.visible.start);
                     (K::Enter, false)
                 }
@@ -301,7 +309,8 @@ impl Desk {
             },
             Event::Paste(s) if !self.review => {
                 if let Some(edit) = &mut self.edit {
-                    edit.insert_str(&s)
+                    edit.insert_str(&s);
+                    self.filter_choices();
                 } else {
                     self.filter.insert_str(&s);
                     self.sel = 0
@@ -314,6 +323,35 @@ impl Desk {
         let rows = self.rows();
         let last = rows.len().saturating_sub(1);
         let current = rows.get(self.sel).map(|i| (i.name.clone(), i.value));
+        if self.edit.is_some() && matches!(key, K::Tab | K::BackTab | K::Down | K::Up) {
+            if let Some((name, _)) = current {
+                if self.suggestions.is_empty() {
+                    let prefix = self.edit.as_ref().unwrap().value().to_owned();
+                    self.suggest(app, &name, &prefix);
+                }
+                let n = self.suggestions.len();
+                if n == 0 {
+                    self.error = app
+                        .lang()
+                        .pick("No local matches", "没有匹配的本地候选")
+                        .into()
+                } else {
+                    let reverse = matches!(key, K::Up | K::BackTab);
+                    let next = match (self.suggestion, reverse) {
+                        (Some(i), true) => (i + n - 1) % n,
+                        (Some(i), false) => (i + 1) % n,
+                        (None, true) => n - 1,
+                        (None, false) => 0,
+                    };
+                    self.suggestion = Some(next);
+                    self.edit
+                        .as_mut()
+                        .unwrap()
+                        .set(self.suggestions[next].clone());
+                }
+            }
+            return Outcome::Stay;
+        }
         if let Some(edit) = &mut self.edit {
             match key {
                 K::Esc => self.edit = None,
@@ -326,6 +364,9 @@ impl Desk {
                         }
                     }
                     self.edit = None;
+                    if !self.filter.value().is_empty() {
+                        self.reset()
+                    }
                 }
                 K::Left => edit.left(),
                 K::Right => edit.right(),
@@ -336,6 +377,16 @@ impl Desk {
                 K::Char('u') if ctrl => edit.clear(),
                 K::Char(c) if !ctrl => edit.insert_char(c),
                 _ => (),
+            }
+            if self.edit.is_none() {
+                self.choices.clear();
+                self.choice_rows = 0..0;
+            }
+            if matches!(
+                key,
+                K::Backspace | K::Delete | K::Char(_) | K::Enter | K::Esc
+            ) {
+                self.filter_choices();
             }
             return Outcome::Stay;
         }
@@ -366,9 +417,15 @@ impl Desk {
                 Err(e) => self.error = e,
             },
             _ if self.review => (),
+            K::F(3) if !self.action.is_empty() => {
+                self.all_fields = !self.all_fields;
+                self.reset()
+            }
             K::F(4) if !self.action.is_empty() => {
                 if let Some(v) = app.current_version() {
                     self.values.insert("--version".into(), v.id.clone());
+                } else {
+                    self.error = app.lang().pick("No active instance", "没有当前实例").into();
                 }
             }
             K::Delete => {
@@ -380,11 +437,14 @@ impl Desk {
                 if let Some((name, takes_value)) = current {
                     if self.action.is_empty() {
                         self.action = name;
+                        self.all_fields = false;
                         self.prioritize();
                         self.reset()
                     } else if takes_value {
                         let mut edit = TextInput::default().with_max_chars(8192);
                         edit.set(self.values.get(&name).cloned().unwrap_or_default());
+                        self.suggest(app, &name, "");
+                        self.choices.clone_from(&self.suggestions);
                         self.edit = Some(edit)
                     } else if self.values.remove(&name).is_none() {
                         self.values.insert(name, String::new());
@@ -420,28 +480,65 @@ impl Desk {
         .areas(area);
         let h = list.height as usize;
         let count = self.rows().len();
+        self.sel = self.sel.min(count.saturating_sub(1));
         self.first = self.sel.saturating_sub(h / 2).min(count.saturating_sub(h));
         self.visible = list.y..list.y + h.min(count) as u16;
         let rows = self.rows();
         let browse = self.action.is_empty();
-        let stage = if browse {
+        let current = rows.get(self.sel);
+        let field_name = current.map(|item| item.name.clone()).unwrap_or_default();
+        let stage = if self.edit.is_some() {
+            l.pick("02  VALUE", "02  参数值")
+        } else if browse {
             l.pick("01  ACTIONS", "01  全部操作")
         } else if self.review {
             l.pick("03  REVIEW", "03  确认执行")
+        } else if self.all_fields || !self.filter.value().is_empty() {
+            l.pick("02  OPTIONS", "02  全部参数")
         } else {
-            l.pick("02  OPTIONS", "02  配置参数")
+            l.pick("02  COMMON", "02  常用参数")
+        };
+        let counter = if self.edit.is_some() {
+            match self.suggestion {
+                Some(idx) => format!("{}   {}/{}", field_name, idx + 1, self.suggestions.len()),
+                None => field_name.clone(),
+            }
+        } else {
+            format!("{}/{}", (self.sel + 1).min(rows.len()), rows.len())
+        };
+        let second = if !browse && !self.review && self.edit.is_none() {
+            let summary = self
+                .fields
+                .iter()
+                .filter(|item| self.values.contains_key(&item.name))
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>();
+            if summary.is_empty() {
+                l.pick("  CLI defaults", "  使用 CLI 默认值").to_owned()
+            } else {
+                format!(
+                    "  {} {}   {}",
+                    l.pick("Set", "已设置"),
+                    summary.len(),
+                    summary.join("  ")
+                )
+            }
+        } else {
+            String::new()
+        };
+        let heading = if area.width < 74 {
+            format!(" {stage}  {}  {counter}", self.action)
+        } else {
+            format!("  HOT / RS    {stage}    {}    {counter}", self.action)
         };
         frame.render_widget(
-            Paragraph::new(format!(
-                "  HOT / RS    {stage}    {}    {}/{}",
-                self.action,
-                (self.sel + 1).min(rows.len()),
-                rows.len()
-            ))
+            Paragraph::new(vec![
+                Line::from(heading),
+                Line::styled(second, base.fg(p.text_dim).bg(p.surface)),
+            ])
             .style(bold.fg(p.green).bg(p.surface)),
             title,
         );
-        let current = rows.get(self.sel);
         let secret = |key: &str| matches!(key, "--cf-api-key" | "--proxy");
         let line = if self.review {
             Line::from(format!("  --dir {}", app.game_dir.display()))
@@ -468,6 +565,67 @@ impl Desk {
             )
         };
         frame.render_widget(Paragraph::new(line).style(base.fg(p.cyan)), query);
+        if let Some((item, _)) = current.zip(self.edit.as_ref()) {
+            let description = item.help.clone();
+            let selected = self.suggestion;
+            let offset = selected
+                .unwrap_or(0)
+                .saturating_sub(h / 2)
+                .min(self.suggestions.len().saturating_sub(h));
+            self.choice_rows = list.y..list.y + h.min(self.suggestions.len()) as u16;
+            self.choice_offset = offset;
+            let lines = self
+                .suggestions
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(h)
+                .map(|(index, value)| {
+                    if selected == Some(index) {
+                        Line::styled(format!("  › {value}"), bold.bg(p.cyan).fg(p.bg))
+                    } else {
+                        Line::styled(format!("    {value}"), base)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let body = if lines.is_empty() {
+                Paragraph::new(l.pick(
+                    "  Type a value · Tab to complete",
+                    "  直接输入值，按 Tab 尝试补全",
+                ))
+                .style(base.fg(p.text_dim))
+            } else {
+                Paragraph::new(lines)
+            };
+            frame.render_widget(body, list);
+            let help = if self.error.is_empty() {
+                format!(
+                    "  {}  ·  {}\n  {}",
+                    field_name,
+                    self.suggestions.len(),
+                    description
+                )
+            } else {
+                self.error.clone()
+            };
+            frame.render_widget(
+                Paragraph::new(help)
+                    .wrap(Wrap { trim: false })
+                    .style(base.bg(p.surface).fg(p.gold)),
+                detail,
+            );
+            let hint = l.pick(
+                "Tab / ↑↓ select   Enter save   Ctrl+U clear   Esc discard",
+                "Tab / ↑↓ 选值   Enter 保存   Ctrl+U 清空   Esc 放弃",
+            );
+            frame.render_widget(
+                Paragraph::new(hint)
+                    .style(bold.fg(p.cyan))
+                    .wrap(Wrap { trim: false }),
+                keys,
+            );
+            return;
+        }
         let start = self.first;
         let lines = rows
             .iter()
@@ -524,12 +682,7 @@ impl Desk {
                 .style(base.bg(p.surface).fg(p.gold)),
             detail,
         );
-        let hint = if self.edit.is_some() {
-            l.pick(
-                "Enter save   Ctrl+U clear   Esc discard",
-                "Enter 保存   Ctrl+U 清空   Esc 放弃",
-            )
-        } else if self.review {
+        let hint = if self.review {
             l.pick(
                 "F10 run in terminal   Esc edit",
                 "F10 在终端执行   Esc 返回编辑",
@@ -541,8 +694,8 @@ impl Desk {
             )
         } else {
             l.pick(
-                "Enter edit/toggle   Del unset   F4 active version   F10 review   Esc back",
-                "Enter 编辑或切换   Del 移除   F4 当前版本   F10 预览   Esc 返回",
+                "Enter edit   Del unset   F3 all/common   F4 version   F10 review   Esc back",
+                "Enter 编辑   Del 移除   F3 全部/常用   F4 当前版本   F10 预览   Esc 返回",
             )
         };
         frame.render_widget(

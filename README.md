@@ -4,7 +4,7 @@
 
 # Hot-RS-Launcher
 
-**F2 · 全部操作**　在主界面按 F2，输入命令名或中文分类筛选。Enter 进入参数表，输入关键词筛选参数，Enter 编辑或开关，Del 移除，F4 填入当前版本。QUERY 是第一个位置参数，EXTRA 用引号分隔其余路径。F10 预览，再按 F10 在当前游戏目录执行同一 CLI。回车返回并刷新。Esc 逐层返回。首页 ↑↓ 可直接切换实例。
+**F2 · 全部操作**　在主界面按 F2，输入命令名或中文分类筛选。Enter 进入参数表，F3 切换常用与全部参数，Enter 编辑或开关，Tab 补全，Del 移除，F4 填入当前版本。QUERY 是第一个位置参数，EXTRA 用引号分隔其余路径。F10 预览，再按 F10 在当前游戏目录执行同一 CLI。回车返回并刷新。Esc 逐层返回。首页 ↑↓ 可直接切换实例。
 
 微软登录默认打开浏览器，应用需登记桌面回调 `http://localhost`。远程终端可选 `login --manual-callback`，详见[登录指南](docs/MICROSOFT.md)。
 
@@ -120,7 +120,7 @@ hot-rs-launcher doctor --dir ./minecraft
 hot-rs-launcher prune --dir ./minecraft            # 只预览
 hot-rs-launcher prune --yes --dir ./minecraft      # 真正删除未引用缓存
 hot-rs-launcher repair --dir ./minecraft --deep    # 校验并重下损坏文件
-hot-rs-launcher completions fish > ~/.config/fish/completions/hot-rs-launcher.fish
+hot-rs-launcher completions fish --output ~/.config/fish/completions/hot-rs-launcher.fish
 ```
 
 默认目录是可执行文件所在目录下的 `minecraft/`。`-v` / `--version` 指 **Minecraft 版本**；启动器版本使用 `--launcher-version`。`latest` 和 `latest-snapshot` 分别解析最新正式版和快照版。省略命令等同 `play`。
@@ -429,7 +429,27 @@ hot-rs-launcher completions bash       # 也可指定 zsh、fish、powershell �
 - `doctor` 探测宿主机物理内存并给出智能 `-Xmx` 建议，报告当前下载源/分片/限速配置；从不访问钥匙串，也不会创建账号或密钥文件；网络检查失败只记为警告，离线实例仍可启动。设置 `MC_LAUNCHER_NO_NETWORK=1` 可完全跳过联网探测。
 - `prune` 默认只预览，`--yes` 才删除。它先解析每个已安装实例的版本 JSON，只删除没有任何实例引用的 `libraries/**`（保留加载器 profile JSON）与 `assets/objects/**`；任一实例元数据无法解析时会拒绝执行，避免误删。
 - `repair` 的默认检查只看文件是否存在，`--deep` 会重算 SHA-1。确认损坏后按 `--yes` 调用与 `download` 相同的幂等下载流程，不会改变实例存档或模组。
-- `completions` 输出对应 shell 的补全脚本，包含全部动作与参数。
+
+## 终端 Tab 补全
+
+先确认 `hot-rs-launcher` 已在 `PATH` 中。选择自己的 Shell，在交互终端执行对应的命令。需要每次启动时生效，可把同一行写入相应配置文件。
+
+| Shell | 当前会话启用 | 配置文件 |
+|---|---|---|
+| Bash | `source <(hot-rs-launcher completions bash)` | `~/.bashrc` |
+| Zsh | `source <(hot-rs-launcher completions zsh)` | `~/.zshrc`，放在 `compinit` 或框架初始化之后 |
+| Fish | `hot-rs-launcher completions fish \| source` | `~/.config/fish/config.fish` |
+| PowerShell | `hot-rs-launcher completions pwsh \| Out-String \| Invoke-Expression` | `$PROFILE` |
+| Elvish | `eval (hot-rs-launcher completions elvish \| slurp)` | `~/.config/elvish/rc.elv` |
+
+Zsh 尚未初始化补全时，先执行 `autoload -Uz compinit && compinit`。只加载自己信任的启动器生成的脚本。也可以用 `--output 路径` 保存脚本，自动创建父目录并拒绝覆盖已有文件。升级旧版静态脚本后需重新加载。
+
+试着在以下位置按 Tab。补全只读取本地数据，使用光标前的 `--dir` 和 `-v`，不会下载清单、登录或初始化游戏目录。
+
+- `hot-rs-launcher ins` 补全安装命令，`play --loader=ne` 补成 `--loader=neoforge`。
+- `hot-rs-launcher --dir ./minecraft play -v ` 列出本地实例。下载和安装加载器时还会读取已有的版本清单缓存。
+- `hot-rs-launcher disable-mod -v 1.21.4 ` 只列启用中的模组。换成 `enable-mod` 只列已禁用的模组。
+- `backup-save`、`enable-resourcepack`、`enable-shader`、`restore-backup` 和 `ping` 可补全存档、资源包、光影、备份和服务器书签。
 
 ## 启动参数
 

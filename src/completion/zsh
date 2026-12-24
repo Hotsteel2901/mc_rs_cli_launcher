@@ -1,0 +1,23 @@
+#compdef hot-rs-launcher
+_hot_rs_launcher() {
+    emulate -L zsh
+    local -a before candidates
+    local word
+    integer i
+    for ((i=2; i<CURRENT; i++)); do
+        word=$words[i]
+        before+=("${(Q)word}")
+    done
+    candidates=("${(@f)$(command hot-rs-launcher __complete ":${(Q)PREFIX}" "${before[@]}")}")
+    [[ -n $candidates[1] ]] || return 1
+    if (( $#candidates == 1 )) && [[ $candidates[1] == */ ]]; then
+        compadd -S '' -- "${candidates[@]}"
+    else
+        compadd -- "${candidates[@]}"
+    fi
+}
+if [[ $ZSH_EVAL_CONTEXT == *:loadautofunc* || $funcstack[1] == _hot-rs-launcher ]]; then
+    _hot_rs_launcher
+else
+    compdef _hot_rs_launcher hot-rs-launcher
+fi

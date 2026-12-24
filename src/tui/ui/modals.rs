@@ -742,6 +742,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
                 "直接拖放 .zip/.mrpack 整合包、.jar 模组、存档、资源包或光影包到终端窗口",
             )),
         ]),
+        Line::from(vec![key("F2"),desc(tr("all actions · F3 options · Tab complete · F10 review","全部操作 · F3 切换参数 · Tab 补全 · F10 预览"))]),
         Line::from(vec![key("? / F1"), desc(tr("help · Home/End jump", "帮助 · Home/End 跳转首尾"))]),
         Line::from(vec![key("C"), desc(tr("CurseForge · Home / Mods / Content","CurseForge · 概览 / 模组 / 内容"))]),
         Line::from(vec![key("5 → y / Y"), desc(tr("bind / unbind instance login","绑定 / 解绑实例外置账号"))]),

@@ -408,7 +408,10 @@ fn event_loop(
                         let status = std::env::current_exe().and_then(|exe| {
                             workbench::Desk::command(exe, &app.game_dir, &args).status()
                         });
-                        desk = None;
+                        let ok = status.as_ref().is_ok_and(|s| s.success());
+                        if ok {
+                            desk = None;
+                        }
                         let message = match status {
                             Ok(s) => s.to_string(),
                             Err(e) => e.to_string(),
@@ -422,7 +425,20 @@ fn event_loop(
                         let _ = io::stdin().read_line(&mut String::new());
                         session.resume()?;
                         app.refresh_local();
-                        app.add_log(jobs::LogLevel::Info, format!("{} · {}", args[0], message));
+                        let level = if ok {
+                            jobs::LogLevel::Ok
+                        } else {
+                            jobs::LogLevel::Error
+                        };
+                        app.add_log(level, format!("{} · {}", args[0], message));
+                        if let Some(d) = &mut desk {
+                            d.failed(app.lang(), &message);
+                        } else {
+                            app.toast(
+                                level,
+                                format!("{} · {}", args[0], app.lang().pick("Completed", "已完成")),
+                            );
+                        }
                     }
                 }
                 continue;

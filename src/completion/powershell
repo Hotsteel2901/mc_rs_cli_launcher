@@ -1,0 +1,18 @@
+Register-ArgumentCompleter -Native -CommandName hot-rs-launcher,hot-rs-launcher.exe -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $before = @()
+    foreach ($node in $commandAst.CommandElements | Select-Object -Skip 1) {
+        if ($node.Extent.EndOffset -gt ($cursorPosition - $wordToComplete.Length)) { break }
+        if ($node -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+            $before += $node.Value
+        } else {
+            $before += $node.Extent.Text
+        }
+    }
+    $prefix = $wordToComplete -replace '^["'']', ''
+    hot-rs-launcher __complete ":$prefix" @before | ForEach-Object {
+        $value = $_
+        $insert = if ($value -match '[^a-zA-Z0-9_./:=+-]') { "'" + $value.Replace("'", "''") + "'" } else { $value }
+        [System.Management.Automation.CompletionResult]::new($insert, $value, 'ParameterValue', $value)
+    }
+}

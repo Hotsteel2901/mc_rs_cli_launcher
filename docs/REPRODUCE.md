@@ -44,6 +44,13 @@ Microsoft 设置脚本使用未嵌入应用 ID 的标准构建，临时游戏目
 
 基线没有增强的异常响应处理，故只对其运行首条和最后一条作性能比较。录制 116×34 真 PTY 首个完整刷新结束标记，进程是新进程，文件系统缓存未人为清空。测一次版本页切换、240 项列表连续五次下移；空闲输出是在第一轮进程预热 3.25 秒后分 3 个约 2 秒窗口统计，读取 /proc 中主进程的 CPU 与 RSS，不包括终端模拟器、模拟服务器、JVM 或系统显示开销。共享云机长尾会波动。每次运行的原始结果应单独保存，不把空闲 CPU 的 0 tick 解读为“绝对零占用”。
 
+## 补全与操作中心
+
+    python3 tools/replay_completions.py target/release/hot-rs-launcher
+    python3 tools/replay_workbench.py target/release/hot-rs-launcher
+
+第一条在临时目录中验证中文实例名和含空格的路径，逐个调用 PATH 中的 Bash、Zsh、Fish、pwsh 和 Elvish，缺少的 Shell 会显示 SKIP。第二条用 Linux PTY 验证 F2、F3、Tab 选值、命令失败后的参数保留和本地回调拒绝流程。两条命令都不改写用户的 Shell 配置。
+
 ## 风险与边界
 
 旧 Windows CI 的两个故障见 [历史运行](https://github.com/Hotsteel2901/mc_rs_cli_launcher/actions/runs/47504597655)。修正混用 Unix 空格转义与 Windows 驱动器路径时的切分，并让测试服务器读取完整 HTTP 请求体、对本机回环地址绕过环境代理、回收线程。后续的 [623fe21 三平台构建](https://github.com/Hotsteel2901/mc_rs_cli_launcher/actions/runs/48971536360) 已通过这些用例；这不是当前未提交改动的 CI 结果。实际微软端授权、Ely.by 登入、官方 CurseForge 密钥联调、系统钥匙串真实桌面环境、启动游戏、加载器安装器与公网测速也须在获准环境中另验。

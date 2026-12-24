@@ -1,0 +1,6 @@
+function __hot_rs_candidates
+    set -l words (commandline -opc)
+    set -l cur (commandline -ct | string unescape)
+    command hot-rs-launcher __complete ":$cur" $words[2..-1]
+end
+complete -c hot-rs-launcher -f -a '(__hot_rs_candidates)'

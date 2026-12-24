@@ -4,7 +4,7 @@
 
 # Hot-RS-Launcher
 
-**F2 · All actions** opens a searchable list and option editor. Enter edits or toggles, Del clears, F4 adds the active version and F10 reviews. Press F10 again to run the CLI in the current game directory. Enter returns and refreshes. Switch instances with ↑↓ on the dashboard. Register `http://localhost` for automatic browser sign-in.
+**F2 · All actions** opens a searchable list and option editor. F3 switches between common and all options. Enter edits or toggles, Tab completes values, Del clears, F4 adds the active version and F10 reviews. Press F10 again to run the CLI in the current game directory. Enter returns and refreshes. Switch instances with ↑↓ on the dashboard. Register `http://localhost` for automatic browser sign-in.
 
 [简体中文](README.md) · **[Full English guide](docs/USER-GUIDE.en.md)** · **[中文使用教程](docs/USER-GUIDE.zh-CN.md)** · [Verification](docs/REPRODUCE.md)
 
@@ -61,6 +61,18 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 cargo test --locked preview_dashboard_for_manual_review -- --ignored
 ```
+
+## Shell completion
+
+Put `hot-rs-launcher` on PATH. Run the matching line in your shell or add it to the shell profile. In Zsh, initialize completion with `autoload -Uz compinit && compinit` first if needed.
+
+- Bash — `source <(hot-rs-launcher completions bash)`
+- Zsh — `source <(hot-rs-launcher completions zsh)`
+- Fish — `hot-rs-launcher completions fish | source`
+- PowerShell — `hot-rs-launcher completions pwsh | Out-String | Invoke-Expression`
+- Elvish — `eval (hot-rs-launcher completions elvish | slurp)`
+
+Only load scripts from a trusted executable. Add `--output PATH` to save a script without overwriting existing files. Regenerate old static scripts after upgrading. Press Tab after `hot-rs-launcher --dir ./minecraft play -v ` or `hot-rs-launcher disable-mod -v 1.21.4 `. Completion uses local instances, cached download versions, mod state, worlds, packs, backups and bookmarks. Place the game directory and version before the cursor. No network or login is required.
 
 See [the complete tutorial](docs/USER-GUIDE.en.md) for account setup, install and recovery examples. The [verification guide](docs/REPRODUCE.md) includes local HTTP and PTY replay commands. No third-party credentials are bundled.
 

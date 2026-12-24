@@ -37,6 +37,38 @@ def run(binary):
             t.expect("LIBRARY", pos)
             quit(t)
         print("PASS F2 · instance switch, option filter, review, local execution and return")
+        with Pty(cmd + ["tui", "--lang", "en"], env, 86, 23) as t:
+            import pyte
+
+            def view(keys):
+                t.send(keys)
+                t.drain(.32)
+                screen = pyte.Screen(*t.size)
+                pyte.ByteStream(screen).feed(bytes(t.data))
+                return "\n".join(screen.display)
+
+            t.expect("Hot-RS")
+            assert "COMMON" in view("\x1bOQplay\r")
+            assert "OPTIONS" in view("\x1bOR")
+            assert "COMMON" in view("\x1bOR")
+            assert "1.21.4" in view("\r1.2")
+            assert "1.20.1" in view("\t\t\r")
+            assert "fabric" in view("loader\rf\t\r")
+            review = view("\x1b[21~")
+            assert "REVIEW" in review and "1.20.1" in review and "fabric" in review, review
+            view("\x1b")
+            view("\x1b")
+            assert "powershell" in view("completions\r\r")
+            view("invalid-shell\r")
+            view("\x1b[21~")
+            pos = t.send("\x1b[21~")
+            t.expect("Enter to return", pos)
+            result = view("\r")
+            assert "Command failed" in result and "invalid-shell" in result, result
+            view("\x1b")
+            view("\x1b")
+            quit(t)
+        print("PASS F3 · filtered instance and loader values, review, failed command retains edits")
         env.update(BROWSER="/bin/true", MC_LAUNCHER_CLIENT_ID="10000000-0203-4531-9012-300000000012")
         with Pty(cmd + ["login"], env) as t:
             t.expect("Waiting for browser")

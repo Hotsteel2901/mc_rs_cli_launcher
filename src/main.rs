@@ -6,6 +6,7 @@
 mod account;
 mod asset_import;
 mod auth;
+mod completion;
 mod content;
 mod curseforge;
 mod diagnose;
@@ -215,6 +216,7 @@ fn build_cli() -> Command {
         )
         .after_help(
             "Examples:\n  \
+             hot-rs-launcher completions bash            # Shell integration: bash/zsh/fish/powershell/elvish\n  \
              hot-rs-launcher tui --lang en --mode guided --no-splash\n  \
              hot-rs-launcher tui --lang zh --reduced-motion\n  \
              hot-rs-launcher microsoft-client CLIENT_UUID # Save approved public ID in this --dir\n  \
@@ -383,7 +385,7 @@ fn build_cli() -> Command {
         )
         .arg(arg!(--apply "Apply available mod updates").action(ArgAction::SetTrue))
         .arg(arg!(--all "Include disabled mods when checking updates").action(ArgAction::SetTrue))
-        .arg(arg!(-o --output <PATH> "Output file for export-modpack / backup"))
+        .arg(arg!(-o --output <PATH> "Output file for export-modpack / backup-save / completions"))
         .arg(arg!(--name <NAME> "New instance id (rename/copy) or pack name (import)"))
         .arg(
             arg!(--"keep-saves" "Keep saves/ when removing an instance").action(ArgAction::SetTrue),
@@ -586,7 +588,40 @@ fn reset_sigpipe() {}
 
 fn main() {
     reset_sigpipe();
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__complete")) {
+        let mut args = std::env::args_os()
+            .skip(2)
+            .map(|s| s.to_string_lossy().into_owned());
+        if let Some(current) = args.next() {
+            if let Some(prefix) = current.strip_prefix(':') {
+                for candidate in completion::candidates(prefix, &args.collect::<Vec<_>>()) {
+                    println!("{candidate}")
+                }
+            }
+        }
+        return;
+    }
     let matches = build_cli().get_matches();
+    if matches
+        .get_one::<String>("ACTION")
+        .is_some_and(|a| a == "completions")
+    {
+        let shell = matches
+            .get_one::<String>("QUERY")
+            .map(String::as_str)
+            .unwrap_or_default();
+        let Some(script) = completion::script(shell) else {
+            crate::die!("Specify a shell: bash, zsh, fish, powershell or elvish.")
+        };
+        if let Some(path) = matches.get_one::<String>("output") {
+            completion::save(script, std::path::Path::new(path))
+                .unwrap_or_else(|err| crate::die!(format!("Cannot create {path}: {err}")));
+            println!("Saved {path}");
+        } else {
+            print!("{script}");
+        }
+        return;
+    }
     let structured_output = matches.get_flag("json");
     crate::log::set_quiet(structured_output);
     crate::log::set_verbose(!structured_output && matches.get_flag("verbose"));
@@ -1445,7 +1480,7 @@ fn main() {
         }
         "stats" | "disk-usage" => cmd_stats(&game_dir, json_output),
         "wizard" | "init" => cmd_wizard(&mut launcher, &game_dir, setup_lang),
-        "completions" => cmd_completions(query.as_deref()),
+
         "tui" => {
             let explicit_ram = matches.value_source("ram") == Some(ValueSource::CommandLine);
             let explicit_threads =
@@ -5212,29 +5247,6 @@ fn cmd_wizard(
     println!("  hot-rs-launcher play      # Launch directly from CLI");
     println!("  hot-rs-launcher tui       # Open the modern terminal UI");
     println!("  hot-rs-launcher doctor    # Check environment health");
-}
-
-fn cmd_completions(shell: Option<&str>) {
-    use clap_complete::{generate, shells};
-    let shell = shell.unwrap_or_else(|| {
-        crate::die!(
-            "Specify a shell.",
-            "Example: hot-rs-launcher completions fish > ~/.config/fish/completions/hot-rs-launcher.fish"
-        )
-    });
-    let mut command = build_cli();
-    let bin = command.get_name().to_string();
-    let mut stdout = std::io::stdout();
-    match shell {
-        "bash" => generate(shells::Bash, &mut command, bin, &mut stdout),
-        "zsh" => generate(shells::Zsh, &mut command, bin, &mut stdout),
-        "fish" => generate(shells::Fish, &mut command, bin, &mut stdout),
-        "powershell" | "pwsh" => generate(shells::PowerShell, &mut command, bin, &mut stdout),
-        "elvish" => generate(shells::Elvish, &mut command, bin, &mut stdout),
-        other => crate::die!(format!(
-            "Unsupported shell '{other}'. Use bash, zsh, fish, powershell or elvish."
-        )),
-    }
 }
 
 fn cmd_backup(game_dir: &std::path::Path, id: &str, with_mods: bool) {

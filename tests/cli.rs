@@ -1987,3 +1987,107 @@ fn browser_callbacks_have_distinct_registration_targets() {
         assert_eq!(report["network"], false);
     }
 }
+
+#[test]
+fn shell_completion_is_local_contextual_and_read_only() {
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("有 空格");
+    let complete = |current: &str, before: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_hot-rs-launcher"))
+            .arg("__complete")
+            .arg(format!(":{current}"))
+            .arg("--dir")
+            .arg(&root)
+            .args(before)
+            .env("MC_LAUNCHER_CLIENT_ID", "must-not-be-printed")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(complete("-lne", &["play"]), ["-lneoforge"]);
+    assert_eq!(complete("compl", &[]), ["completions"]);
+    assert_eq!(complete("pw", &["completions"]), ["pwsh"]);
+    assert_eq!(complete("--loader=ne", &["play"]), ["--loader=neoforge"]);
+    assert_eq!(complete("f", &["play", "-l"]), ["fabric", "forge"]);
+    assert_eq!(complete("zh", &["tui", "--lang"]), ["zh"]);
+    let flags = complete("--", &["play", "--quilt", "--bmcl"]);
+    for absent in [
+        "--quilt",
+        "--forge",
+        "--fabric",
+        "--loader",
+        "--official",
+        "--bmcl",
+    ] {
+        assert!(!flags.iter().any(|f| f == absent));
+    }
+    assert!(complete("", &["play", "-v"]).is_empty());
+    assert!(!root.exists());
+    let version = root.join("versions/测试 1");
+    fs::create_dir_all(version.join("mods")).unwrap();
+    fs::write(version.join("测试 1.json"), "{}").unwrap();
+    fs::write(version.join("mods/one.jar"), "").unwrap();
+    fs::write(version.join("mods/two.jar.disabled"), "").unwrap();
+    fs::create_dir_all(version.join("saves/New World")).unwrap();
+    fs::write(version.join("saves/New World/level.dat"), "").unwrap();
+    fs::write(
+        root.join("launcher_servers.json"),
+        r#"{"servers":[{"name":"Test","address":"example.com:25565"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("version_manifest_v2.json"),
+        r#"{"versions":[{"id":"测试 1"},{"id":"1.20.4"},{"id":"../bad"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(complete("", &["play", "-v"]), ["测试 1"]);
+    assert_eq!(
+        complete("", &["download", "--version"]),
+        ["测试 1", "1.20.4", "latest", "latest-snapshot"]
+    );
+    assert_eq!(complete("one", &["disable-mod", "-v测试 1"]), ["one.jar"]);
+    assert_eq!(complete("测", &["copy-version"]), ["测试 1"]);
+    assert_eq!(
+        complete("", &["disable-mod", "--version=测试 1"]),
+        ["one.jar"]
+    );
+    assert_eq!(
+        complete("", &["enable-mod", "-v", "测试 1"]),
+        ["two.jar.disabled"]
+    );
+    assert_eq!(complete("New", &["backup-save"]), ["New World"]);
+    assert_eq!(complete("ex", &["play", "--server"]), ["example.com:25565"]);
+    assert!(complete("one", &["disable-mod", "-v", ".."]).is_empty());
+    assert!(complete("", &["cf-search", "--cf-api-key"]).is_empty());
+    assert!(!root.join("launcher_accounts.json").exists());
+}
+
+#[test]
+fn completion_scripts_export_without_clobbering_existing_files() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("nonexistent");
+    for shell in ["bash", "fish", "zsh", "powershell", "pwsh", "elvish"] {
+        let script = run(&root, &["completions", shell]);
+        assert!(
+            script.status.success()
+                && String::from_utf8_lossy(&script.stdout).contains("__complete")
+        );
+        let path = home.path().join("scripts").join(shell);
+        let args = ["completions", shell, "--output", path.to_str().unwrap()];
+        assert!(run(&root, &args).status.success());
+        assert_eq!(std::fs::read(&path).unwrap(), script.stdout);
+        std::fs::write(&path, "existing").unwrap();
+        assert!(!run(&root, &args).status.success());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing");
+    }
+    assert!(!root.exists());
+}
