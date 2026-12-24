@@ -1497,7 +1497,55 @@ fn version_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 
 // ── mods ──────────────────────────────────────────────────────────
 
+fn instance_actions(frame: &mut Frame, app: &App, area: Rect) -> Rect {
+    if area.height < 12 || area.width < 58 {
+        return area;
+    }
+    let [row, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+    let [switch, config, options] = Layout::horizontal([
+        Constraint::Min(16),
+        Constraint::Length(22),
+        Constraint::Length(20),
+    ])
+    .areas(row);
+    let p = theme::palette();
+    let lang = app.lang();
+    for (rect, text, color, action) in [
+        (
+            switch,
+            lang.pick(" F6  Switch", " F6  切换实例").to_owned(),
+            p.cyan,
+            MouseAction::PickInstance,
+        ),
+        (
+            config,
+            lang.pick(" F7  Instance settings", " F7  实例启动设置")
+                .to_owned(),
+            p.purple,
+            MouseAction::InstanceConfigShortcut,
+        ),
+        (
+            options,
+            lang.pick(" F8  Game options", " F8  游戏选项").to_owned(),
+            p.orange,
+            MouseAction::GameOptionsShortcut,
+        ),
+    ] {
+        frame.render_widget(
+            Paragraph::new(text).style(
+                Style::default()
+                    .fg(color)
+                    .bg(theme::mix(p.surface, color, 0.09)),
+            ),
+            rect,
+        );
+        register_mouse(rect, action);
+    }
+    body
+}
+
 fn mods(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let area = instance_actions(frame, app, area);
     let (left, right) = split_master_detail(area, 52);
     list_mods(frame, app, left, t);
     mod_detail(frame, app, right, t);
@@ -1866,6 +1914,7 @@ fn mod_detail(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 // ── content (saves / resource packs / shaders) ───────────────────
 
 fn content(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let area = instance_actions(frame, app, area);
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(4)])
@@ -4232,6 +4281,7 @@ fn about(frame: &mut Frame, app: &App, area: Rect, t: f64) {
 // ── settings ──────────────────────────────────────────────────────
 
 fn settings(frame: &mut Frame, app: &mut App, area: Rect, t: f64) {
+    let area = instance_actions(frame, app, area);
     if area.width < 84 {
         settings_fields(frame, app, area, t);
         return;
@@ -4252,7 +4302,7 @@ fn settings_fields(frame: &mut Frame, app: &App, area: Rect, t: f64) {
     let p = theme::palette();
     let lang = app.lang();
     let block = panel(
-        lang.pick("PREFERENCES", "偏好设置"),
+        lang.pick("GLOBAL PREFERENCES", "全局偏好设置"),
         p.blue,
         true,
         t,

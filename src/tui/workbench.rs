@@ -40,7 +40,7 @@ fn category(name: &str) -> &'static str {
         || name.contains("install")
         || matches!(
             name,
-            "download" | "play" | "launch" | "config" | "options" | "list-loaders"
+            "download" | "play" | "launch" | "select" | "config" | "options" | "list-loaders"
         )
     {
         "Instances  实例启动"
@@ -259,7 +259,10 @@ impl Desk {
             &self.action,
             key,
             &app.game_dir,
-            self.values.get("--version").map(String::as_str),
+            self.values
+                .get("--version")
+                .map(String::as_str)
+                .or(app.settings.active_version.as_deref()),
             prefix,
         );
     }
@@ -389,6 +392,18 @@ impl Desk {
                 self.filter_choices();
             }
             return Outcome::Stay;
+        }
+        // Pin the displayed target before review so a simultaneous CLI switch
+        // cannot redirect a confirmed operation to a different instance.
+        if key == K::F(10)
+            && !self.review
+            && crate::selection::uses_active(&self.action, self.values.contains_key("QUERY"))
+        {
+            if let Some(v) = app.current_version() {
+                self.values
+                    .entry("--version".into())
+                    .or_insert_with(|| v.id.clone());
+            }
         }
         match key {
             K::Esc if self.review => {

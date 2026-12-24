@@ -2091,3 +2091,81 @@ fn completion_scripts_export_without_clobbering_existing_files() {
     }
     assert!(!root.exists());
 }
+
+#[test]
+fn selection_scopes_settings_mods_content_and_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for id in ["1.20.1", "1.21.4"] {
+        make_instance(root, id);
+    }
+    let settings = root.join("launcher_tui.json");
+    std::fs::write(
+        &settings,
+        r#"{"active_version":"1.21.4","active_loader":"fabric","future":42}"#,
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| {
+        let r = run(root, args);
+        assert!(r.status.success(), "{args:?}: {r:?}");
+        r.stdout
+    };
+    let json = |args: &[&str]| serde_json::from_slice::<serde_json::Value>(&invoke(args)).unwrap();
+    assert_eq!(
+        json(&["select", "1.20.1", "--json"])["active_version"],
+        "1.20.1"
+    );
+    let data: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(data["future"], 42);
+    assert!(data["active_loader"].is_null());
+    assert_eq!(
+        json(&["list-installed", "--json"])["active_version"],
+        "1.20.1"
+    );
+    assert_eq!(json(&["config", "--ram", "3G", "--json"])["ram_mb"], 3072);
+    assert_eq!(
+        json(&["config", "1.21.4", "--json"])["has_overrides"],
+        false
+    );
+    assert_eq!(
+        json(&["list-mods", "-v", "1.21.4", "--json"])["instance"],
+        "1.21.4"
+    );
+    assert_eq!(json(&["list-mods", "--json"])["instance"], "1.20.1");
+    invoke(&["disable-mod", "--all"]);
+    invoke(&["options", "renderDistance=9"]);
+    let a = root.join("versions/1.20.1");
+    let b = root.join("versions/1.21.4");
+    assert!(a.join("mods/example.jar.disabled").exists());
+    assert!(b.join("mods/example.jar").exists());
+    assert!(std::fs::read_to_string(a.join("options.txt"))
+        .unwrap()
+        .contains("renderDistance:9"));
+    assert!(!b.join("options.txt").exists());
+    assert_eq!(
+        invoke(&["__complete", ":ex", "enable-mod"]),
+        b"example.jar.disabled\n"
+    );
+    assert_eq!(invoke(&["__complete", ":1.20", "select"]), b"1.20.1\n");
+    invoke(&["select", "-v", "1.21.4", "--dry-run"]);
+    for args in [
+        &["select", "missing"][..],
+        &["select", "../escape"],
+        &["select", "--reset", "1.21.4"],
+        &["remove-version", "--yes"],
+    ] {
+        assert!(!run(root, args).status.success());
+    }
+    assert_eq!(json(&["select", "--json"])["active_version"], "1.20.1");
+    invoke(&["rename-version", "--name", "old-pack"]);
+    assert_eq!(json(&["select", "--json"])["active_version"], "old-pack");
+    std::fs::remove_dir_all(root.join("versions/old-pack")).unwrap();
+    assert!(!run(root, &["disable-mod", "--all"]).status.success());
+    assert!(b.join("mods/example.jar").exists());
+    assert!(json(&["select", "--reset", "--json"])["active_version"].is_null());
+    assert_eq!(json(&["list-mods", "--json"])["instance"], "1.21.4");
+    std::fs::write(&settings, b"broken").unwrap();
+    assert!(!run(root, &["select", "1.21.4"]).status.success());
+    assert_eq!(std::fs::read(&settings).unwrap(), b"broken");
+}

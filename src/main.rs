@@ -29,6 +29,7 @@ mod neoforge;
 mod ping;
 mod progress;
 mod quilt;
+mod selection;
 mod servers;
 mod tui;
 mod update;
@@ -244,6 +245,7 @@ fn build_cli() -> Command {
              hot-rs-launcher install-forge -v 1.20.1     # Install Forge\n  \
              hot-rs-launcher install-neoforge -v 1.21.4  # Install NeoForge\n  \
              hot-rs-launcher install-mod sodium -v 1.21.4\n  \
+             hot-rs-launcher select [ID]                 # Choose default instance for CLI and TUI\n  \
              hot-rs-launcher list-installed              # List installed versions\n  \
              hot-rs-launcher list-mods -v 1.21.4         # List mods\n  \
              hot-rs-launcher disable-mod sodium -v 1.21.4\n  \
@@ -346,7 +348,7 @@ fn build_cli() -> Command {
         .arg(arg!(--lang <LANG> "TUI and Microsoft setup language: English or simplified Chinese").value_parser(["en", "zh"]))
         .arg(arg!(--"no-splash" "Skip the TUI intro for this session").action(ArgAction::SetTrue))
         .arg(arg!(--"reduced-motion" "Reduce TUI animation and skip the intro").action(ArgAction::SetTrue))
-        .arg(arg!(--reset "Reset instance overrides (config) or local app ID (microsoft-client)").action(ArgAction::SetTrue))
+        .arg(arg!(--reset "Clear selection (select), reset instance overrides (config) or local app ID (microsoft-client)").action(ArgAction::SetTrue))
         .arg(arg!(--notes <TEXT> "Optional note saved on the instance (config)"))
         .arg(arg!(--check "Validate Microsoft client settings offline").action(ArgAction::SetTrue))
         .arg(arg!(--"manual-callback" "Use a manually pasted nativeclient browser redirect instead of localhost").action(ArgAction::SetTrue))
@@ -474,6 +476,7 @@ fn build_cli() -> Command {
                     "list-versions",
                     "list-loaders",
                     "list-installed",
+                    "select",
                     "list-mods",
                     "search",
                     "search-more",
@@ -741,6 +744,15 @@ fn main() {
     let setup_lang = matches
         .get_one::<String>("lang")
         .map(|s| tui::i18n::Lang::from_code(s));
+    if action == "select" {
+        selection::run(&game_dir, &matches).unwrap_or_else(|e| crate::die!(e));
+        return;
+    }
+    let mc_version = if mc_version.is_none() && selection::uses_active(&action, query.is_some()) {
+        selection::active(&game_dir).unwrap_or_else(|e| crate::die!(e))
+    } else {
+        mc_version
+    };
     if action == "microsoft-client" {
         if !extra_queries.is_empty()
             || dry_run
@@ -770,7 +782,8 @@ fn main() {
         {
             crate::die!("Use one quoted search term or project ID. For a preview use cf-detail without --install.")
         }
-        curseforge::run(&matches, &game_dir).unwrap_or_else(|e| crate::die!(e));
+        curseforge::run(&matches, &game_dir, mc_version.as_deref())
+            .unwrap_or_else(|e| crate::die!(e));
         return;
     }
     if matches.get_flag("revoke") && action != "logout-yggdrasil" {
@@ -1656,6 +1669,7 @@ fn cmd_list_loaders() {
 }
 
 fn cmd_list_installed(game_dir: &std::path::Path, launcher: &MinecraftLauncher, json: bool) {
+    let active = selection::saved(game_dir).ok().flatten();
     let instances = InstanceManager::new(game_dir).list();
     // Read account metadata without touching the OS keychain: listing must not
     // trigger a keychain prompt or a slow D-Bus round trip.
@@ -1679,6 +1693,7 @@ fn cmd_list_installed(game_dir: &std::path::Path, launcher: &MinecraftLauncher, 
             .unwrap_or(serde_json::Value::Null);
         let value = serde_json::json!({
             "account": account,
+            "active_version":active,
             "total": instances.len(),
             "instances": instances.iter().map(|detail| serde_json::json!({
                 "id": detail.id,
@@ -1724,6 +1739,9 @@ fn cmd_list_installed(game_dir: &std::path::Path, launcher: &MinecraftLauncher, 
                 .unwrap_or_else(|| "Java ?".into()),
             loaders
         )];
+        if active.as_ref() == Some(&detail.id) {
+            tags.push("[active]".into());
+        }
         let mods = detail.mods_enabled + detail.mods_disabled;
         if mods > 0 {
             tags.push(format!("{mods} mod(s)"));
@@ -3591,14 +3609,8 @@ fn format_size(bytes: u64) -> String {
 
 /// Keep the TUI's active instance pointing at something that exists.
 fn sync_active_version(game_dir: &std::path::Path, from: &str, to: Option<&str>) {
-    let path = crate::tui::config::Settings::path(game_dir);
-    if !path.exists() {
-        return;
-    }
-    let (mut settings, _) = crate::tui::config::Settings::load(&path);
-    if settings.active_version.as_deref() == Some(from) {
-        settings.active_version = to.map(|value| value.to_string());
-        if let Err(error) = settings.save(&path) {
+    if selection::saved(game_dir).ok().flatten().as_deref() == Some(from) {
+        if let Err(error) = selection::save(game_dir, to) {
             crate::warn_msg!("{}", error);
         }
     }

@@ -92,8 +92,8 @@ fn paths(prefix: &str, folders_only: bool) -> Vec<String> {
 fn query(action: &str, root: &Path, version: Option<&str>, prefix: &str) -> Vec<String> {
     let folder = match action {
         "completions" => return strings(SHELLS),
-        "config" | "rename-version" | "copy-version" | "delete-version" | "remove-version"
-        | "backup" | "diagnose" | "export-modpack" => return instances(root),
+        "select" | "config" | "rename-version" | "copy-version" | "delete-version"
+        | "remove-version" | "backup" | "diagnose" | "export-modpack" => return instances(root),
         "ping" | "remove-server" => return servers(root),
         "import" | "import-save" | "import-modpack" | "import-shader" | "import-resourcepack" => {
             return paths(prefix, false)
@@ -112,10 +112,14 @@ fn query(action: &str, root: &Path, version: Option<&str>, prefix: &str) -> Vec<
         "enable-shader" | "delete-shader" => "shaderpacks",
         _ => return vec![],
     };
-    let Some(id) = version
-        .map(str::to_owned)
-        .or_else(|| instances(root).into_iter().next())
-    else {
+    let selected = match version {
+        Some(id) => Some(id.to_owned()),
+        None => match crate::selection::active(root) {
+            Ok(id) => id,
+            Err(_) => return vec![],
+        },
+    };
+    let Some(id) = selected.or_else(|| instances(root).into_iter().next()) else {
         return vec![];
     };
     if util::validate_component(&id).is_err() {
@@ -403,6 +407,7 @@ pub fn preferred(action: &str) -> &'static [&'static str] {
             "--bmcl",
             "--no-assets",
         ],
+        "select" => &["QUERY", "--reset", "--json", "--dry-run"],
         "config" => &[
             "--version",
             "--notes",

@@ -4,6 +4,8 @@
 
 # Hot-RS-Launcher
 
+**Select an instance** with `hot-rs-launcher select` or F6. Use `select ID` to persist a local instance per game directory, `select --json` to inspect it and `select --reset` to clear it. Launch, mods, content, settings and completion share this target. An explicit `-v ID` overrides it for one operation. On the Versions page press v to select, m for mods or w for content. F7 edits instance launch settings and F8 edits game options.
+
 **F2 · All actions** opens a searchable list and option editor. F3 switches between common and all options. Enter edits or toggles, Tab completes values, Del clears, F4 adds the active version and F10 reviews. Press F10 again to run the CLI in the current game directory. Enter returns and refreshes. Switch instances with ↑↓ on the dashboard. Register `http://localhost` for automatic browser sign-in.
 
 [简体中文](README.md) · **[Full English guide](docs/USER-GUIDE.en.md)** · **[中文使用教程](docs/USER-GUIDE.zh-CN.md)** · [Verification](docs/REPRODUCE.md)

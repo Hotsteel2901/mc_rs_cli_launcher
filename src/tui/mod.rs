@@ -424,7 +424,31 @@ fn event_loop(
                         );
                         let _ = io::stdin().read_line(&mut String::new());
                         session.resume()?;
+                        if ok
+                            && matches!(
+                                args[0].as_str(),
+                                "select" | "rename-version" | "remove-version" | "delete-version"
+                            )
+                        {
+                            if let Ok(id) = crate::selection::saved(&app.game_dir) {
+                                if id != app.settings.active_version {
+                                    app.settings.active_version = id;
+                                    app.settings.active_loader = None;
+                                    app.versions_filter.clear();
+                                }
+                            }
+                        }
                         app.refresh_local();
+                        if ok && args[0] == "select" {
+                            if let Some(index) = app
+                                .versions
+                                .iter()
+                                .position(|v| Some(&v.id) == app.settings.active_version.as_ref())
+                            {
+                                app.version_sel = index;
+                                app.version_state.select(Some(index));
+                            }
+                        }
                         let level = if ok {
                             jobs::LogLevel::Ok
                         } else {

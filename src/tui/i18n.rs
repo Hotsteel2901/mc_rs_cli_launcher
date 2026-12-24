@@ -193,6 +193,7 @@ pub fn action_zh(key: &str) -> Option<&'static str> {
         "delete-version" => "删除实例",
         "rename-version" => "重命名实例",
         "copy-version" => "复制实例",
+        "select" => "选择当前实例",
         "config" => "实例配置",
         "export-modpack" => "导出整合包",
         "import-modpack" => "导入整合包",

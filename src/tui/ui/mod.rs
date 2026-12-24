@@ -247,14 +247,14 @@ fn render_context(frame: &mut Frame, app: &App, area: Rect) {
     let loader = app.active_loader().unwrap_or_default();
     frame.render_widget(
         Paragraph::new(format!(
-            "  {}  {}",
-            theme::truncate_width(version, context.width.saturating_sub(4) as usize),
+            " F6  {}  {}",
+            theme::truncate_width(version, context.width.saturating_sub(5) as usize),
             loader
         ))
         .style(base),
         context,
     );
-    register_mouse(context, MouseAction::Nav(Screen::Versions));
+    register_mouse(context, MouseAction::PickInstance);
     let info = if area.width >= 76 {
         format!(
             "{}  /  {}  ",
@@ -671,6 +671,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, t: f64) {
             ],
             Screen::Versions => vec![
                 ("v", lang.pick("active", "选用")),
+                ("m/w", lang.pick("mods/content", "模组/内容")),
                 ("enter", lang.pick("play", "启动")),
                 ("f", lang.pick("filter", "筛选")),
                 ("o", lang.pick("options", "选项")),

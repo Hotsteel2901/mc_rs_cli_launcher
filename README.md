@@ -4,6 +4,8 @@
 
 # Hot-RS-Launcher
 
+**选择实例**　运行 `hot-rs-launcher select` 或在 TUI 按 F6。模组、内容和启动共用当前实例。F7 修改独立启动设置，F8 调整游戏选项。
+
 **F2 · 全部操作**　在主界面按 F2，输入命令名或中文分类筛选。Enter 进入参数表，F3 切换常用与全部参数，Enter 编辑或开关，Tab 补全，Del 移除，F4 填入当前版本。QUERY 是第一个位置参数，EXTRA 用引号分隔其余路径。F10 预览，再按 F10 在当前游戏目录执行同一 CLI。回车返回并刷新。Esc 逐层返回。首页 ↑↓ 可直接切换实例。
 
 微软登录默认打开浏览器，应用需登记桌面回调 `http://localhost`。远程终端可选 `login --manual-callback`，详见[登录指南](docs/MICROSOFT.md)。
@@ -240,6 +242,23 @@ hot-rs-launcher play -v 1.21.4 --java /path/to/java
 - 启动时优先选择与版本要求精确匹配的本机 JDK，其次才下载 Mojang runtime，最后回退到系统 Java。用 `--java` 显式指定时会提示版本不符。
 
 ## 实例管理
+
+选择的是本地实例 ID。即使两个整合包使用相同的 Minecraft 版本，也可以分别配置。
+
+```sh
+hot-rs-launcher select 1.20.1
+hot-rs-launcher config --ram 4G --gc g1
+hot-rs-launcher options renderDistance=10
+hot-rs-launcher list-mods
+hot-rs-launcher list-saves
+hot-rs-launcher list-mods -v 1.21.4
+hot-rs-launcher select --json
+hot-rs-launcher select --reset
+```
+
+- 在交互终端直接执行 `select`，输入序号选择，直接回车取消。脚本用 `select --json` 查询。按 Tab 可补全本地实例 ID。
+- 上例只有倒数第三条命令临时查看 1.21.4。每个 `--dir` 单独记录选择，`select --reset` 清除记录，`config --reset` 清除当前实例的启动覆盖。
+- 磁盘上的实例丢失时，依赖已保存选择的命令会停止。用 `select <ID>` 重新选择。删除整个实例仍需指定 ID 并加 `--yes`。
 
 ```sh
 hot-rs-launcher list-installed
